@@ -423,7 +423,7 @@ def _process_one(
                 source_start_time=float(probe.get("start_time") or 0.0),
                 source_bit_rate=_bit_rate(probe.get("bit_rate")),
                 # Fails the run where the file changed while it was encoded.
-                made_from=source_file.unchanged(),
+                made_from=source_file.named_if_unchanged(),
             ),
         )
     except (TranscodeError, OSError) as e:

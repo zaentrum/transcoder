@@ -56,7 +56,6 @@ from typing import Any
 
 from .decision import Encoders, Plan
 from .ffmpeg import RungResult
-from .sourcefile import SourceFile
 
 CONTRACT_VERSION = 1
 RENDITIONS_FILE = "renditions.json"
@@ -71,7 +70,7 @@ def build_contract(
     duration_ms: int,
     source_start_time: float = 0.0,
     source_bit_rate: int | None = None,
-    made_from: SourceFile | None = None,
+    made_from: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     by_id = {r.rung.id: r for r in results}
     seconds = duration_ms / 1000 if duration_ms > 0 else 0
@@ -128,8 +127,8 @@ def build_contract(
             "hdr": plan.source.hdr,
             "durationMs": duration_ms if duration_ms > 0 else None,
             "bitRate": source_bit_rate,
-            **({} if made_from is None else
-               {"sizeBytes": made_from.size_bytes, "qh1": made_from.qh1}),
+            # sizeBytes and qh1 (sourcefile.SourceFile.named_if_unchanged).
+            **(made_from or {}),
         },
         "video": video,
     }

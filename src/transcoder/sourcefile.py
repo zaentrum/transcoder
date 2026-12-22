@@ -39,11 +39,11 @@ class SourceFile:
     inode: int
     mtime_ns: int
 
-    def unchanged(self) -> SourceFile:
-        """Itself, while its path still holds the file that was read: the
-        same inode, size and modification time. A run over a file replaced
-        or written meanwhile fails (TranscodeError): what it made may be of
-        neither."""
+    def named_if_unchanged(self) -> dict[str, int | str]:
+        """The keys renditions.json's `source` names it by, while its path
+        still holds the file that was read: the same inode, size and
+        modification time. A run over a file replaced or written meanwhile
+        fails (TranscodeError): what it made may be of neither."""
         try:
             now = os.stat(self.path)
         except OSError as e:
@@ -52,7 +52,7 @@ class SourceFile:
         if (now.st_ino, now.st_size, now.st_mtime_ns) != (
                 self.inode, self.size_bytes, self.mtime_ns):
             raise TranscodeError(f"source file changed during the encode: {self.path}")
-        return self
+        return {"sizeBytes": self.size_bytes, "qh1": self.qh1}
 
 
 def read_source_file(path: Path) -> SourceFile:
