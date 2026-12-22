@@ -393,22 +393,30 @@ def test_a_copys_read_through_counts_the_video_not_the_audio(tmp_path):
                            fields=judge_fields("tb", [WHOLE] * 5))
     line = ("lavfi.idet.single.current_frame=progressive\n"
             "lavfi.idet.repeated.current_frame=neither\n")
-    for suffix in ("", IDET_OWN_SUFFIX, IDET_FLIPPED_SUFFIX):
-        (tmp_path / (VERIFY_FILES["raw"] + suffix)).write_text(line * 500)
+    for kind in ("raw", "full", *ff.FIELDS_STRIPS):
+        for suffix in ("", IDET_OWN_SUFFIX, IDET_FLIPPED_SUFFIX):
+            (tmp_path / (VERIFY_FILES[kind] + suffix)).write_text(f"frame:0\n{line}" * 500)
     v = read_verification(plan, tmp_path, None)
     assert v.ok, v.why
     (tmp_path / VERIFY_FILES["raw"]).write_text(line * 440)
     assert read_verification(plan, tmp_path, None).why == "440 of 500 frames read through"
 
 
-def _read(tmp_path, plan, single, **kw):
-    """read_verification of a copy whose frames idet read as `single`."""
+def _print(tmp_path, single, kinds=("raw", "full", *ff.FIELDS_STRIPS)):
+    """The files idet's readings `kinds` leave where it read every frame of
+    each as `single`."""
     repeated = "lavfi.idet.repeated.current_frame=neither\n"
     text = "".join(f"frame:{n} pts:{n * 40} pts_time:{n / 25}\n"
                    f"lavfi.idet.single.current_frame={WORDS[c]}\n{repeated}"
                    for n, c in enumerate(single))
-    for suffix in ("", ff.IDET_OWN_SUFFIX, ff.IDET_FLIPPED_SUFFIX):
-        (tmp_path / (ff.VERIFY_FILES["raw"] + suffix)).write_text(text)
+    for kind in kinds:
+        for suffix in ("", ff.IDET_OWN_SUFFIX, ff.IDET_FLIPPED_SUFFIX):
+            (tmp_path / (ff.VERIFY_FILES[kind] + suffix)).write_text(text)
+
+
+def _read(tmp_path, plan, single, **kw):
+    """read_verification of a copy whose frames idet read as `single`."""
+    _print(tmp_path, single)
     return ff.read_verification(plan, tmp_path, None, **kw)
 
 
@@ -439,6 +447,17 @@ def test_no_word_stands_where_a_picture_was_not_decoded(tmp_path):
     assert scan_record(read)["verified"]["complete"] is False
 
 
+def _packets(monkeypatch, times, start=0.0, key=0):
+    """ffprobe's list of the video's packets, `times` in the file's order, the
+    one at `key` a keyframe."""
+    import subprocess
+
+    said = [f"packet|pts_time={t:.6f}|dts_time=N/A|flags={'K__' if i == key else '___'}"
+            for i, t in enumerate(times)] + [f"format|start_time={start}"]
+    monkeypatch.setattr(ff.subprocess, "run", lambda args, **_kw: subprocess.CompletedProcess(
+        args, 0, "\n".join(said), ""))
+
+
 @pytest.mark.parametrize(("lost", "start", "leading", "complete"), [
     ((), 0.0, (0, 1), True),
     ((0, 1), 0.0, (0, 1), True),       # the leading pictures, the first keyframe third
@@ -451,20 +470,13 @@ def test_no_word_stands_where_a_picture_was_not_decoded(tmp_path):
 ])
 def test_frames_missing_are_the_leading_pictures_or_the_read_is_not_complete(
         tmp_path, monkeypatch, lost, start, leading, complete):
-    import json
-    import subprocess
     from dataclasses import replace
 
     from transcoder.renditions import scan_record
 
     # Shown 0, 1 and 2 of 1500, coded 2 (a keyframe), 0, 1.
     shown = [2, *leading, *range(3, 1500)]
-    said = {"format": {"start_time": str(start)},
-            "packets": [{"pts_time": str(n / 25), "flags": "K__" if i == 0 else "___"}
-                        for i, n in enumerate(shown)]}
-    monkeypatch.setattr(ff, "_count_video_packets", lambda *_a: 1500)
-    monkeypatch.setattr(ff.subprocess, "run", lambda args, **_kw: subprocess.CompletedProcess(
-        args, 0, json.dumps(said), ""))
+    _packets(monkeypatch, [n / 25 for n in shown], start)
     plan = _plan(judge_fields("tb", [WHOLE] * 5))
     read = [n for n in range(1500) if n not in lost]
     _read(tmp_path, plan, "p" * len(read))
@@ -476,7 +488,7 @@ def test_frames_missing_are_the_leading_pictures_or_the_read_is_not_complete(
     assert scan_record(replace(plan, verification=v))["verified"]["complete"] is complete
 
 
-def test_the_samples_counts_are_null_where_none_was_made():
+def test_the_samples_counts_are_left_out_where_none_was_made():
     from transcoder.renditions import scan_record
 
     idet = scan_record(_plan(judge_fields("tb", [WHOLE] * 5)))["idet"]
@@ -484,8 +496,8 @@ def test_the_samples_counts_are_null_where_none_was_made():
             idet["repeatedBottom"], idet["windows"]["whole"]) == (1000, 0, 0, 0, 0, 5)
     unread = FieldsWindow(WHOLE.single, WHOLE.repeated, {}, side=WHOLE.side)
     idet = scan_record(_plan(judge_fields("tb", [WHOLE] * 4 + [unread])))["idet"]
-    assert (idet["frames"], idet["matchedCombed"], idet["matchedDetermined"],
-            idet["matchedRun"]) == (1000, None, None, None)
+    assert idet["frames"] == 1000
+    assert not {"matchedCombed", "matchedDetermined", "matchedRun"} & idet.keys()
 
 
 # ------------------------------------------- "progressive" only for a whole title

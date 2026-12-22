@@ -47,12 +47,14 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,8 @@ from .decision import (
     FIELDS_CROP_X,
     FIELDS_CROP_Y,
     FIELDS_SIDE_X,
+    FIELDS_STRIP_STEP,
+    FIELDS_STRIP_Y,
     FIELDS_WINDOW_FRAMES,
     FIELDS_WINDOWS,
     HEVC_CODEC_NAMES,
@@ -1413,6 +1417,9 @@ def dovi_metadata_frames(path: Path, video_index: int | None,
 
 # How long one window of the fields' examination may take, seconds.
 FIELDS_WINDOW_TIMEOUT = 300
+# How much earlier a window that read too few frames is read once more, seconds:
+# past the longest stretch between two keyframes a broadcast or a disc has.
+FIELDS_SEEK_BACK_SECONDS = 10.0
 # The middle of the picture idet reads (decision.FIELDS_CROP_X / _Y), its
 # sides and offsets in multiples of 4: an offset of an odd line would make
 # the top field the bottom one.
@@ -1430,6 +1437,20 @@ FIELDS_CROP = (f"crop=w=trunc(iw*{1 - 2 * FIELDS_CROP_X:g}/4)*4"
 FIELDS_SIDES = (f"split=2[l][r];[l]crop=w=trunc(iw*{FIELDS_SIDE_X:g}/4)*4:h=ih:x=0:y=0[ls];"
                 f"[r]crop=w=trunc(iw*{FIELDS_SIDE_X:g}/4)*4:h=ih"
                 f":x=trunc(iw*{1 - FIELDS_SIDE_X:g}/4)*4:y=0[rs];[ls][rs]hstack")
+# The strips over the picture's height (decision.FIELDS_STRIP_Y), its whole
+# width, each read by itself and named by where it starts, in per cent: a
+# ticker in fields takes a tenth of the picture's height or less, and under a
+# film that moves the sum over the whole frame, or over the middle, does not
+# show it.
+_STRIP = f"trunc(ih*{FIELDS_STRIP_Y:g}/4)*4"
+_LAST_STRIP = round(100 * (1 - FIELDS_STRIP_Y))
+FIELDS_STRIPS = {
+    **{f"strip{at:02d}": f"crop=w=iw:h={_STRIP}:x=0:y=trunc(ih*{at / 100:g}/4)*4,copy"
+       for at in range(0, _LAST_STRIP, round(100 * FIELDS_STRIP_STEP))},
+    f"strip{_LAST_STRIP}": f"crop=w=iw:h={_STRIP}:x=0:y=trunc(ih/4)*4-{_STRIP},copy"}
+# How many of them share a filter graph, so a thread: as much picture as the
+# reading of the whole frame has at the most.
+STRIPS_A_GRAPH = 5
 _IDET_KEY = re.compile(r"^lavfi\.idet\.(single|repeated)\.current_frame=(\w+)\s*$")
 
 
@@ -1458,19 +1479,24 @@ _IDET_KEY = re.compile(r"^lavfi\.idet\.(single|repeated)\.current_frame=(\w+)\s*
 # more). After fieldmatch, or in an output, a slow film's chance holds longer
 # (16): there it takes ORDER_RUN_MADE.
 IDET_OWN_LINES = "idet=intl_thres=1000000"
+IDET_SINGLE_KEY = "lavfi.idet.single.current_frame"
 IDET_OWN_SUFFIX = ".own"
 IDET_FLIPPED_SUFFIX = ".flipped"
 ORDER_RUN = 10
 ORDER_RUN_MADE = 30
 
 
-def idet_reading(file: Path) -> str:
+def idet_reading(file: Path, verdict_only: bool = False) -> str:
     """The filters that print idet's reading of every frame, a multiple of 4
     lines tall, to `file`, and beside it those of its own lines, as it is and
-    upside down (IDET_OWN_LINES): what _idet_lines reads."""
-    return (f"idet,metadata=mode=print:file={file},"
-            f"{IDET_OWN_LINES},metadata=mode=print:file={file}{IDET_OWN_SUFFIX},"
-            f"vflip,{IDET_OWN_LINES},metadata=mode=print:file={file}{IDET_FLIPPED_SUFFIX}")
+    upside down (IDET_OWN_LINES): what _idet_lines reads. A title's prints are
+    long: of those two, and with `verdict_only` of all three, the
+    single-frame verdicts alone."""
+    verdict = f"metadata=mode=print:key={IDET_SINGLE_KEY}:file={file}"
+    first = verdict if verdict_only else f"metadata=mode=print:file={file}"
+    own = f"{IDET_OWN_LINES},{verdict}"
+    return (f"idet,{first},{own}{IDET_OWN_SUFFIX},"
+            f"vflip,{own}{IDET_FLIPPED_SUFFIX}")
 
 
 def whole_by_own_lines(single: list[str], own: list[str], flipped: list[str],
@@ -1498,31 +1524,54 @@ def _own_lines(single: list[str], path: Path, order_run: int = ORDER_RUN) -> lis
     return whole_by_own_lines(single, own, flipped, order_run)
 
 
-def _idet_lines(path: Path, order_run: int = ORDER_RUN) -> tuple[list[str], list[str]]:
-    """The single-frame and repeated-field verdicts of idet_reading.
-    `order_run`: ORDER_RUN for a source's frames as they are, ORDER_RUN_MADE
-    for those a filter made."""
+def _idet_lines(path: Path, order_run: int = ORDER_RUN,
+                frames: int | None = None) -> tuple[list[str], list[str]]:
+    """The single-frame and repeated-field verdicts of idet_reading, of its
+    first `frames` frames (None: all of them). `order_run`: ORDER_RUN for a
+    source's frames as they are, ORDER_RUN_MADE for those a filter made."""
     single, repeated = _idet_print(path)
-    single = _own_lines(single, path, order_run)
+    single = _own_lines(single[:frames], path, order_run)
     return single, repeated[:len(single)]
+
+
+def _strip_graphs(source: str, folder: Path, label: str) -> list[str]:
+    """The readings of the strips (FIELDS_STRIPS) of `source` (a stream's
+    label, with any filters ahead of them), printed to VERIFY_FILES in
+    `folder`, STRIPS_A_GRAPH in a graph; each ends in the output label
+    `label`, which names it."""
+    names = list(FIELDS_STRIPS)
+    graphs = []
+    for i in range(0, len(names), STRIPS_A_GRAPH):
+        some = names[i:i + STRIPS_A_GRAPH]
+        graphs.append(f"{source}split={len(some)}" + "".join(f"[s{k}]" for k in some) + "".join(
+            f";[s{k}]{FIELDS_STRIPS[k]},{idet_reading(folder / VERIFY_FILES[k], verdict_only=True)}"
+            f"{label.format(k)}" for k in some))
+    return graphs
 
 
 def _idet_print(path: Path) -> tuple[list[str], list[str]]:
     """The single-frame and repeated-field verdicts in a metadata print."""
     single: list[str] = []
     repeated: list[str] = []
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return single, repeated
-    for line in text.splitlines():
+    for line in _print_lines(path):
         if (m := _IDET_KEY.match(line.strip())) is None:
             continue
+        # interned: one word for all of a long title's frames.
         if m.group(1) == "single" and m.group(2) in IDET_SINGLE:
-            single.append(m.group(2))
+            single.append(sys.intern(m.group(2)))
         elif m.group(1) == "repeated" and m.group(2) in IDET_REPEATED:
-            repeated.append(m.group(2))
+            repeated.append(sys.intern(m.group(2)))
     return single, repeated
+
+
+def _print_lines(path: Path) -> Iterator[str]:
+    """The lines of a print, one at a time (a long title's are hundreds of
+    megabytes); those before an error, none for a file that is missing."""
+    try:
+        with path.open(errors="replace") as lines:
+            yield from lines
+    except OSError:
+        return
 
 
 def _idet_window(path: Path, vin: str, start: float | None,
@@ -1531,39 +1580,58 @@ def _idet_window(path: Path, vin: str, start: float | None,
     seconds (None: the file's start; read from the keyframe before it, as
     input seeking does), of the middle of the picture (FIELDS_CROP): as they
     are, after fieldmatch in either field order, and of the strips at its
-    sides (FIELDS_SIDES), in one decode on the CPU. And why the read stopped
+    sides (FIELDS_SIDES); and of the strips over all of it
+    (FIELDS_STRIPS), in one decode on the CPU. And why the read stopped
     short (None when ffmpeg exited 0 and read a frame). A run that timed out,
-    could not start or exited non-zero is a failed window
-    (FieldsWindow.failed), which fails the examination safe; one that exited
-    0 having read nothing (a window past the end) is blind."""
-    with tempfile.TemporaryDirectory(prefix="transcoder-fields-") as tmp:
-        files = {k: Path(tmp) / f"{k}.txt" for k in ("raw", "tff", "bff", "side")}
-        graph = (f"[{vin}]{FIELDS_CROP},split=4[raw][tff][bff][side];"
-                 f"[raw]{idet_reading(files['raw'])}[oraw];"
-                 + "".join(f"[{o}]{FIELDMATCH_FILTER.format(order=o)},"
-                           f"{idet_reading(files[o])}[o{o}];" for o in ("tff", "bff"))
-                 + f"[side]{FIELDS_SIDES},{idet_reading(files['side'])}[oside]")
-        args = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
-        if start:
-            args += ["-ss", f"{start:.3f}"]
-        args += ["-i", str(path), "-filter_complex", graph]
-        for out in ("oraw", "otff", "obff", "oside"):
-            args += ["-map", f"[{out}]", "-frames:v", str(frames), "-f", "null", "-"]
-        try:
-            result = subprocess.run(args, capture_output=True, text=True, errors="replace",
-                                    timeout=FIELDS_WINDOW_TIMEOUT, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return FieldsWindow(failed=True), str(e)[:300]
-        single, repeated = _idet_lines(files["raw"])
-        matched = {o: tuple(_idet_lines(files[o], ORDER_RUN_MADE)[0]) for o in ("tff", "bff")}
-        side = tuple(_idet_lines(files["side"])[0])
+    could not start (no room for its prints) or exited non-zero is a failed
+    window (FieldsWindow.failed), which fails the examination safe; one that
+    exited 0 having read nothing (a window past the end) is blind.
+
+    `frames` of each print and no more are taken: the filters are ahead of the
+    output `-frames:v` stops, and have printed two more by then."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="transcoder-fields-",
+                                         ignore_cleanup_errors=True) as tmp:
+            return _read_window(Path(tmp), path, vin, start, frames)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return FieldsWindow(failed=True), str(e)[:300]
+
+
+def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
+                 frames: int) -> tuple[FieldsWindow, str | None]:
+    """_idet_window, its prints in `tmp`."""
+    kinds = ("raw", "tff", "bff", "side", *FIELDS_STRIPS)
+    files = {k: tmp / f"{k}.txt" for k in kinds}
+    graph = (f"[{vin}]{FIELDS_CROP},split=4[raw][tff][bff][side];"
+             f"[raw]{idet_reading(files['raw'])}[oraw];"
+             + "".join(f"[{o}]{FIELDMATCH_FILTER.format(order=o)},"
+                       f"{idet_reading(files[o])}[o{o}];" for o in ("tff", "bff"))
+             + f"[side]{FIELDS_SIDES},{idet_reading(files['side'])}[oside]")
+    args = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
+    if start:
+        args += ["-ss", f"{start:.3f}"]
+    args += ["-i", str(path)]
+    for g in (graph, *_strip_graphs(f"[{vin}]", tmp, "[o{}]")):
+        args += ["-filter_complex", g]
+    for kind in kinds:
+        args += ["-map", f"[o{kind}]", "-frames:v", str(frames), "-f", "null", "-"]
+    result = subprocess.run(args, capture_output=True, text=True, errors="replace",
+                            timeout=FIELDS_WINDOW_TIMEOUT, stdin=subprocess.DEVNULL)
+
+    def said(kind: str, order_run: int = ORDER_RUN) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        single, repeated = _idet_lines(files[kind], order_run, frames)
+        return tuple(single), tuple(repeated)
+
+    single, repeated = said("raw")
     why = None
     if result.returncode != 0:
         why = f"exit {result.returncode}: {(result.stderr or '').strip()[-300:]}"
     elif not single:
         why = "no frame read"
-    return FieldsWindow(tuple(single), tuple(repeated), matched,
-                        failed=result.returncode != 0, side=side), why
+    return FieldsWindow(single, repeated,
+                        {o: said(o, ORDER_RUN_MADE)[0] for o in ("tff", "bff")},
+                        failed=result.returncode != 0, side=said("side")[0],
+                        strips=tuple(said(k)[0] for k in FIELDS_STRIPS)), why
 
 
 # HEVC coded as field pictures, as its parameter sets say it (the VUI's
@@ -1615,11 +1683,13 @@ def hevc_field_pictures(path: Path, vin: str) -> bool | None:
 # The files the whole-title verification's idet branches print to, in the
 # directory a run names (build_encode_command's `verify_dir`, verify_copy).
 VERIFY_FILES = {"raw": "raw.txt", "matched": "matched.txt", "out": "out.txt",
-                "kept": "kept.txt", "full": "full.txt", "mafd": "mafd.txt"}
+                "kept": "kept.txt", "full": "full.txt", "mafd": "mafd.txt",
+                **{k: f"{k}.txt" for k in FIELDS_STRIPS}}
 # The whole frame, read through for what is found (decision.verify_title): the
-# margins FIELDS_CROP leaves out (a ticker, a logo), and which frames are
-# black (blackframe), which hide nothing. A multiple of 4 lines of it, as every
-# format in fields has (idet_reading).
+# margins FIELDS_CROP leaves out, and which frames are black (blackframe), which
+# hide nothing. It shows a small thing in fields only where little else moves:
+# the strips are for that. A multiple of 4 lines of it, as every format in
+# fields has (idet_reading).
 FULL_FRAME_CHECK = "crop=w=iw:h=trunc(ih/4)*4:x=0:y=0,blackframe=amount=98:threshold=32"
 # Each frame's mean difference from the one before it, for decimate's drops
 # (decision._uncertain_cycles).
@@ -1632,35 +1702,48 @@ MAFD_CHECK = "scdet=threshold=100,metadata=mode=print:key=lavfi.scd.mafd:file={f
 DECIMATE_TWIN = ("decimate=mixed=1:dupthresh={dup},metadata=mode=add:key=lavfi.vck.kept:value=1,"
                  "metadata=mode=print:key=lavfi.vck.kept:file={file}")
 # What ffmpeg (at -loglevel warning) says of a picture the decoder could not
-# read, or not whole: a read that wrote one of these is not complete. Matched
+# read, or not whole, and of a file that ends before its end or holds bytes that
+# are none of it: a read that wrote one of these is not complete. Matched
 # without regard to case; a decoder's other complaints are not taken, for a
 # sound video cut inside an open GOP has some too.
 DECODE_ERRORS = ("error submitting packet to decoder", "decoding error", "error while decoding",
-                 "corrupt decoded frame")
-# The source's video packets a read-through may read fewer frames than: an
-# open GOP's leading pictures, which a decoder may not give, and no others
-# (_only_leading_missing: MPEG-2's decoder drops a destroyed picture without a
-# word). And how long counting them may take (a read of the file, nothing
-# decoded).
-VERIFY_MAX_UNDECODED = 2
+                 "corrupt decoded frame", "file ended prematurely", "partial file",
+                 "invalid as first byte of an ebml number", "packet corrupt",
+                 "error during demuxing", "error retrieving a packet from demuxer")
+# The pictures of the source a read-through may read fewer frames than its
+# packets hold: an open GOP's leading pictures, which a decoder may not give,
+# and no others (_only_leading_missing: MPEG-2's decoder drops a destroyed
+# picture without a word); as many as the deletion gate lets a decoder drop.
+# And how long listing them may take (a read of the file, nothing decoded).
+VERIFY_MAX_LEADING = 16
 PACKETS_TIMEOUT = 1800
+# The pictures follow each other, one a frame: a step this many frames long is
+# a hole (a lost picture makes one of 2; a soft pulldown's are 1.5 at the most).
+VERIFY_MAX_STEP = 1.75
+# A field's packet, where H.264 codes each field as a picture of its own, comes
+# half a frame after the one it belongs to: nearer than this it is no new one.
+FIELD_STEP = 0.75
+# How much earlier than its length says the picture may end, seconds, and one
+# frame.
+VERIFY_END_SLACK = 0.5
 # How long a copy's read-through may stand still before it is killed.
 VERIFY_COPY_STALL_SECONDS = 600
 
 
 def _check_labels(chains: list[str]) -> list[str]:
     """The output labels of the read-through among `chains`."""
-    return [c[c.rindex("["):] for c in chains if "[vck_" in c]
+    return [label for c in chains for label in re.findall(r"\[vck_\w+\]", c)]
 
 
-def _source_readings(plan: Plan, vin: str, verify_dir: Path, kinds: tuple[str, ...],
+def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
                      cuda: bool = False) -> list[str]:
     """The readings of the source's frames as they are decoded, for a
     -filter_complex each: idet runs on one thread, and so does a filter graph,
     but graphs run beside each other. In the encode's own graph they would be
     what a quick encoder waits for. "raw" is the middle of the picture
-    (FIELDS_CROP), "full" the whole frame (FULL_FRAME_CHECK); each ends in an
-    output label [vck_<kind>].
+    (FIELDS_CROP); of `whole` frames all of it is read too, "full" the frame
+    in one (FULL_FRAME_CHECK) and the strips over its height (_strip_graphs).
+    Each ends in an output label [vck_<kind>].
 
     `cuda`: the frames are NVDEC's, in GPU memory. A copy of each comes down
     for idet, in the planar layout the CPU's decoders give."""
@@ -1668,9 +1751,10 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, kinds: tuple[str, .
     if cuda:
         fmt = CUDA_FRAME_FORMATS[plan.source.bit_depth]
         down = f"hwdownload,format={fmt},format={PLANAR_FORMATS[fmt]},"
-    crop = {"raw": FIELDS_CROP, "full": FULL_FRAME_CHECK}
-    return [f"[{vin}]{down}{crop[kind]},{idet_reading(verify_dir / VERIFY_FILES[kind])}"
-            f"[vck_{kind}]" for kind in kinds]
+    graphs = [f"[{vin}]{down}{crop},{idet_reading(verify_dir / VERIFY_FILES[kind])}[vck_{kind}]"
+              for kind, crop in (("raw", FIELDS_CROP), ("full", FULL_FRAME_CHECK))
+              if whole or kind == "raw"]
+    return graphs + (_strip_graphs(f"[{vin}]{down}", verify_dir, "[vck_{}]") if whole else [])
 
 
 def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
@@ -1695,10 +1779,10 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
         return f"[{label}]{FIELDS_CROP},{idet_reading(files[kind])}[vck_{kind}]"
 
     if plan.sample_done in ("progressive", "none"):
-        # Found "progressive" rests on the whole frame too (FULL_FRAME_CHECK).
+        # Found "progressive" rests on all of the picture.
         return ([f"[{vin}]{chain or 'null'}[fout]"],
-                _source_readings(plan, vin, verify_dir, ("raw", "full"), cuda))
-    beside = _source_readings(plan, vin, verify_dir, ("raw",))
+                _source_readings(plan, vin, verify_dir, True, cuda))
+    beside = _source_readings(plan, vin, verify_dir, False)
     if chain and chain.startswith("fieldmatch="):
         first, _, rest = chain.partition(",")
         chains = [f"[{vin}]{first},split=2[ffm][ffmc]", check("ffmc", "matched")]
@@ -1722,20 +1806,80 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
     return chains, beside
 
 
-def _count_video_packets(path: Path, video_index: int | None = None) -> int | None:
-    """The video packets of a file's video stream (`video_index`, else its
-    first; ffprobe -count_packets: read, nothing decoded); None when it
-    cannot be read."""
+def _count_video_packets(path: Path) -> int | None:
+    """The packets of an output's first video stream (ffprobe -count_packets:
+    read, nothing decoded); None when it cannot be read."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+             "-show_entries", "stream=nb_read_packets", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=PACKETS_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+        return int(json.loads(result.stdout)["streams"][0]["nb_read_packets"])
+    except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
+class SourcePackets:
+    """The packets of the source's video, as they lie in the file: when each is
+    shown, in seconds (its decoding time where any has no other; none at all
+    where one has neither), and the time of the first keyframe. `start`: the
+    file's own start."""
+    count: int
+    times: tuple[float, ...] = ()
+    keyframe: float | None = None
+    start: float = 0.0
+
+    def pictures(self, step: float) -> list[float]:
+        """When each picture is shown, in that order, `step` seconds a frame:
+        of a picture coded as two fields, each a packet, the first."""
+        shown: list[float] = []
+        for at in sorted(self.times):
+            if not shown or at - shown[-1] > FIELD_STEP * step:
+                shown.append(at)
+        return shown
+
+
+def _source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
+    """The packets of the source's video (ffprobe reads them all, nothing
+    decoded); None when they cannot be listed."""
     stream = str(video_index) if video_index is not None else "v:0"
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", stream, "-count_packets",
-             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True, timeout=PACKETS_TIMEOUT,
+            ["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries",
+             "packet=pts_time,dts_time,flags:format=start_time", "-of", "compact", str(path)],
+            capture_output=True, text=True, errors="replace", timeout=PACKETS_TIMEOUT,
             stdin=subprocess.DEVNULL)
-        return int((result.stdout or "").strip().split(",")[0])
-    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+    except (OSError, subprocess.TimeoutExpired):
         return None
+    shown: list[float | None] = []
+    decoded: list[float | None] = []
+    first_key, start = None, 0.0
+    for line in result.stdout.splitlines():
+        kind, *pairs = line.split("|")
+        said = dict(p.split("=", 1) for p in pairs if "=" in p)
+        if kind == "format":
+            start = _seconds(said.get("start_time")) or 0.0
+        elif kind == "packet":
+            if first_key is None and "K" in said.get("flags", ""):
+                first_key = len(shown)
+            shown.append(_seconds(said.get("pts_time")))
+            decoded.append(_seconds(said.get("dts_time")))
+    if not shown:
+        return None
+    times = next((t for t in (shown, decoded) if None not in t), [])
+    return SourcePackets(len(shown), tuple(times), times[first_key]
+                         if times and first_key is not None else None, start)
+
+
+def _seconds(said: object) -> float | None:
+    """A time ffprobe gave; None for none ("N/A", missing)."""
+    try:
+        at = float(str(said))
+    except ValueError:
+        return None
+    return at if math.isfinite(at) else None
 
 
 def decode_error(stderr: str | None) -> str:
@@ -1744,31 +1888,57 @@ def decode_error(stderr: str | None) -> str:
     return next((e for e in DECODE_ERRORS if e in text), "")
 
 
-def _only_leading_missing(path: Path, video_index: int | None, first_read: float | None,
-                          read: int) -> bool:
-    """Whether the frames a read of the source's video is short of are none but
-    an open GOP's leading pictures: the first of the `read` frames, at
-    `first_read` seconds of a run that starts the file at 0, is shown no later
-    than the first keyframe, and every packet shown after it was read. False
-    where the packets' times do not say so. (A leading picture's own time is no
-    help: a cut may give it the keyframe's.)"""
-    stream = str(video_index) if video_index is not None else "v:0"
-    try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries",
-             "packet=pts_time,flags:format=start_time", "-of", "json", str(path)],
-            capture_output=True, text=True, timeout=PACKETS_TIMEOUT, stdin=subprocess.DEVNULL)
-        said = json.loads(result.stdout)
-        start = float(said["format"]["start_time"])
-        packets = [(float(p["pts_time"]), "K" in p["flags"]) for p in said["packets"]]
-        keyframe = next(at for at, key in packets if key)
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, StopIteration):
+def _only_leading_missing(pictures: list[float], keyframe: float | None,
+                          first_read: float | None, read: int) -> bool:
+    """Whether the pictures a read of the source's video is short of are none
+    but an open GOP's leading ones: the first of the `read` frames, shown at
+    `first_read`, is shown no later than the first keyframe, and every picture
+    shown after it was read. False where the packets give no times. (A leading
+    picture's own time is no help: a cut may give it the keyframe's.)"""
+    if first_read is None or keyframe is None:
         return False
-    if first_read is None:
-        return False
-    first, rounding = first_read + start, 0.001
-    after = sum(at > first + rounding for at, _key in packets)
-    return first <= keyframe + rounding and after == read - 1
+    rounding = 0.001
+    after = sum(at > first_read + rounding for at in pictures)
+    return first_read <= keyframe + rounding and after == read - 1
+
+
+def _not_read(src: SourceInfo, packets: SourcePackets | None, read: int,
+              first_read: float | None) -> tuple[str, bool]:
+    """Why the `read` frames of the source, the first shown at `first_read`
+    seconds of a run that starts the file at 0, are not all of its picture, ""
+    where they are; and whether they are too few, or too many, to be judged.
+
+    They are all of it where each picture of its packets was read but an open
+    GOP's leading ones (_only_leading_missing; H.264 may code a picture as two
+    fields, each a packet: SourcePackets.pictures), the pictures follow each
+    other without a hole (VERIFY_MAX_STEP), and the last one ends where its
+    length says it does (VERIFY_END_SLACK). A picture that comes at no fixed
+    rate has holes by that; it is not called whole."""
+    if packets is None:
+        return f"{read} frames read, its packets could not be listed", True
+    step = 1 / src.fps
+    pictures = packets.pictures(step)
+    held = packets.count
+    if src.codec == "h264" and read < held and len(pictures) < held:
+        held = len(pictures)
+    else:
+        pictures = sorted(packets.times)
+    if not held - VERIFY_MAX_LEADING <= read <= held:
+        return f"{read} of {held} packets read through", True
+    first = None if first_read is None else first_read + packets.start
+    if read < held and not _only_leading_missing(pictures, packets.keyframe, first, read):
+        return f"{read} of {held} packets read through", False
+    if pictures:
+        longest, at = max(((b - a, a) for a, b in pairwise(pictures)), default=(0.0, 0.0))
+        if longest > VERIFY_MAX_STEP * step:
+            return (f"no picture for {longest:.2f} s at {at - packets.start:.2f} s", False)
+        end = pictures[-1] + step - packets.start
+    else:
+        end = held * step
+    length = src.video_duration_s or 0
+    if end < length - VERIFY_END_SLACK - step:
+        return f"the picture ends at {end:.2f} of {length:.2f} s", False
+    return "", False
 
 
 def _first_time(path: Path) -> float | None:
@@ -1788,9 +1958,8 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     copy's read-through) printed: verify_title on them, once they are known
     to cover the whole of it. `top` is the top rung's file (its video packets
     must be the frames idet read of the output), None for a copy (whose output
-    is the source read through: raw). `source`: the source, whose video
-    packets the frames read must all be (but VERIFY_MAX_UNDECODED a decoder
-    may not give: an open GOP's leading pictures); without it, as many as its
+    is the source read through: raw). `source`: the source, all of whose
+    picture the frames read must be (_not_read); without it, as many as its
     video's own duration holds. A file missing, or short of what it should
     cover, is no verdict (ok False, complete False): a print that failed to
     write is short, so it counts. `failed`: what the run said of a picture its
@@ -1805,14 +1974,11 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     if (verify_dir / VERIFY_FILES["matched"]).exists():
         matched = _idet_lines(verify_dir / VERIFY_FILES["matched"], ORDER_RUN_MADE)[0]
     if source is not None:
-        packets = _count_video_packets(source, video_index)
-        if packets is None or not packets - VERIFY_MAX_UNDECODED <= len(raw) <= packets:
-            return FieldsVerification(ok=False, frames=len(raw), complete=False,
-                                      why=f"{len(raw)} of {packets} packets read through",
-                                      **said)
-        if len(raw) < packets and not _only_leading_missing(
-                source, video_index, _first_time(verify_dir / VERIFY_FILES["raw"]), len(raw)):
-            failed = failed or f"{len(raw)} of {packets} packets read through"
+        why, unjudged = _not_read(plan.source, _source_packets(source, video_index), len(raw),
+                                  _first_time(verify_dir / VERIFY_FILES["raw"]))
+        if unjudged:
+            return FieldsVerification(ok=False, frames=len(raw), complete=False, why=why, **said)
+        failed = failed or why
     else:
         # As many as the video's own duration holds (not the container's:
         # audio may run on past the picture).
@@ -1821,12 +1987,16 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
             return FieldsVerification(ok=False, frames=len(raw), complete=False,
                                       why=f"{len(raw)} of {expected} frames read through",
                                       **said)
-    full = black = mafd = None
-    if (verify_dir / VERIFY_FILES["full"]).exists():
+    full = black = mafd = strips = None
+    if plan.sample_done in ("progressive", "none"):
+        # Whole frames are said of all of the picture (_source_readings).
         full, black = _full_lines(verify_dir / VERIFY_FILES["full"])
-        if len(full) != len(raw):
-            return FieldsVerification(ok=False, frames=len(raw), complete=False,
-                                      why=f"{len(full)} whole frames read of {len(raw)}", **said)
+        strips = [_idet_lines(verify_dir / VERIFY_FILES[k])[0] for k in FIELDS_STRIPS]
+        for name, read in zip(("whole", *FIELDS_STRIPS), (full, *strips), strict=True):
+            if len(read) != len(raw):
+                return FieldsVerification(ok=False, frames=len(raw), complete=False,
+                                          why=f"{len(read)} frames read of {len(raw)} ({name})",
+                                          **said)
     kept = None
     if top is None:
         out = raw
@@ -1848,37 +2018,38 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
             kept = _count_printed(verify_dir / VERIFY_FILES["kept"])
         if (verify_dir / VERIFY_FILES["mafd"]).exists():
             mafd = _mafd_lines(verify_dir / VERIFY_FILES["mafd"])
-    v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd)
+    v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips)
     if not failed:
         return v
     if v.ok:
         # What was read bears the word out: nothing to make again for it.
-        v = replace(v, ok=False, why=f"a picture was not decoded: {failed}", remake=False)
+        v = replace(v, ok=False, why=f"not read whole: {failed}", remake=False)
     return replace(v, undecoded=True)
 
 
-def _frames_printed(path: Path) -> list[dict[str, str]]:
+def _frames_printed(path: Path) -> Iterator[dict[str, str]]:
     """Each frame's keys in a metadata print, in order."""
-    frames: list[dict[str, str]] = []
-    try:
-        lines = path.read_text(errors="replace").splitlines()
-    except OSError:
-        return frames
-    for line in lines:
+    frame: dict[str, str] | None = None
+    for line in _print_lines(path):
         if line.startswith("frame:"):
-            frames.append({})
-        elif frames and "=" in line:
+            if frame is not None:
+                yield frame
+            frame = {}
+        elif frame is not None and "=" in line:
             key, _, value = line.strip().partition("=")
-            frames[-1][key] = value
-    return frames
+            frame[key] = value
+    if frame is not None:
+        yield frame
 
 
 def _full_lines(path: Path) -> tuple[list[str], list[bool]]:
     """The whole frame's idet verdicts and whether each frame is black
     (FULL_FRAME_CHECK)."""
-    frames = _frames_printed(path)
-    single = [f.get("lavfi.idet.single.current_frame", "undetermined") for f in frames]
-    return (_own_lines(single, path), ["lavfi.blackframe.pblack" in f for f in frames])
+    single, black = [], []
+    for f in _frames_printed(path):
+        single.append(sys.intern(f.get("lavfi.idet.single.current_frame", "undetermined")))
+        black.append("lavfi.blackframe.pblack" in f)
+    return _own_lines(single, path), black
 
 
 def _mafd_lines(path: Path) -> list[float]:
@@ -1895,11 +2066,7 @@ def _mafd_lines(path: Path) -> list[float]:
 
 def _count_printed(path: Path) -> int:
     """The frames a metadata print wrote one line for ("frame:N ...")."""
-    try:
-        return sum(1 for line in path.read_text(errors="replace").splitlines()
-                   if line.startswith("frame:"))
-    except OSError:
-        return 0
+    return sum(1 for line in _print_lines(path) if line.startswith("frame:"))
 
 
 def verify_copy(path: Path, video_index: int | None, verify_dir: Path,
@@ -1911,7 +2078,7 @@ def verify_copy(path: Path, video_index: int | None, verify_dir: Path,
     vin = f"0:{video_index}" if video_index is not None else "0:v:0"
     verify_dir.mkdir(parents=True, exist_ok=True)
     args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-i", str(path)]
-    graphs = _source_readings(plan, vin, verify_dir, ("raw", "full"))
+    graphs = _source_readings(plan, vin, verify_dir, True)
     for graph in graphs:
         args += ["-filter_complex", graph]
     for label in _check_labels(graphs):
@@ -1934,10 +2101,12 @@ def verify_copy(path: Path, video_index: int | None, verify_dir: Path,
 def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -> Fields:
     """What the source's pictures are as far as fields go (decision.FIELDS_*):
     for a source decision.SourceInfo.fields_examined names (up to 1088
-    lines, no Dolby Vision), idet over FIELDS_WINDOWS windows of
-    FIELDS_WINDOW_FRAMES frames each, as they are and after fieldmatch,
-    judged by decision.judge_fields; for any other, its mark alone
-    (fields_by_mark). HEVC coded as field pictures (hevc_field_pictures) is
+    lines, no Dolby Vision; those too where they are marked as fields), idet
+    over FIELDS_WINDOWS windows of FIELDS_WINDOW_FRAMES frames each, as they
+    are and after fieldmatch, judged by decision.judge_fields; for any other,
+    its mark alone (fields_by_mark). Where no format in fields exists for the
+    picture (SourceInfo.may_be_in_fields), its mark proves nothing: pictures
+    that do not show fields leave it as it is. HEVC coded as field pictures (hevc_field_pictures) is
     "field_pictures" where its pictures show no woven fields.
     `mark` is the source's field order where something other than the
     stream knows it better — a stored source record, for a copy of the
@@ -1950,7 +2119,13 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
     mark = _either_mark(src.field_order, mark)
     index = probe.get("video_index")
     vin = f"0:{index}" if index is not None else "0:v:0"
-    failed = replace(fields_by_mark(mark), found="unknown", by="failed")
+
+    def untold(fields: Fields) -> Fields:
+        if fields.found == "unknown" and not src.may_be_in_fields and not fields.order_seen:
+            return replace(fields, order="tff", order_by="default")
+        return fields
+
+    failed = untold(replace(fields_by_mark(mark), found="unknown", by="failed"))
     if src.height <= 0 or src.width <= 0:
         # A probe that could not read the picture's size tells nothing.
         log.warning("transcoder.fields.unreadable", path=str(path))
@@ -1965,7 +2140,7 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
         # are, their record keeping the original, whatever idet would read in
         # frames half as tall.
         return replace(fields_by_mark(mark), found="field_pictures", by="bitstream")
-    if not src.fields_examined():
+    if not src.fields_examined(mark):
         return fields_by_mark(mark)
     seconds = (probe.get("duration_ms") or 0) / 1000
     if seconds <= 0:
@@ -1980,7 +2155,6 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
     windows: list[FieldsWindow] = []
     for share in FIELDS_WINDOWS:
         start = video_seconds * share
-        window, why = _idet_window(path, vin, start)
         # A window short of FIELDS_WINDOW_FRAMES before the end of the title
         # read less than it should: no verdict. Near the end, all but a tenth
         # of what is left (and two frames: where a seek lands differs by one
@@ -1988,6 +2162,13 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
         left = (video_seconds - start) * (src.fps or 25.0)
         want = (FIELDS_WINDOW_FRAMES if left > FIELDS_WINDOW_FRAMES + src.fps
                 else min(left * 0.9, left - 2))
+        window, why = _idet_window(path, vin, start)
+        if why in (None, "no frame read") and len(window.single) < want:
+            # A seek in a transport stream lands between two keyframes, and
+            # the decoder gives nothing before the next one: once more, from
+            # far enough ahead.
+            earlier = start - FIELDS_SEEK_BACK_SECONDS
+            window, why = _idet_window(path, vin, earlier if earlier > 0 else None)
         if why is None and len(window.single) < want:
             why = f"{len(window.single)} of {round(want)} frames read"
         if why is not None:
@@ -1996,7 +2177,7 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
             log.warning("transcoder.fields.window_failed", path=str(path), start=start, why=why,
                         frames=len(window.single))
         windows.append(window)
-    return judge_fields(mark, windows, src.frame_rate)
+    return untold(judge_fields(mark, windows, src.frame_rate))
 
 
 def _either_mark(stream: str, stored: str | None) -> str:

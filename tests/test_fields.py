@@ -417,7 +417,10 @@ def _probe(codec: str, w: int, h: int, rate: str = "25/1", **video: object) -> d
     ("mpeg2video", "tt", 576, True), ("h264", "progressive", 1080, True),
     ("hevc", "progressive", 1080, True), ("vp9", "", 576, True), ("av1", "", 1080, True),
     ("hevc", "progressive", 1088, True), ("hevc", "progressive", 1440, False),
-    ("hevc", "progressive", 2160, False), ("h264", "tt", 2160, False),
+    ("hevc", "progressive", 2160, False),
+    # No format in fields is as tall: the mark is the container's mistake, as
+    # good as always, and the pictures say so.
+    ("h264", "tt", 2160, True), ("hevc", "tb", 2160, True),
 ])
 def test_which_sources_are_examined(codec: str, field_order: str, height: int,
                                     examined: bool) -> None:
@@ -425,12 +428,17 @@ def test_which_sources_are_examined(codec: str, field_order: str, height: int,
     assert src.fields_examined() is examined
 
 
-def test_dolby_vision_is_not_examined() -> None:
-    # No Dolby Vision profile is interlaced.
+def test_dolby_vision_is_not_examined_but_where_it_is_marked_as_fields() -> None:
+    # No Dolby Vision profile is interlaced: only a mark says otherwise, the
+    # stream's or a stored record's.
     record = {"side_data_type": "DOVI configuration record", "dv_profile": 7,
               "dv_bl_signal_compatibility_id": 6}
     src = SourceInfo.from_probe(_probe("hevc", 1920, 1080, side_data_list=[record]))
-    assert not src.fields_examined()
+    assert not src.fields_examined() and not src.fields_examined("progressive")
+    assert src.fields_examined("tb")
+    marked = SourceInfo.from_probe(_probe("hevc", 1920, 1080, side_data_list=[record],
+                                          field_order="tt"))
+    assert marked.fields_examined() and not marked.may_be_in_fields
     assert not SourceInfo.from_probe(_probe("hevc", 1920, 1080, codec_tag_string="dvh1")
                                      ).fields_examined()
 
@@ -855,6 +863,12 @@ FRAME = ("frame:0 pts:0 pts_time:0\nlavfi.idet.repeated.current_frame=neither\n"
          "lavfi.idet.single.current_frame={v}\nlavfi.idet.multiple.current_frame={v}\n")
 
 
+def _printed(args: list[str]) -> list[str]:
+    """The files the filters of a command print to."""
+    return [target for i, a in enumerate(args) if a == "-filter_complex"
+            for target in re.findall(r"file=([^\[\],;]+)", args[i + 1])]
+
+
 def _fake_ffmpeg(raw: str, matched: str, runs: list[list[str]], trace: str = ""):
     """subprocess.run as ffmpeg answers the examination: idet's verdict `raw`
     of every frame as it is and `matched` after fieldmatch, written to the
@@ -862,14 +876,14 @@ def _fake_ffmpeg(raw: str, matched: str, runs: list[list[str]], trace: str = "")
     def run(args, **_kw):
         runs.append(args)
         if "-filter_complex" in args:
-            graph = args[args.index("-filter_complex") + 1]
-            for target in re.findall(r"file=([^\[\],;]+)", graph):
-                v = raw if "raw.txt" in target or "side.txt" in target else matched
+            for target in _printed(args):
+                v = matched if re.search(r"/[tb]ff\.txt", target) else raw
                 if target.endswith((ff.IDET_OWN_SUFFIX, ff.IDET_FLIPPED_SUFFIX)):
                     # idet never calls a field order there: combed frames read
                     # undetermined.
                     v = "progressive" if v == "progressive" else "undetermined"
-                Path(target).write_text(FRAME.format(v=v) * 200)
+                # Two frames are printed past the 200 the output takes.
+                Path(target).write_text(FRAME.format(v=v) * 202)
             return subprocess.CompletedProcess(args, 0, "", "")
         return subprocess.CompletedProcess(args, 0, "", trace)
     return run
@@ -901,9 +915,26 @@ def test_the_examination_reads_five_windows_of_the_middle_of_the_picture(
                 "[r]crop=w=trunc(iw*0.15/4)*4:h=ih:x=trunc(iw*0.85/4)*4:y=0[rs];"
                 "[ls][rs]hstack,idet,") in graph
         # Each read by the frame's own lines too, as it is and upside down.
-        assert graph.count(",idet=intl_thres=1000000,metadata=mode=print:file=") == 8
+        assert graph.count(",idet=intl_thres=1000000,metadata=mode=print:key=") == 8
         assert graph.count(",vflip,idet=intl_thres=1000000,") == 4
-        assert a.count("-frames:v") == 4 and "-hwaccel" not in a
+        assert a.count("-frames:v") == 14 and "-hwaccel" not in a
+
+
+def test_the_strips_cover_the_height_of_the_picture_and_share_it() -> None:
+    # A ticker of a twentieth of the height lies whole in one of them,
+    # wherever it runs.
+    crops = {}
+    for crop in ff.FIELDS_STRIPS.values():
+        for h in (480, 576, 720, 1080, 1088):
+            said = re.fullmatch(r"crop=w=iw:h=(.+):x=0:y=(.+),copy", crop)
+            tall, at = (eval(e, {"ih": h, "trunc": int}) for e in said.groups())
+            assert tall % 4 == at % 4 == 0 and 0 <= at <= at + tall <= h
+            crops.setdefault(h, []).append((at, at + tall))
+    for h, strips in crops.items():
+        assert len(strips) == 10 and strips[0][0] == 0 and h - strips[-1][1] < 4
+        ticker = 0.05 * h - 8
+        assert all(any(a <= at and at + ticker <= b for a, b in strips)
+                   for at in range(0, int(h - ticker) - 4))
 
 
 def test_a_frame_whole_by_its_own_lines_is_no_combed_one(tmp_path: Path) -> None:
@@ -985,15 +1016,23 @@ def test_a_window_short_of_its_frames_before_the_end_fails_the_examination(
 
     def run(args, **kw):
         result = full(args, **kw)
-        if len(runs) == 3:
-            graph = args[args.index("-filter_complex") + 1]
-            for target in re.findall(r"file=([^\[\],;]+)", graph):
+        if len(runs) in short:
+            for target in _printed(args):
                 Path(target).write_text(FRAME.format(v="progressive") * 120)
         return result
 
     monkeypatch.setattr(ff.subprocess, "run", run)
+    short = {3, 4}
     f = ff.examine_fields(SRC, _probe("mpeg2video", 720, 576, field_order="tb"))
     assert (f.found, f.by) == ("unknown", "failed")
+    # A seek in a transport stream lands between two keyframes, and nothing is
+    # decoded before the next one: read once more, from 10 s ahead.
+    runs.clear()
+    short = {3}
+    f = ff.examine_fields(SRC, _probe("mpeg2video", 720, 576, field_order="tb"))
+    assert (f.found, f.by, f.frames) == ("progressive", "pictures", 1000)
+    assert [a[a.index("-ss") + 1] for a in runs] == [
+        "6.000", "18.000", "30.000", "20.000", "42.000", "54.000"]
 
 
 def test_the_windows_lie_across_the_picture_and_its_end_is_read_to_a_frame_or_two(
@@ -1075,7 +1114,8 @@ def test_a_field_pictures_check_that_cannot_tell_fails_safe(
     # A large remux that runs past the time, a run that fails, or one that
     # sees no sequence parameter set is no "not field pictures": the source
     # gets a keeping word whatever its size, and the safe chain where its
-    # mark names the order to run it in; where it names none, it is copied.
+    # mark names the order to run it in; where it names none, or is no proof
+    # (no format in fields is 2160 lines tall), it is copied.
     def run(args, **_kw):
         if "trace_headers" not in args:
             pytest.fail("examined after an unknown field-pictures check")
@@ -1088,8 +1128,8 @@ def test_a_field_pictures_check_that_cannot_tell_fails_safe(
 
     monkeypatch.setattr(ff.subprocess, "run", run)
     assert ff.hevc_field_pictures(SRC, "0:0") is None
-    for height in (1080, 2160):
-        for mark, mode in (("tb", "encode"), ("progressive", "copy")):
+    for height, taken in ((1080, "encode"), (2160, "copy")):
+        for mark, mode in (("tb", taken), ("progressive", "copy")):
             probe = _probe("hevc", 1920, height, field_order=mark)
             with capture_logs() as logs:
                 f = ff.examine_fields(SRC, probe)

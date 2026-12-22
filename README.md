@@ -488,8 +488,7 @@ encoded (`none`), or video that is deinterlaced at its frame rate
 (`deinterlaced-frame`), the encode reads the whole title through, every
 frame of the source and of its output, and the word stands only where
 nothing in it says otherwise, with no part left unread and no failure
-anywhere ([The
-read-through](#the-read-through)). Elsewhere the title is made again with the
+anywhere ([The read-through](#the-read-through)). Elsewhere the title is made again with the
 chain that is safe for what it holds, and the record says what was done and
 what the sample had said.
 
@@ -502,7 +501,8 @@ what the sample had said.
 | film and video mixed; a film whose cadence breaks, repeats fields, has whole parts or is mostly undetermined | the field-matched chain | the source's | `field-matched` |
 | whole frames, marked as fields | none: copied where its codec allows (read through once), else encoded with `setfield=prog` | the source's | `progressive`, read through |
 | whole frames, marked progressive or not marked | as before (`setfield=prog` where not marked) | the source's | `none`, an encode read through |
-| fields in one order too few to make a source marked progressive (or not marked) over | as before, its fields left woven | the source's | `fields-left` (found `mixed`) |
+| fields in one order too few to make a source marked progressive (or not marked) over; whole frames with fields in a strip of the picture alone (a ticker over a film), whatever the mark | as before, its fields left woven | the source's | `fields-left` (found `mixed`) |
+| anything of more than 8 bits a sample but whole frames: video, film, a mixture, or nothing the pictures can tell | `bwdif=mode=send_frame:parity=<order>:deint=all` (video at the field rate where that is set and idet saw the order) | the source's | `deinterlaced-frame` (`deinterlaced-field`) |
 | HEVC field pictures (below) | none: copied as before | the field rate, half as tall | `fields-kept` |
 | nothing the pictures can tell, or nothing read, where the mark names an order | the field-matched chain | the source's | `unexamined` |
 | fields, or nothing to tell, where neither idet nor the mark names an order | none that takes one: as before, its frames left as they are | the source's | `fields-left` (fields seen), `unexamined` |
@@ -520,6 +520,14 @@ progressive). Whole frames pass through as they are but where `fieldmatch`
 itself marks one (the finest detail); a 3:2 film comes out at 29.97, every
 film frame kept and one in five shown twice (a little judder, nothing lost).
 
+`fieldmatch` reads 8 bits a sample: ffmpeg cuts a deeper picture down ahead of
+it without a word, and the package's 10 bits would hold 8. So no source of
+more than 8 bits takes that chain, nor `decimate` after it. All of it is
+deinterlaced at the frame rate, a film too, whose frames then come from one
+of their two fields each (half of its lines); its record says
+`deinterlaced-frame` beside what was found (`film`, `telecine`, `mixed`,
+`unknown`).
+
 ### The record
 
 `renditions.json`'s `scan` ([Rendition contract](#rendition-contract-transcoder--packager))
@@ -535,7 +543,10 @@ whole title showed (`mixed` where the sample saw whole frames only; `film`
 for a 3:2 film with parts decimate would thin). A title the read-through did
 not reach to its end (`verified.complete` false) is left as it was made,
 `verified.ok` false beside its word; a decimated one is made again all the
-same. `scan.frameRate`
+same. A count that was not made is left out, never 0 or null: `seen` and
+`blindRun` for a word that is not said of whole frames, all but `frames` for a
+title read short, `matchedCombed` and its like of the sample where a window
+was not read after `fieldmatch`. `scan.frameRate`
 is the package's frame rate (25/1 at the frame rate of a 25-frame source,
 50/1 at its field rate).
 
@@ -550,21 +561,22 @@ was found. Every partial, missing or blind basis writes `unexamined`, or
 
 | Path | `scan.found` | On what evidence |
 | --- | --- | --- |
-| Not examined: taller than 1088 lines, or Dolby Vision | `unexamined`; `unknown` where marked as fields | the mark alone (`judgedBy: mark`) |
+| Not examined: taller than 1088 lines, or Dolby Vision, and not marked as fields | `unexamined` | the mark alone (`judgedBy: mark`) |
+| The same, marked as fields | as any other source; `unknown`, `unexamined` and nothing done where its pictures tell nothing | the sample, and what follows for it below |
 | A codec skipped (unmarked HEVC, AV1) | no such path: every source up to 1088 lines is examined, whatever its codec | – |
 | The examination fails: no frame read, a window that times out, fails or reads short, no duration, no picture size, an HEVC field-pictures check that can't tell | `unknown` (`judgedBy: failed`) | nothing |
 | The sample determines fewer than 50 frames | `unknown` (`judgedBy: mark`) | the sample |
 | HEVC field pictures | `field-pictures` (`judgedBy: bitstream`) | `field_seq_flag` in the parameter sets, the first 5 s |
 | Copy, marked progressive or not marked, whole frames by the sample | no `renditions.json`, so no scan | the sample; the package is the original's video bit for bit |
-| Copy of whole frames marked as fields, read through, nothing seen | `progressive` | every frame, the middle and the whole frame |
+| Copy of whole frames marked as fields, read through, nothing seen | `progressive` | every frame: the middle, the whole frame and every strip of it |
 | the same, fields in the middle | `mixed`, made as a field-matched encode | the whole title |
 | the same, short woven runs, or fields in the margins | `mixed`, the copy as it is | the whole title, the whole frame |
 | the same, a stretch idet could not see, or not read to the end | `unexamined` | the whole title, or the sample |
-| Encode, whole frames by the sample (`progressive` or `none`), read through, nothing seen | `progressive` | every source and output frame, the middle and the whole frame |
+| Encode, whole frames by the sample (`progressive` or `none`), read through, nothing seen | `progressive` | every source and output frame: the middle, the whole frame and every strip of it |
 | the same, fields in the middle | `mixed`, made again field-matched | the whole title |
 | the same, short woven runs, or fields in the margins | `mixed`, the package as made (woven as its source) | the whole title, the whole frame |
 | the same, a stretch idet could not see, or not read to the end (an empty or short print among it) | `unexamined` | the whole title, or the sample |
-| Fields in one order too few to make it over (`fields-left`) | `mixed` | the sample |
+| Fields in one order too few to make it over, or in a strip of the picture alone (`fields-left`) | `mixed` | the sample |
 | Fields, or nothing to tell, where nothing names an order: left as it is, copied or encoded | the sample's finding (`film`, `fields`, `mixed`, `unknown`) | the sample |
 | Field-matched: film, film and video mixed, a film that can't be decimated | `film`, `mixed` | the sample (and the whole title, where it was made again) |
 | Decimated: a 3:2 film | `telecine` | the sample; the whole title read through for decimate's drops |
@@ -574,6 +586,7 @@ was found. Every partial, missing or blind basis writes `unexamined`, or
 | Deinterlaced at the field rate, read through | `fields` | the sample; the whole title read through |
 | the same, whole frames or repeated fields in it | `mixed`, the package as made at the field rate (every moment kept) | the whole title |
 | the same, a part in the other order | `fields`, made again at the frame rate | the whole title |
+| Any of them made again, where that second encode failed | what the whole title showed; the first package, or the copy, stands with its own word, `verified.ok` false and `why` saying both | the whole title |
 
 A copy of a source marked progressive, or not marked, whose sample is whole
 frames is not read through: its package is the original's video bit for bit,
@@ -583,9 +596,10 @@ scan, and its record says nothing of fields.
 ### The examination
 
 Before a source is planned, a sample of its frames goes through ffmpeg's
-`idet`, as the frames are, after `fieldmatch` in either field order, and the
-strips at both sides, in one decode on the CPU (1,000 frames). It chooses
-the chain. Each rule sits where made clips put it: those of
+`idet`: the middle of the picture as the frames are and after `fieldmatch`
+in either field order, the strips at both its sides, and strips over the
+whole height, in one decode on the CPU (1,000 frames). It chooses the
+chain. Each rule sits where made clips put it: those of
 `tests/test_fields_real.py` (every moment of some of them numbered,
 `tests/fieldcode.py`) and sets of clips drawn field by field, whose every
 frame's truth is known (film in 3:2, 2:2 and shifted, 50i, 60i, whole frames,
@@ -610,13 +624,14 @@ an output, 30 (a slow film's: 16 at most).
 
 | Rule | Value | Why there |
 | --- | --- | --- |
-| Examined | every source at most 1088 lines tall, whatever its mark or codec; no Dolby Vision | ffprobe's mark is the first picture's: an MPEG-2 stream of 2 s of 25p, then 50i, reads progressive. Woven frames coded as progressive pictures read progressive, or nothing, in H.264, HEVC, VP9, AV1 and MPEG-4 alike. No Dolby Vision profile is interlaced |
+| Examined | every source at most 1088 lines tall, whatever its mark or codec, but Dolby Vision; a taller one and Dolby Vision where they are marked as fields | ffprobe's mark is the first picture's: an MPEG-2 stream of 2 s of 25p, then 50i, reads progressive. Woven frames coded as progressive pictures read progressive, or nothing, in H.264, HEVC, VP9, AV1 and MPEG-4 alike. No format in fields is taller than 1080 lines and no Dolby Vision profile is interlaced: their mark is the container's mistake, which the pictures show, and where they tell nothing nothing is done to them; within its caps such a source is copied as any other |
 | The mark | the stream's; a stored source record's (`sourceFieldOrder` in the worker record) where it gives one; where either says fields, the one that does | a copy of a source keeps its video bit for bit, but its fMP4 reads `unknown` where the source said `tb` |
 | Where | 5 windows of 200 frames, from 10, 30, 50, 70 and 90 % of the video's duration (its own, where its stream says it) | a title's start is its logos and black; five places see a programme's parts. What lies between the windows the read-through sees |
 | What of the picture | its middle: 10 % of the width off each side, 15 % of the height off the top and the bottom, the offsets in multiples of 4 lines | a broadcaster's logo in fields over a dark film frame is all idet sees of it: a made MPEG-2 film transfer reads 9 TFF frames of 157 determined uncropped and 0 cropped. A 2.39:1 film's letterbox bars in a 16:9 frame are 12.8 % of its height each. An offset of an odd line would make the top field the bottom one |
+| Strips | all of the height too, in ten strips of 15 % of it, one every 10 %, the whole width, each by itself. One is in fields where `idet` calls 15 of its frames in a row one way, or 100 of 200 (video it calls whole now and then) | idet sums over all the lines it is given: a ticker in fields of 8 % of the height under a film that pans or shakes leaves both the middle and the whole frame reading whole, every frame, wherever it runs, also where it lies half in the margin. In its strip it combs for as long as it moves (89 frames in a row and more). Strips a tenth apart hold a ticker of 5 % whole. A strip in which only the edge of something moves combs in 5 frames in a row at the most, the finest detail crawling by in 8, whole titles that roll by two lines a frame in 13 |
 | Each window | "whole" where fewer than 5 % of its determined frames (and 10) are combed, as they are and after fieldmatch (a short window, cut short by the end, whose few frames comb is blind); "detail" where they comb in both orders (under 80 % one way); else "film" where fieldmatch leaves at most 5 % combed, never 5 in a row; "video" where every sign of it holds (below); "unsure" for anything else | a 3:2 film combs in 2 of 5 frames, whole frames in at most 1 %. Fields come in one order, fine detail misread as combing in both. Film after fieldmatch: at most about 2 % left combed, but 5 to 10 % of a small object's film and 6 to 23 % of an animation's on twos or threes (unsure, so mixed). Whole frames that comb only after fieldmatch are fields too dark to be seen as they are: unsure |
 | A video window | all of: at least 70 % of its frames combed; at least 70 % of the determined ones left so by fieldmatch; no 10 whole frames without a combed one between; no 3 repeated fields within 10 frames; the strips at its sides, 15 % of the middle's width each, combed in at least 60 % of their determined frames, where half of them are determined | deinterlacing rebuilds every frame from one field, so it is done only where nothing speaks for a film. Each figure is the worst window of the made videos found `fields`. Combed: 79 %, a 3:2 film crawling by 63 %. Left by fieldmatch: 70 %, a film shifted by a field 39 %. Whole in a row: 9. Repeats: 2 at cuts, a 3:2 part 4. Sides: 75 %, titles in fields over a 3:2 film 41 %, over whole frames 0 %. A slow video at a low bit rate falls short of them, loses nothing by it, and is `mixed` |
-| Progressive | every window whole | one window that is not whole frames rules it out, whatever the rest's share: a 50i part filling one window is 19 % of the sample. Windows that comb in both orders, and no fields in one: `unknown`, whatever the mark, never called whole |
+| Progressive | every window whole, and no strip in fields. A strip in fields beside whole windows: found `mixed`, `fields-left`, nothing deinterlaced (the film under a ticker would lose half of its lines) | one window that is not whole frames rules it out, whatever the rest's share: a 50i part filling one window is 19 % of the sample. Windows that comb in both orders, and no fields in one: `unknown`, whatever the mark, never called whole |
 | Made over, marked progressive or none | fields in one order in at least 20 % of the determined frames and 50 | the share chooses the processing: below it the source is left as it is, `fields-left`, found `mixed` |
 | Video | every window that sees is video, the strips at the sides show it in one of them at least (titles in fields over a held picture show nothing there), and its repeats keep no 3:2 cadence over half the blocks that see one | a film body with credits in fields is whole windows and a video one, which would be deinterlaced whole, every film frame rebuilt from one field (about 1.1 dB): mixed instead. A telecined film under grain that fieldmatch could not put back still keeps its cadence over 75 % of its blocks: mixed |
 | Film | every window that sees is film or whole, one at least film | whole windows are a film's frames whole already |
@@ -643,9 +658,9 @@ frames may be decoded on the GPU for it, fields never:
   to the rungs as they are read, so one reading is both the source's and the
   output's);
 - where whole frames are said (`progressive`, `none`), `idet` on the whole of
-  every source frame, the margins the middle leaves out with it (a ticker, a
-  logo), and `blackframe` (98 % of its pixels black): what decides whether
-  `progressive` can be found;
+  every source frame, the margins the middle leaves out with it (a logo), and
+  `blackframe` (98 % of its pixels black), and `idet` on each strip of it (a
+  ticker): what decides whether `progressive` can be found;
 - for a decimated film, `decimate=mixed=1` on the same frames as the encode's
   `decimate`, which drops a frame only in a cycle that holds a near-duplicate
   of the frame before it, and `scdet` for each frame's mean difference from
@@ -659,19 +674,32 @@ frames may be decoded on the GPU for it, fields never:
   least (`scdet`'s mean difference), or the cycle is still.
 
 A copy of whole frames marked as fields is decoded once through for it (the
-middle and the whole frame). The source's frames must be all its video's
-packets (but two, an open GOP's leading pictures a decoder may not give, shown
-before the first keyframe), the output's all the top rung's packets: a print
-that failed to write (a full disk) is short and counts as not read. A picture
-the decoder could not read, or not whole (`ffmpeg.DECODE_ERRORS`, or a frame
-missing anywhere else), makes `verified.complete` and `ok` false; the frames
-that were read still decide whether the title is made again. The word stands
-when:
+middle, the whole frame and the strips). It was read whole
+(`verified.complete`) only where all of this holds:
+
+- as many source frames as its video has packets, but for an open GOP's
+  leading pictures, shown before the first keyframe, which a decoder may not
+  give (16 at the most). H.264 may code each field as a picture of its own,
+  a packet each, half a frame apart: there two packets are a frame;
+- no hole: no picture comes more than 1.75 frames after the one before it.
+  So a source whose pictures come at no fixed rate is not called whole;
+- the last picture ends where the video's length says, to half a second and a
+  frame;
+- as many output frames as the top rung has packets, and as many of each
+  reading as of the others: a print that failed to write (a full disk) is
+  short;
+- no word from the decoder of a picture it could not read, or not whole, and
+  none from the file's reader of an end before the end or bytes that are none
+  of the file's (`ffmpeg.DECODE_ERRORS`).
+
+Where it does not, `ok` is false too; the frames that were read still decide
+whether the title is made again, if they are as many as the video has but for
+those 16. The word stands when:
 
 | Word | The whole title must show |
 | --- | --- |
 | every word | every source frame read, every output frame read (the source's as many as the rate change makes them); no more combed output frames than 0.2 % of those determined (and 2), never 2 in a row |
-| `progressive`, `none` | every chunk of 200 source frames whole in the middle, and nowhere 5 frames in a row combed one way there (else made again, found `mixed`); and to be found `progressive`: no 2 frames in a row combed one way anywhere, the middle or the whole frame, no chunk of the whole frame in fields (else found `mixed`, the package as made: as woven as its source), and no 50 frames in a row, not black, that `idet` leaves undetermined (else found `unexamined`: woven flat colour reads undetermined, and a stretch idet cannot see is no evidence) |
+| `progressive`, `none` | every chunk of 200 source frames whole in the middle, and nowhere 5 frames in a row combed one way there (else made again, found `mixed`); and to be found `progressive`: no 2 frames in a row combed one way anywhere, the middle or the whole frame, no chunk of the whole frame in fields, no strip of it in fields (15 frames in a row combed one way, or 100 of 200; else found `mixed`, the package as made: as woven as its source), and no 50 frames in a row, not black, that `idet` leaves undetermined (else found `unexamined`: woven flat colour reads undetermined, and a stretch idet cannot see is no evidence) |
 | `deinterlaced-field` | every chunk in fields combing in the order taken; nowhere 5 frames in a row the other way (else made again at the frame rate); and found `fields` only without 10 whole frames in a row (each shown twice, made from one field) and without 3 repeated fields within 10 frames (a 3:2 part): else the package stands at the field rate, which keeps every moment, found `mixed` |
 | `deinterlaced-frame` | no 10 whole frames in a row and no 3 repeated fields within 10 frames: a film there, each frame of it made from one of its two fields, would have lost half of its lines (else made again field-matched, found `mixed`) |
 | `inverse-telecine`, decimated | every frame `decimate` dropped a near-duplicate of the frame before it: the output as many frames as its twin put out, and every cycle's drop clearly the least different; no 5-frame block off the 3:2 cadence; every chunk film or whole after fieldmatch |
@@ -680,14 +708,20 @@ when:
 Where the chain does not stand, the title is made again with the chain that
 is safe for what it holds: video with a part in the other order at the frame
 rate (`deinterlaced-frame`), anything else with the field-matched chain,
-never decimated (`field-matched`), at most once. Its `verified` is the first
-encode's read-through, which refused it. A title not read through, or not to
+never decimated (`field-matched`; of more than 8 bits, at the frame rate:
+`deinterlaced-frame`), at most once. Its `verified` is the first encode's
+read-through, which refused it. The second encode is written to a folder of
+its own beside the first package (so the inbox holds two for a while) and
+takes its place once it is whole; where it fails (no room for two, say) the
+first one stands, the word its own, `verified.ok` false. A title not read through, or not to
 its end (`verified.complete` false: no verdict), is left as it was made,
 `verified.ok` false beside its word and whole frames found `unexamined`, but
 for a decimated one, which is made again: a decimate stands only where its
 output shows every dropped frame a near-duplicate. The read-through logs
 `transcoder.item.fields_verified`, a title made again
-`transcoder.item.fields_remade`.
+`transcoder.item.fields_remade`, a second encode that failed
+`transcoder.encode.again_failed`. With no room in the temporary folder a title
+is made all the same, not read through (`transcoder.fields.no_room`).
 
 The output check allows two things by rule, both at a title's edges: a
 moment shown in one field of the title's first or last frame only, which no
@@ -724,9 +758,23 @@ does not bear out costs a second encode of the whole title. A copy's
 read-through is one decode of the whole title on the CPU, where the copy
 itself decodes nothing.
 
+The readings are printed to the temporary folder (`/tmp`) and removed once
+they are judged. For a title of 200,000 frames (two hours and a quarter at
+25 a second), measured: 830 MB for whole frames, 36 files, and 420 MB for a
+3:2 film, 11 files. They are read line by line: the transcoder's own memory
+rises by 60 MB while it judges them, in 4 seconds.
+
 Known limits: HEVC coded as field pictures, copied, plays as its pictures
 are, each a field, half as tall; a field-matched film that cuts to video
-shows one frame twice at the join; a field-matched film cut after its
+shows one frame twice at the join; whole frames marked as fields that idet
+cannot judge (a still, a dark or a flat picture, the finest detail) go
+through the field-matched chain (up to 1088 lines, at 8 bits; deeper ones are
+deinterlaced), which can soften some of them, and are found `unknown`; a
+small thing in fields that takes little of a strip's width (a clock in a
+corner) over a moving film may go unseen; a ticker in fields over a film in
+fields is not told apart from it; packets gone from the very end of a file
+that was written anew after, its length with them, leave nothing to miss them
+by; a field-matched film cut after its
 pulldown may lose an orphan field at a cut (a film frame shown in one field
 only, which fieldmatch pairs away); a woven stretch idet cannot see that is
 shorter than 50 frames goes unseen; titles in fields over a film are left
@@ -993,13 +1041,14 @@ gives its encoder (`p010le`, or `yuv420p` for 8 bits).
 
 A source of whole frames is read through for fields in the same run
 ([The read-through](#the-read-through)) on the GPU's decode as on the
-CPU's: the frames for the rungs stay in GPU memory, and two copies of each
+CPU's: the frames for the rungs stay in GPU memory, and four copies of each
 come down (`hwdownload`, in the planar layout the CPU's decoders give) for
 `idet`, whose filters are the CPU path's to the letter. NVDEC decodes
 bit-exactly, so it reads the same frames; tried with another GPU decoder in
 its place (VideoToolbox, 8 and 10 bits), the frames for the encoder and every
 verdict were the CPU path's. The CPU then does the reading instead of the
-decoding: `idet` on one thread for the whole frame and one for its middle.
+decoding: `idet` on one thread for the whole frame, one for its middle and
+two for its strips.
 
 NVENC now and then sizes the DPB of an HEVC encode one frame larger than
 its own and raises its level to fit it: a 720p rung from level 3.1 to

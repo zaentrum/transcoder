@@ -73,22 +73,27 @@ them):
     partial basis (the sample alone, a copy or a read-through that did not
     reach the end, a source not examined) are "unexamined"
     (decision.FOUND_UNEXAMINED); a source left as it is with fields in one
-    order too few to make it over is "mixed".
+    order too few to make it over, or in a strip of the picture alone (a
+    ticker over a film), is "mixed".
   * `done`, what was done (decision.SCAN_DONE): "inverse-telecine" (a film
     at its own frames), "progressive" (whole frames, as found),
     "deinterlaced-field" (video at the field rate, in the order idet saw),
-    "deinterlaced-frame" (video at the frame rate: every second moment
-    dropped), "field-matched" (film and video mixed, or a film not
+    "deinterlaced-frame" (at the frame rate: every second moment of video
+    dropped, every second line of a film; anything in fields of more than 8
+    bits, which fieldmatch does not read), "field-matched" (film and video mixed, or a film not
     decimated or not sure), "fields-kept" (HEVC field pictures),
     "fields-left" (fields too few to make a source marked progressive over,
-    left as they are; or fields whose order nothing names), "unexamined"
+    or in a strip of the picture alone, left as they are; or fields whose
+    order nothing names), "unexamined"
     (nothing told, or nothing read: the safe chain, or nothing where no
     order is named) or "none" (marked progressive, nothing found).
     inverse-telecine, progressive and deinterlaced-field
     (decision.SCAN_RELEASES) say the package lost nothing to its fields:
     each stands only where the whole title, read through as it was encoded,
     bears it out; elsewhere the title is made again with the safe chain,
-    and `done` says that chain's word.
+    and `done` says that chain's word. Where that second encode fails, the
+    first package stands, its word its own, `verified.ok` false, and `why`
+    says both.
   * `order`: the field order the filters took ("tff" or "bff"), `orderBy`
     what named it ("pictures" or "mark"), `orderSeen` whether idet saw it
     so. `order` and `orderBy` are null where nothing names an order: no
@@ -104,15 +109,16 @@ them):
     after fieldmatch in `order`, the 3:2 blocks, the windows: 5 of 200 frames
     at most, 1000 in all), whole numbers, each counted, so a 0 is a count;
     null when no examination read a frame, and `matchedCombed`,
-    `matchedDetermined`, `matchedRun` null where a window was not read after
-    fieldmatch.
+    `matchedDetermined`, `matchedRun` left out where a window was not read
+    after fieldmatch. The strips over the picture's height are read too, and
+    have no count here.
   * `verified`: what the read-through of the whole title found, null where
     none ran. `ok`: whether `sampleDone` stands; `why`: the reason it does
     not; `sampleDone`, `sampleFound`: the sample's `done` and `found`. `ok`
     false beside a `done`: the title was made again with the chain `done`
     names (its `verified` is the first encode's, which refused it), or left
     as it was made (not read to the end, or found "mixed" or "unexamined"
-    without another chain).
+    without another chain, or the second encode failed).
 
     Read are two streams, frame by frame, by idet in the encode's own run (a
     copy: in a run of its own): the source's video as decoded, and the output,
@@ -120,11 +126,13 @@ them):
     are scaled and encoded; for "progressive", "none" and a copy the output is
     the source. The encoded file is not decoded, its packets are counted. Of
     each frame the middle is read (FIELDS_CROP), for "progressive" and "none"
-    the whole frame too. "Combed" is a frame idet calls TFF or BFF, unless its
+    the whole frame and the strips over its height (FIELDS_STRIPS) too, each
+    by itself. "Combed" is a frame idet calls TFF or BFF, unless its
     own lines show it whole (ffmpeg.whole_by_own_lines). A chunk is
     FIELDS_WINDOW_FRAMES (200) source frames in a row, the last one shorter.
     decision.verify_title judges the counts, by the limits named here;
-    nothing after the transcoder needs to judge them again:
+    nothing after the transcoder needs to judge them again. A count that was
+    not made is left out, never 0 or null:
 
       * `frames`: source frames read.
       * `chunksInFields`: chunks in which at least 5 % of the frames idet
@@ -146,24 +154,31 @@ them):
       * `combedOutRun`: the most combed frames of the output in a row; 2
         refuse every word.
       * `droppedDistinct`: frames decimate dropped that were no near-duplicate
-        of the one before; one refuses "inverse-telecine".
+        of the one before; one refuses "inverse-telecine". 0 where nothing is
+        decimated, as the next is.
       * `uncertainCycles`: 5-frame cycles in which decimate's drop is no clear
         duplicate; one refuses "inverse-telecine".
       * `seen`: source frames combed in runs of 2 or more in one order,
         counted in the middle and again in the whole frame (there also every
-        frame of a chunk in fields); one makes "progressive" and "none"
-        `found` "mixed", nothing made again. 0 for any other word, and where
-        another limit had refused already.
+        frame of a chunk in fields), and those of each strip combed 15 or
+        more in a row, or in half of a chunk (decision.STRIP_FIELDS_RUN); one
+        makes "progressive"
+        and "none" `found` "mixed", nothing made again. Left out for any
+        other word.
       * `blindRun`: the most source frames in a row that idet leaves
         undetermined in the whole frame and that are not black (at least 98 %
         of the pixels under a luma of 32: ffmpeg.FULL_FRAME_CHECK); 50 make
         "progressive" and "none" `found` "unexamined", nothing made again.
-        0 as for `seen`.
-      * `complete`: whether every picture was read (as many source frames as
-        the stream has packets, but for 2 leading pictures shown before the
-        first keyframe; as many output frames as the encoded file has; no
-        decoder error, ffmpeg.DECODE_ERRORS); false: `ok` false, and the
-        counts are of the frames read, or 0 where the read stopped short.
+        Left out as `seen` is.
+      * `complete`: whether every picture was read: as many source frames as
+        the stream has pictures in its packets (two packets a picture where
+        H.264 codes each field by itself), but for the leading pictures shown
+        before the first keyframe, 16 at most; no hole between two pictures
+        and none missing at the end, by their times and the stream's length;
+        as many output frames as the encoded file has; no error of the
+        decoder's or the file reader's (ffmpeg.DECODE_ERRORS). false: `ok`
+        false, and the counts are of the frames read, left out where none
+        was.
 
 No renditions.json at all (the default single rendition when the source
 needs no work) means: package the original source, exactly as before. A
@@ -196,13 +211,12 @@ def scan_record(plan: Plan) -> dict[str, Any]:
     encoded = any(r.mode == "encode" for r in plan.rungs)
     idet = None
     if f.frames:
-        matched = ((f.matched_combed, f.matched_determined, f.matched_run) if f.matched_read
-                   else (None, None, None))
+        matched = ({"matchedCombed": f.matched_combed, "matchedDetermined": f.matched_determined,
+                    "matchedRun": f.matched_run} if f.matched_read else {})
         idet = {"frames": f.frames, "tff": f.tff, "bff": f.bff, "progressive": f.progressive,
                 "undetermined": f.undetermined, "repeatedTop": f.repeated_top,
-                "repeatedBottom": f.repeated_bottom,
-                "matchedCombed": matched[0], "matchedDetermined": matched[1],
-                "matchedRun": matched[2], "cadenceBlocks": f.cadence_blocks,
+                "repeatedBottom": f.repeated_bottom, **matched,
+                "cadenceBlocks": f.cadence_blocks,
                 "otherBlocks": f.other_blocks, "blindBlocks": f.blind_blocks,
                 "windows": {"film": f.film_windows, "video": f.video_windows,
                             "whole": f.whole_windows, "unsure": f.unsure_windows,
@@ -224,17 +238,18 @@ def scan_record(plan: Plan) -> dict[str, Any]:
 
 def _verified(plan: Plan) -> dict[str, Any] | None:
     """The whole title's read-through (Plan.verification), null where the
-    sample's word needed none."""
+    sample's word needed none. A count that was not made is left out."""
     v = plan.verification
     if v is None:
         return None
+    counts = {"frames": v.frames, "chunksInFields": v.chunks_in_fields,
+              "otherOrder": v.other_order, "offCadence": v.off_cadence, "repeats": v.repeats,
+              "matchedUnsure": v.matched_unsure, "combedOut": v.combed_out,
+              "combedOutRun": v.combed_out_run, "droppedDistinct": v.dropped_distinct,
+              "uncertainCycles": v.uncertain_cycles, "seen": v.seen, "blindRun": v.blind_run}
     return {"ok": v.ok, "why": v.why or None, "sampleDone": v.sample_done or plan.sample_done,
             "sampleFound": v.sample_found or plan.fields.found.replace("_", "-"),
-            "frames": v.frames, "chunksInFields": v.chunks_in_fields,
-            "otherOrder": v.other_order, "offCadence": v.off_cadence, "repeats": v.repeats,
-            "matchedUnsure": v.matched_unsure, "combedOut": v.combed_out,
-            "combedOutRun": v.combed_out_run, "droppedDistinct": v.dropped_distinct,
-            "uncertainCycles": v.uncertain_cycles, "seen": v.seen, "blindRun": v.blind_run,
+            **{name: count for name, count in counts.items() if count is not None},
             "complete": v.complete and not v.undecoded}
 
 

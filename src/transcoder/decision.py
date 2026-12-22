@@ -63,6 +63,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from itertools import groupby
 from typing import Any
 
 import structlog
@@ -143,7 +144,8 @@ INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
 #
 #   * which sources: every one at most FIELDS_MAX_HEIGHT lines tall (no
 #     interlaced format is taller than 1080 lines), whatever its mark or its
-#     codec, but Dolby Vision (no profile of it is interlaced);
+#     codec, but Dolby Vision (no profile of it is interlaced); those two
+#     only where they are marked as fields (SourceInfo.fields_examined);
 #   * where: FIELDS_WINDOWS windows of FIELDS_WINDOW_FRAMES frames each, from
 #     10, 30, 50, 70 and 90 % of the duration (none known: one from the
 #     start), each read from the nearest keyframe before;
@@ -151,7 +153,10 @@ INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
 #     side and FIELDS_CROP_Y of its height off its top and bottom (offsets in
 #     multiples of 4 lines, so each field stays the field it is), where a
 #     broadcaster's logo, clock or ticker in fields and a letterbox's bars
-#     are;
+#     are; and all of its height in strips as wide as it is, each by itself,
+#     FIELDS_STRIP_Y of its height, one every FIELDS_STRIP_STEP (so a ticker
+#     a twentieth of the height lies whole in one): a ticker in fields under a
+#     moving film is lost in the sum over a larger picture;
 #   * what idet says, of each frame: as it is (single-frame TFF, BFF,
 #     progressive, undetermined, and repeated top or bottom field), and after
 #     fieldmatch in either field order (what is still combed once the fields
@@ -166,8 +171,11 @@ INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
 #     FILM_MAX_RESIDUE_RUN (orphan fields at cuts, grain: one here and
 #     there); "video" where every sign of it holds (VIDEO_MIN_COMBED and the
 #     constants after it); "unsure" for anything else;
-#   * progressive: every window whole: one window that is not rules it out,
-#     whatever the rest's share;
+#   * progressive: every window whole, and no strip in fields: one window that
+#     is not rules it out, whatever the rest's share. A strip in fields
+#     (STRIP_FIELDS_RUN) beside whole windows is fields seen and left as they
+#     are (Fields.left_combed): no chain here takes a ticker apart from the
+#     film over it;
 #   * a source marked progressive or not marked is made over only where its
 #     fields in one order reach MARKED_PROGRESSIVE_MIN_SHARE of the
 #     determined frames (and MARKED_PROGRESSIVE_MIN_FRAMES): below that it
@@ -198,6 +206,12 @@ INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
 #     duration, a probe without the picture's size, an HEVC field-pictures
 #     check that could not tell): the safe chain, found "unknown".
 #
+# The safe chain matches fields (fieldmatch), which knows 8 bits a sample and
+# no more: ffmpeg cuts deeper pictures down for it without a word. So a source
+# of more than FIELDMATCH_MAX_BITS never takes it: all of the above but whole
+# frames, film too, is deinterlaced at the frame rate, and its record says so
+# ("deinterlaced-frame").
+#
 # A chain that takes a field order runs only where something names one (idet
 # or the mark, below). Where nothing does, the order is not guessed: the
 # source is left as it is, copied or encoded as any other, and its record
@@ -211,7 +225,18 @@ FIELDS_WINDOWS = (0.1, 0.3, 0.5, 0.7, 0.9)
 FIELDS_WINDOW_FRAMES = 200
 FIELDS_CROP_X = 0.10
 FIELDS_CROP_Y = 0.15
+FIELDS_STRIP_Y = 0.15
+FIELDS_STRIP_STEP = 0.10
+# A strip is in fields where idet calls this many of its frames in a row one
+# way, or half of FIELDS_WINDOW_FRAMES (video idet calls whole every now and
+# then). A ticker holds for as long as it runs (the made clips': 89 frames at
+# the least, where it stays); a strip in which little but the edge of something
+# moves combs a few frames in a row at the most (5, whole titles rolling two
+# lines a frame 13).
+STRIP_FIELDS_RUN = 15
+STRIP_FIELDS_SHARE = 0.5
 FIELDS_MAX_HEIGHT = 1088
+FIELDMATCH_MAX_BITS = 8
 FIELDS_MIN_DETERMINED = 50
 FIELDS_MIN_SHARE = 0.05
 FIELDS_MIN_FRAMES = 10
@@ -1046,15 +1071,22 @@ class SourceInfo:
             return None
         return f"Dolby Vision {what} needs a tone-mapping encode; kept the original"
 
-    def fields_examined(self, mark: str | None = None) -> bool:
-        """Whether the source's pictures are examined for fields before it is
-        planned (FIELDS_*): whatever its mark or codec, when it is at most
-        FIELDS_MAX_HEIGHT lines tall and no Dolby Vision (whose profiles are
-        all progressive). `mark` is not read: the stream's or a stored
-        record's, it decides no examination."""
-        del mark
+    @property
+    def may_be_in_fields(self) -> bool:
+        """Whether a format in fields exists for a picture like it: at most
+        FIELDS_MAX_HEIGHT lines tall, and no Dolby Vision (whose profiles are
+        all progressive)."""
         dolby_vision = self.dv_profile is not None or self.codec_tag in DOVI_ONLY_SAMPLE_ENTRIES
         return 0 < self.height <= FIELDS_MAX_HEIGHT and not dolby_vision
+
+    def fields_examined(self, mark: str | None = None) -> bool:
+        """Whether the source's pictures are examined for fields before it is
+        planned (FIELDS_*): whatever its mark or codec where it may be in
+        fields; any other (a UHD picture, Dolby Vision) where its mark says
+        fields, `mark` or its own: the container's mistake, as good as
+        always, which its pictures show."""
+        marked = {self.field_order, (mark or "").lower()} & INTERLACED_FIELD_ORDERS
+        return self.may_be_in_fields or (self.height > 0 and bool(marked))
 
 
 @dataclass(frozen=True)
@@ -1102,7 +1134,8 @@ class Fields:
     unsure_windows: int = 0
     detail_windows: int = 0
     # Fields in one order, too few to make a source marked progressive (or
-    # not marked) over: left as it is, its record keeping the original.
+    # not marked) over, or in a strip of whole frames alone (a ticker): left
+    # as it is, its record keeping the original.
     left_combed: bool = False
     cadence_blocks: int = 0
     other_blocks: int = 0
@@ -1175,6 +1208,8 @@ class FieldsWindow:
     # The single-frame verdicts of the strips at its sides (FIELDS_SIDE_X),
     # where titles rolling over a film are not.
     side: tuple[str, ...] = ()
+    # Those of the strips over the picture's height, each by itself.
+    strips: tuple[tuple[str, ...], ...] = ()
 
 
 def _blocks(single: tuple[str, ...], repeated: tuple[str, ...]) -> tuple[int, int, int]:
@@ -1273,18 +1308,18 @@ class FieldsVerification:
     what each counts, of which stream, and the limit verify_title judges it
     by is said at the record's `verified` (renditions.py). `sample_done`,
     `sample_found`: what the sample said, which the record keeps where the
-    title is made again."""
+    title is made again. A count is None where it was not made, never 0."""
     ok: bool
     why: str = ""
-    frames: int = 0
-    chunks_in_fields: int = 0
-    other_order: int = 0
-    off_cadence: int = 0
-    repeats: int = 0
-    matched_unsure: int = 0
-    combed_out: int = 0
-    combed_out_run: int = 0
-    dropped_distinct: int = 0
+    frames: int | None = None
+    chunks_in_fields: int | None = None
+    other_order: int | None = None
+    off_cadence: int | None = None
+    repeats: int | None = None
+    matched_unsure: int | None = None
+    combed_out: int | None = None
+    combed_out_run: int | None = None
+    dropped_distinct: int | None = None
     sample_done: str = ""
     sample_found: str = ""
     # False where the read did not reach the end (no file, fewer frames than
@@ -1300,12 +1335,12 @@ class FieldsVerification:
     # What the whole title showed where it differs from the sample ("mixed",
     # "unexamined", "film"; "" for nothing new).
     found: str = ""
-    # Frames combed in runs one way that no refusal took up, the longest
+    # Frames combed in runs one way in any part of the picture, the longest
     # stretch idet could not see (not black), and decimate's cycles whose
     # drop is no clear duplicate.
-    seen: int = 0
-    blind_run: int = 0
-    uncertain_cycles: int = 0
+    seen: int | None = None
+    blind_run: int | None = None
+    uncertain_cycles: int | None = None
     # The field order the whole title's own frames name ("tff", "bff"; "" for
     # none), which a remake takes where the sample named none.
     order: str = ""
@@ -1325,7 +1360,8 @@ def _order_seen(tff: int, bff: int) -> str:
 def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[str] | None,
                  out: list[str] | None, kept: int | None = None,
                  full: list[str] | None = None, black: list[bool] | None = None,
-                 mafd: list[float] | None = None) -> FieldsVerification:
+                 mafd: list[float] | None = None,
+                 strips: Sequence[list[str]] = ()) -> FieldsVerification:
     """Whether the whole title bears out the sample's word (plan.sample_done),
     from idet's verdicts of every frame: as the frames are (`raw`,
     `repeated`), after fieldmatch (`matched`, for a film's chain) and of the
@@ -1333,7 +1369,8 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
     as the sample's windows: the word stands only where no chunk says
     otherwise. `kept`: the frames decimate's twin in mixed mode put out (a
     decimated plan's), which drops a frame only in a cycle that has a
-    near-duplicate.
+    near-duplicate. `full`, `strips`: whole frames' readings of the whole
+    frame and of the strips over its height.
 
       * progressive, none: every chunk whole, and nowhere
         VERIFY_MAX_FIELDS_RUN frames combed in a row in one order (a short
@@ -1380,11 +1417,23 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
     combed_out = sum(v in COMBED for v in out) if out else 0
     run_out = _longest_run(tuple(out)) if out else 0
     decimated = plan.made_progressive == "inverse_telecine"
-    distinct = max(0, kept - len(out)) if decimated and kept is not None and out else 0
+    # Nothing is dropped of a title that is not decimated: none, counted.
+    distinct = (0 if not decimated else max(0, kept - len(out))
+                if kept is not None and out else None)
+    uncertain = 0 if not decimated else _uncertain_cycles(mafd) if mafd is not None else None
     facts = dict(frames=len(raw), chunks_in_fields=in_fields, other_order=other,
                  off_cadence=off, repeats=repeats, matched_unsure=unsure,
-                 combed_out=combed_out, combed_out_run=run_out, dropped_distinct=distinct,
+                 combed_out=combed_out if out is not None else None,
+                 combed_out_run=run_out if out is not None else None,
+                 dropped_distinct=distinct, uncertain_cycles=uncertain,
                  order=_order_seen(raw.count("tff"), raw.count("bff")), **said)
+    seen = blind = 0
+    if word in ("progressive", "none"):
+        seen = _seen(raw) + sum(map(_strip_in_fields, strips))
+        if full:
+            seen += _seen(full) + _in_fields(full)
+        blind = _blind_run(full if full else raw, black)
+        facts.update(seen=seen, blind_run=blind)
     out_det = sum(v != "undetermined" for v in out) if out else 0
     if out is not None and (combed_out > max(VERIFY_MAX_COMBED_FRAMES,
                                              VERIFY_MAX_COMBED_OUT * out_det)
@@ -1408,8 +1457,6 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
         # lines gone. Made again, whole frames left whole.
         return FieldsVerification(ok=False, why=f"{film} in the title", found="mixed", **facts)
     if word == "inverse-telecine":
-        uncertain = _uncertain_cycles(mafd) if decimated and mafd is not None else 0
-        facts["uncertain_cycles"] = uncertain
         if decimated and (kept is None or not out or mafd is None):
             return FieldsVerification(ok=False, why="decimate's drops were not read", found="film",
                                       **facts)
@@ -1432,17 +1479,10 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
             return FieldsVerification(ok=False, why="repeated fields", **facts)
     if word in ("progressive", "none"):
         # Found "progressive" only for nothing seen and nothing hidden, in
-        # the middle and in the whole frame (`full`): short woven runs and
-        # parts in the margins (a ticker) are "mixed", a stretch idet could
-        # not see "unexamined". The package stands as made, woven as the
-        # source was: no worse than weaving.
-        seen = _seen(raw) + (_seen(full) if full else 0)
-        if full:
-            full_chunks = [tuple(full[i:i + size]) for i in range(0, len(full), size)]
-            seen += sum(len(c) for c in full_chunks
-                        if _window_kind(c, ()) not in ("whole", "blind", "detail"))
-        blind = _blind_run(full if full else raw, black)
-        facts.update(seen=seen, blind_run=blind)
+        # the middle, in the whole frame and in every strip of it: short
+        # woven runs and parts of the picture (a ticker) are "mixed", a
+        # stretch idet could not see "unexamined". The package stands as made,
+        # woven as the source was: no worse than weaving.
         if seen:
             return FieldsVerification(ok=False, why="woven frames in the title", remake=False,
                                       found="mixed", **facts)
@@ -1465,6 +1505,27 @@ def _seen(verdicts: list[str]) -> int:
             total += run
         run, last = (1, v) if v in COMBED else (0, None)
     return total
+
+
+def _in_fields(verdicts: list[str]) -> int:
+    """Frames of the chunks of FIELDS_WINDOW_FRAMES that comb one way
+    (_window_kind), of a picture no fieldmatch was read of."""
+    size = FIELDS_WINDOW_FRAMES
+    chunks = [tuple(verdicts[i:i + size]) for i in range(0, len(verdicts), size)]
+    return sum(len(c) for c in chunks if _window_kind(c, ()) not in ("whole", "blind", "detail"))
+
+
+def _strip_in_fields(verdicts: Sequence[str]) -> int:
+    """Frames of a strip of the picture in which it is in fields: those idet
+    calls TFF or BFF in runs of STRIP_FIELDS_RUN or more one way, or those of
+    the chunks of FIELDS_WINDOW_FRAMES it calls so in STRIP_FIELDS_SHARE of
+    it, whichever are more."""
+    size = FIELDS_WINDOW_FRAMES
+    runs = ((v, sum(1 for _ in run)) for v, run in groupby(verdicts))
+    chunks = (verdicts[i:i + size] for i in range(0, len(verdicts), size))
+    one_way = (max(c.count("tff"), c.count("bff")) for c in chunks)
+    return max(sum(n for v, n in runs if v in COMBED and n >= STRIP_FIELDS_RUN),
+               sum(n for n in one_way if n >= STRIP_FIELDS_SHARE * size))
 
 
 def _blind_run(verdicts: list[str], black: list[bool] | None) -> int:
@@ -1546,6 +1607,12 @@ def judge_fields(mark: str, windows: list[FieldsWindow], frame_rate: str = "") -
                  cadence_blocks=on, other_blocks=off, blind_blocks=blind)
     if frames == 0 or any(w.failed for w in windows):
         return Fields(found="unknown", by="failed", **facts)
+    # A ticker in fields over whole frames, say.
+    strips = any(_strip_in_fields(strip) for w in windows for strip in w.strips)
+    if strips and (determined < FIELDS_MIN_DETERMINED or not (
+            kinds["film"] or kinds["video"] or kinds["unsure"] or kinds["whole"])):
+        # Nothing but the strips could be judged.
+        return Fields(found="mixed", by="pictures", **facts)
     if determined < FIELDS_MIN_DETERMINED:
         # The pictures can't tell, whatever the mark.
         return Fields(found="unknown", by="mark", **facts)
@@ -1558,8 +1625,8 @@ def judge_fields(mark: str, windows: list[FieldsWindow], frame_rate: str = "") -
         if kinds["detail"]:
             if not marked_fields:
                 facts.update(order="tff", order_by="default", order_seen=False)
-            return Fields(found="unknown", by="pictures", **facts)
-        return Fields(found="progressive", by="pictures", **facts)
+            return Fields(found="mixed" if strips else "unknown", by="pictures", **facts)
+        return Fields(found="progressive", by="pictures", left_combed=strips, **facts)
     f = Fields(found="progressive", by="pictures", **facts)
     if not marked_fields and max(tff, bff) < max(MARKED_PROGRESSIVE_MIN_FRAMES,
                                                  MARKED_PROGRESSIVE_MIN_SHARE * determined):
@@ -1750,12 +1817,16 @@ class Plan:
         encoded marked progressive, or copied), "fields_kept" (HEVC field
         pictures, as they are), or "none" (marked progressive, nothing found
         by its pictures). "none" too where fields are, or may be, and
-        nothing names their order: not guessed, nothing is done."""
+        nothing names their order: not guessed, nothing is done. No source of
+        more than FIELDMATCH_MAX_BITS is field-matched, nor decimated:
+        whatever it holds is "deinterlaced"."""
         found, f = self.fields.found, self.fields
         if found == "field_pictures":
             return "fields_kept"
         if f.may_hold_fields and not f.order_named:
             return "none"
+        if f.may_hold_fields and self.source.bit_depth > FIELDMATCH_MAX_BITS:
+            return "deinterlaced"
         if found == "telecine":
             return "inverse_telecine"
         if found == "fields":
@@ -1768,9 +1839,11 @@ class Plan:
 
     @property
     def deinterlace_rate(self) -> str:
-        """The rate video is deinterlaced at: the setting's, but the field
-        rate only in a field order idet saw (Fields.order_seen)."""
-        return "field" if self.deinterlace == "field" and self.fields.order_seen else "frame"
+        """The rate a source is deinterlaced at: the setting's, but the field
+        rate only for video throughout, in a field order idet saw
+        (Fields.order_seen)."""
+        return ("field" if self.deinterlace == "field" and self.fields.order_seen
+                and self.fields.found == "fields" else "frame")
 
     @property
     def scan_done(self) -> str:
@@ -1787,7 +1860,9 @@ class Plan:
         """The word the title is made again as where the read-through did not
         bear the sample's word out (`verification` not ok): video with a part
         in the other order at the frame rate ("deinterlaced-frame"), anything
-        else with the field-matched chain, never decimated ("field-matched").
+        else with the field-matched chain, never decimated ("field-matched"),
+        or, of more than FIELDMATCH_MAX_BITS, at the frame rate too (and as it
+        is where it was made so).
         A decimated plan not read through at all is made again too (it is
         decimated only where its output shows every dropped frame a
         near-duplicate); any other one not read through, or not to its end
@@ -1811,6 +1886,8 @@ class Plan:
             return None
         if word == "deinterlaced-field" and v.why == "fields in the other order":
             return "deinterlaced-frame"
+        if self.source.bit_depth > FIELDMATCH_MAX_BITS:
+            return "deinterlaced-frame" if word != "deinterlaced-frame" else None
         return "field-matched"
 
     @property
@@ -1872,12 +1949,16 @@ class Plan:
         ("progressive", decoded once through). A copy of a source marked
         progressive, or not marked, is the original's video bit for bit:
         not read through. Nor is a title made again (its plan carries the
-        read-through that refused the first one)."""
+        read-through that refused the first one), nor film or a mixture
+        deinterlaced for its bits (FIELDMATCH_MAX_BITS), which is no word of
+        nothing lost."""
         if self.verification is not None:
             return False
         word = self.sample_done
         if self.all_copy:
             return word == "progressive"
+        if self.made_progressive == "deinterlaced" and self.fields.found != "fields":
+            return False
         return word in SCAN_READ_THROUGH and self.fields.by == "pictures" and self.fields.frames > 0
 
     @property

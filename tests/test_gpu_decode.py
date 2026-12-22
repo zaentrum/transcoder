@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import time
@@ -241,14 +242,15 @@ def test_whole_frames_are_read_through_on_the_gpus_decode(tmp_path: Path, probe:
     assert g_cpu.startswith(f"[0:0]{chain}[fout];[fout]format=")
     assert g_cuda == f"[0:0]{chain}[fout];[fout]format=cuda[ov0]"
     # A copy of each comes down for idet. The readings are the CPU path's, to
-    # the letter, and go to the same files: the middle, and the whole frame
-    # with what is black.
+    # the letter, and go to the same files: the middle, the whole frame with
+    # what is black, and the strips over its height, five in a graph.
     assert read_cuda == [g.replace("[0:0]", f"[0:0]hwdownload,{down},") for g in read_cpu]
-    labels = ["[vck_raw]", "[vck_full]"]
-    assert [g[g.rindex("["):] for g in read_cpu] == labels
-    assert ["blackframe" in g for g in read_cpu] == [False, True]
+    labels = ["[vck_raw]", "[vck_full]", *(f"[vck_{k}]" for k in ff.FIELDS_STRIPS)]
+    assert [re.findall(r"\[vck_\w+\]", g) for g in read_cpu] == [
+        labels[:1], labels[1:2], labels[2:7], labels[7:]]
+    assert ["blackframe" in g for g in read_cpu] == [False, True, False, False]
     for args in (cpu, cuda):
-        assert [args[i + 1] for i, a in enumerate(args) if a == "-map"][-2:] == labels
+        assert [args[i + 1] for i, a in enumerate(args) if a == "-map"][-12:] == labels
     assert cpu[-16:] == cuda[-16:]
 
 
@@ -961,7 +963,8 @@ def test_the_worker_reads_whole_frames_through_on_the_gpus_decode(encodes, monke
     [(args, fallback)] = encodes.calls
     assert args[6:6 + len(CUDA_DECODE_ARGS)] == CUDA_DECODE_ARGS
     for command in (args, fallback):
-        assert command.count("[vck_raw]") == command.count("[vck_full]") == 1
+        for kind in ("raw", "full", *ff.FIELDS_STRIPS):
+            assert command.count(f"[vck_{kind}]") == 1
     assert " decode=cuda " in steps.steps[-1][1]["details"]
 
 

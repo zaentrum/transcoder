@@ -415,7 +415,112 @@ def test_a_damaged_picture_in_the_middle_is_not_a_complete_read(
         "unexamined", "progressive", False, False), scan
     # One missing, no more than a decoder may leave out at the start.
     assert scan["verified"]["frames"] == SECONDS * 25 - missing
-    assert scan["verified"]["why"] == f"a picture was not decoded: {why}"
+    assert scan["verified"]["why"] == f"not read whole: {why}"
+
+
+# --------------------------------------------- a ticker in fields over a film
+def _ticker_film(path: Path, seconds: int, enable: str = "1", at: int = 234) -> Path:
+    """Film that pans at 25 frames, a ticker of a tenth of its height over it
+    that moves at 50 fields a second, `at` lines from its top."""
+    return _make(
+        path, [picture(1056, 288, "25", seconds), f"testsrc2=s=1056x28:r=50:d={seconds}"],
+        "[0]crop=352:288:x=mod(n*3\\,700):y=0[film];"
+        "[1]crop=352:28:x=mod(n*3\\,700):y=0,tinterlace=mode=interleave_top[tape];"
+        f"[film][tape]overlay=x=0:y={at}:enable='{enable}':shortest=1,setfield=tff",
+        ["-c:v", "mpeg2video", "-flags", "+ildct+ilme", "-q:v", "2"], complex_graph=True,
+        seconds=seconds)
+
+
+@pytest.mark.parametrize(("at", "done", "whole"), [
+    # Over the margin the middle leaves out: the middle of the picture, and
+    # all of it, read whole.
+    (256, "fields-left", 5),    # the lowest lines
+    (232, "fields-left", 5),    # where a picture is sure to be seen
+    # In the middle, where so low a picture shows it without its strip.
+    (140, "field-matched", 0),
+])
+def test_a_ticker_in_fields_over_a_film_is_found(tmp_path: Path, at: int, done: str,
+                                                 whole: int) -> None:
+    ok, client, inbox = _run(tmp_path, _ticker_film(tmp_path / "ticker.mkv", 12, at=at))
+    assert ok and f"scan=mixed:pictures:{done}@25/1 " in str(client.steps[-1][1]["details"])
+    scan = _contract(inbox)["scan"]
+    assert scan["idet"]["windows"]["whole"] == whole
+    if done == "fields-left":    # its film is not deinterlaced for it
+        assert scan["filter"] == "setfield=prog"
+
+
+def test_a_ticker_between_the_windows_of_two_minutes_is_found(tmp_path: Path) -> None:
+    # 130 s: the windows are 200 frames long and lie 26 s apart.
+    src = _ticker_film(tmp_path / "long.mkv", 130, enable="between(t,25,28)", at=232)
+    ok, client, inbox = _run(tmp_path, src)
+    assert ok and "scan=mixed:pictures:progressive@25/1 " in str(client.steps[-1][1]["details"])
+    scan = _contract(inbox)["scan"]
+    # As many frames as asked for, no two more a window.
+    assert (scan["idet"]["frames"], scan["idet"]["windows"]["whole"]) == (1000, 5)
+    v = scan["verified"]
+    assert (v["ok"], v["complete"], v["why"], v["frames"], v["chunksInFields"]) == (
+        False, True, "woven frames in the title", 3250, 0)
+    assert v["seen"] >= 60
+
+
+# ------------------------------------------------- whether all of it was read
+def test_a_transport_stream_is_read_whole(tmp_path: Path) -> None:
+    # Its keyframes 10 s apart: a seek lands between two of them, and nothing
+    # is decoded before the next one.
+    src = _make(tmp_path / "whole.ts", [picture(352, 288, "25", 60)], "setfield=tff",
+                ["-c:v", "libx264", "-preset", "ultrafast", "-x264-params",
+                 "tff=1:keyint=250:min-keyint=250:scenecut=0"], seconds=60)
+    ok, _client, inbox = _run(tmp_path, src)
+    scan = _contract(inbox)["scan"]
+    assert ok and scan["found"] == "progressive" and 950 <= scan["idet"]["frames"] <= 1000, scan
+    v = scan["verified"]
+    assert (v["ok"], v["complete"], v["frames"]) == (True, True, 1500), v
+
+
+@pytest.mark.parametrize(("damage", "why"), [
+    # 10 s of whole groups of pictures gone from the middle: what is left
+    # decodes without a complaint.
+    ("hole", "no picture for 10.04 s at 23.96 s"),
+    ("cut", "file ended prematurely"),
+])
+def test_a_title_with_a_hole_or_a_cut_end_is_not_read_whole(tmp_path: Path, damage: str,
+                                                            why: str) -> None:
+    whole = _make(tmp_path / "whole.mkv", [picture(352, 288, "25", 60)], "setfield=tff",
+                  ["-c:v", "libx264", "-preset", "ultrafast", "-x264-params",
+                   "tff=1:keyint=25:min-keyint=25:scenecut=0"], seconds=60)
+    src = tmp_path / "damaged.mkv"
+    if damage == "hole":
+        _copied(whole, src, bsf="noise=drop='between(n,600,849)'")
+    else:
+        data = whole.read_bytes()
+        src.write_bytes(data[:int(len(data) * 0.95)])
+    ok, _client, inbox = _run(tmp_path, src)
+    assert ok
+    scan = _contract(inbox)["scan"]
+    v = scan["verified"]
+    assert (scan["found"], v["ok"], v["complete"]) == ("unexamined", False, False), scan
+    assert v["why"] == f"not read whole: {why}"
+
+
+# ------------------------------------------------------ more than 8 bits
+def test_a_10_bit_film_in_fields_keeps_its_bits(tmp_path: Path) -> None:
+    # A film shifted by a field, which fieldmatch would put back at 8 bits.
+    src = _make(tmp_path / "film10.mkv", [picture(720, 576, "50", 4)],
+                "format=yuv420p10le,framestep=2,fps=50,trim=start_frame=1,setpts=PTS-STARTPTS,"
+                "tinterlace=mode=interleave_top,setfield=tff",
+                ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "12", "-x265-params",
+                 "log-level=error"], extra=["-field_order", "tb"])
+    ok, client, inbox = _run(tmp_path, src)
+    assert ok and "scan=film:pictures:deinterlaced-frame@25/1 " in str(
+        client.steps[-1][1]["details"])
+    scan = _contract(inbox)["scan"]
+    assert (scan["filter"], scan["verified"]) == (
+        "bwdif=mode=send_frame:parity=tff:deint=all", None)
+    fmt = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=pix_fmt", "-of", "default=nk=1:nw=1",
+                          str(inbox / "prepared.mkv")], capture_output=True, text=True,
+                         check=True).stdout.strip()
+    assert fmt == "yuv420p10le"
 
 
 def test_a_cut_inside_an_open_gop_is_read_completely(tmp_path: Path) -> None:
