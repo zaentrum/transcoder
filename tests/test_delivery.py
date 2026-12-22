@@ -355,16 +355,19 @@ def test_a_stop_ends_the_pause_between_two_tries(loop: Loop) -> None:
 def test_a_stop_ends_the_wait_for_a_report(loop: Loop) -> None:
     broker = loop.broker(SILENT)
     flush = broker.flush
+    waits: list[float] = []
 
     def flush_and_stop(timeout: float) -> int:
         broker.stop.set()
+        waits.append(timeout)
         return flush(timeout)
 
     broker.flush = flush_and_stop
-    started = loop.clock.now
     logs = loop.run(broker)
     # The try in flight has SEND_STOP_SECONDS more, and no other follows.
-    assert kafka.SEND_STOP_SECONDS <= loop.clock.now - started <= 10
+    # (The last flush is the loop's own, as it shuts down.)
+    assert waits[-1] == 5
+    assert kafka.SEND_STOP_SECONDS <= sum(waits[:-1]) <= kafka.SEND_STOP_SECONDS + 1
     assert len(broker.sends) == 1
     assert broker.stop.waited == [1]
     assert broker.did("commit") == []
