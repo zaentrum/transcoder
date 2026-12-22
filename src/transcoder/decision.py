@@ -246,12 +246,12 @@ STRIP_FIELDS_RUN = 15
 STRIP_FIELDS_SHARE = 0.5
 # Titles that roll by whole or half lines a frame comb as video does, by one
 # order from first to last or by their own lines too, there in every second
-# frame; thin letters leave idet undetermined in all but a few. A window that
-# combs is in fields only where this share of its frames is determined, and
-# their own lines comb this many frames in a row one way (FieldsWindow.own), or
-# repeat fields as a 3:2 pulldown does; else it is doubtful, and nothing is made
-# over for it.
-OWN_MIN_DETERMINED = 0.25
+# frame; thin letters leave idet undetermined in most of them and comb in the
+# rest. A window that combs is in fields only where this share of its frames is
+# determined, and their own lines comb this many frames in a row one way
+# (FieldsWindow.own), or where it repeats fields as a 3:2 pulldown does; else it
+# is doubtful, and nothing is made over for it.
+OWN_MIN_DETERMINED = 0.5
 OWN_FIELDS_RUN = 5
 FIELDS_MAX_HEIGHT = 1088
 FIELDMATCH_MAX_BITS = 8
@@ -1771,10 +1771,10 @@ def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
     if max(w_tff, w_bff) < FIELDS_MIN_ORDER_SHARE * w_either:
         return "detail"
     if own is not None and (
-            w_det < OWN_MIN_DETERMINED * len(single)
-            or sum(v in COMBED for v in own) < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det)
-            or not (max(_longest_run_of(own, o) for o in COMBED) >= OWN_FIELDS_RUN
-                    or _repeats_fields(repeated))):
+            sum(v in COMBED for v in own) < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det)
+            or not (_repeats_fields(repeated)
+                    or (w_det >= OWN_MIN_DETERMINED * len(single)
+                        and max(_longest_run_of(own, o) for o in COMBED) >= OWN_FIELDS_RUN))):
         return "doubtful"
     if not matched:
         return "unsure"
