@@ -29,7 +29,9 @@ packager must segment with the same segmentSeconds.
 the coded size, the frame rate, HDR, and the container's duration
 (`durationMs`) and overall bit rate (`bitRate`, bit/s; null when ffprobe
 has none). The packager forwards it to the catalog, which keeps it as
-the title's source asset.
+the title's source asset. Its `sizeBytes` and `qh1` are the packager's
+alone: they name the file the run read, as it was before the run
+(sourcefile.py), and it refuses the handoff for any other.
 
 `timestampOffset` is the shift (seconds) ffmpeg applied to every source
 timestamp before encoding (minus the source's earliest timestamp — e.g.
@@ -54,6 +56,7 @@ from typing import Any
 
 from .decision import Encoders, Plan
 from .ffmpeg import RungResult
+from .sourcefile import SourceFile
 
 CONTRACT_VERSION = 1
 RENDITIONS_FILE = "renditions.json"
@@ -68,6 +71,7 @@ def build_contract(
     duration_ms: int,
     source_start_time: float = 0.0,
     source_bit_rate: int | None = None,
+    made_from: SourceFile | None = None,
 ) -> dict[str, Any]:
     by_id = {r.rung.id: r for r in results}
     seconds = duration_ms / 1000 if duration_ms > 0 else 0
@@ -124,6 +128,8 @@ def build_contract(
             "hdr": plan.source.hdr,
             "durationMs": duration_ms if duration_ms > 0 else None,
             "bitRate": source_bit_rate,
+            **({} if made_from is None else
+               {"sizeBytes": made_from.size_bytes, "qh1": made_from.qh1}),
         },
         "video": video,
     }

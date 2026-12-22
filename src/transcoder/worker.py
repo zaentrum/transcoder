@@ -73,6 +73,7 @@ from .katalog import (
     Unrecorded,
 )
 from .renditions import build_contract, write_contract
+from .sourcefile import read_source_file
 
 log = structlog.get_logger(__name__)
 
@@ -280,6 +281,13 @@ def _process_one(
 
     t0 = time.monotonic()
     try:
+        # The file as it is before anything reads it: the handoff names it.
+        source_file = read_source_file(Path(item.path))
+    except OSError as e:
+        log.exception("transcoder.source.unreadable", item_id=item.id, error=str(e)[:300])
+        client.upsert_step(item.id, "failed", error=f"source file: {e}"[:500])
+        return False
+    try:
         probe = ffprobe(Path(item.path))
     except TranscodeError as e:
         log.exception("transcoder.probe.failed", item_id=item.id, error=str(e)[:300])
@@ -414,6 +422,8 @@ def _process_one(
                 duration_ms=int(probe.get("duration_ms") or 0),
                 source_start_time=float(probe.get("start_time") or 0.0),
                 source_bit_rate=_bit_rate(probe.get("bit_rate")),
+                # Fails the run where the file changed while it was encoded.
+                made_from=source_file.unchanged(),
             ),
         )
     except (TranscodeError, OSError) as e:

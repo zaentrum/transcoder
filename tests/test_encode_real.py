@@ -28,6 +28,7 @@ from transcoder.config import DEFAULT_EXTRA_LADDER
 from transcoder.decision import CPU_ENCODERS, Caps, SourceInfo, VulkanDevice, parse_ladder
 from transcoder.ffmpeg import DOVI_RESHAPE_CHAIN, EncodeSettings, ffprobe, vulkan_preflight
 from transcoder.katalog import ClaimedExtra, ClaimedItem, LibraryRecord
+from transcoder.sourcefile import qh1
 from transcoder.worker import _inbox_dir, _process_one
 
 
@@ -181,6 +182,7 @@ def test_cpu_ladder_aligns_lower_rungs_to_source_keyframes(tmp_path: Path, h264_
     assert contract["source"] == {
         "codec": "h264", "width": 1280, "height": 720, "frameRate": "24000/1001", "hdr": False,
         "durationMs": int(float(fmt["duration"]) * 1000), "bitRate": int(fmt["bit_rate"]),
+        "sizeBytes": h264_clip.stat().st_size, "qh1": qh1(h264_clip),
     }
     assert [(v["id"], v["mode"], v["file"], v["width"], v["height"]) for v in contract["video"]] \
         == [("v0", "copy", None, 1280, 720), ("v1", "encode", "v1.mkv", 854, 480),

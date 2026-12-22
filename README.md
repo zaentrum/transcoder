@@ -147,7 +147,8 @@ Per item, in its [inbox](#inbox):
   "timestampOffset": 0.021,
   "backend": "nvenc",
   "source": {"codec": "hevc", "width": 1920, "height": 1080, "frameRate": "24000/1001", "hdr": false,
-             "durationMs": 5400000, "bitRate": 9800000},
+             "durationMs": 5400000, "bitRate": 9800000, "sizeBytes": 6615000000,
+             "qh1": "sha256:5f0c…"},
   "video": [
     {"id": "v0", "label": "source", "file": null, "mode": "copy", "codec": "hevc",
      "encoder": "copy", "width": 1920, "height": 1080, "hdr": false, "bitrateBps": null,
@@ -173,6 +174,14 @@ Per item, in its [inbox](#inbox):
   ffprobe has none). The packager forwards it to the catalog, which keeps
   it as the title's source asset. `durationMs` and `bitRate` are new; a
   packager that doesn't know them ignores them.
+- `source.sizeBytes` and `source.qh1` name the file the run read, as it
+  was before anything read it: its size, and the quick hash the catalog
+  takes of a file (sha256 of the first 64 KiB, the last 64 KiB of a file
+  larger than that, and the size as a big-endian uint64). The packager
+  refuses a handoff that names another file than the title has by then, and
+  keeps these two keys from the catalog. A file that is gone, or whose
+  inode, size or modification time changed, by the end of the encode fails
+  the step, and nothing is handed off.
 - **Keyframes** are identical on every encoded rung. `interval`: an IDR
   every `segmentSeconds`, so every segment is exactly that long.
   `source`: a stream-copied rung keeps the source's keyframes, so the
