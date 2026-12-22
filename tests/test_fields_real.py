@@ -555,8 +555,7 @@ def test_a_part_in_fields_between_the_windows_is_made_again(tmp_path: Path, fmt:
         _lossless(fmt), complex_graph=True, seconds=120)
     ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
     scan = _contract(inbox)["scan"]
-    done = "field-matched" if fmt == "yuv420p" else "deinterlaced-frame"
-    assert ok and (scan["found"], scan["done"]) == ("mixed", done), scan
+    assert ok and (scan["found"], scan["done"]) == ("mixed", "deinterlaced-frame"), scan
     assert scan["idet"]["windows"]["whole"] == 5 and "deint=all" not in scan["filter"]
     v = scan["verified"]
     assert (v["why"], v["sampleDone"]) == ("fields in the title", "fields-left"), v
@@ -582,7 +581,7 @@ def test_a_recording_begun_inside_a_group_of_pictures_is_judged(tmp_path: Path) 
     src = _copied(whole, tmp_path / "begun.mkv", bsf="noise=drop='lt(n,25)'")
     ok, _client, inbox = _run(tmp_path, src)
     scan = _contract(inbox)["scan"]
-    assert ok and (scan["found"], scan["done"]) == ("mixed", "field-matched"), scan
+    assert ok and (scan["found"], scan["done"]) == ("mixed", "deinterlaced-frame"), scan
     v = scan["verified"]
     assert (v["why"], v["ok"], v["complete"]) == ("fields in the title", False, False), v
 

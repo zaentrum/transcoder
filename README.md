@@ -511,7 +511,8 @@ is safe for what it holds.
 | whole frames, marked progressive or not marked | as before (`setfield=prog` where not marked) | the source's | `none`, an encode read through |
 | fields in one order too few to make a source marked progressive (or not marked) over; whole frames with fields in a strip of the picture alone (a ticker over a film), whatever the mark; whole frames that comb by chance (titles that roll) without a mark of fields | as before, its fields left woven | the source's | `fields-left` (found `mixed`), an encode read through |
 | more than 8 bits a sample, in fields in every window: video, film | `bwdif=mode=send_frame:parity=<order>:deint=all` (video at the field rate where that is set and idet saw the order) | the source's | `deinterlaced-frame` (`deinterlaced-field`) |
-| more than 8 bits a sample, whole frames beside fields, or nothing the pictures can tell | the marked chain (below) | the source's | `deinterlaced-frame` |
+| whole frames in every window, a part in fields between them (the read-through found it) | made again with the marked chain (below) | the source's | `deinterlaced-frame` (found `mixed`) |
+| more than 8 bits a sample, whole frames beside fields, or nothing the pictures can tell | the marked chain | the source's | `deinterlaced-frame` |
 | HEVC field pictures (below) | none: copied as before | the field rate, half as tall | `fields-kept` |
 | nothing the pictures can tell, or nothing read, where the mark names an order | the field-matched chain | the source's | `unexamined` |
 | fields, or nothing to tell, where neither idet nor the mark names an order | none that takes one: as before, its frames left as they are | the source's | `fields-left` (fields seen), `unexamined` |
@@ -543,7 +544,9 @@ was found (`film`, `telecine`, `mixed`, `unknown`).
 
 **Whole frames are not softened.** Where the sample says whole frames, no
 frame of the title is touched but those marked as combed, whatever its bits,
-and only where the read-through found a whole part of it in fields. What is
+and only where the read-through found a whole part of it in fields: it is made
+again with the marked chain, for `fieldmatch` marks every frame of a film under
+a ticker in fields (the film 40 dB to its source then, against 51). What is
 doubtful is written down, not repaired: found `mixed` or `unexamined`, the
 package as made, the original kept.
 
@@ -616,11 +619,11 @@ was found. Every partial, missing or blind basis writes `unexamined`, or
 | HEVC field pictures | `field-pictures` (`judgedBy: bitstream`) | `field_seq_flag` in the parameter sets, the first 5 s |
 | Copy, marked progressive or not marked, whole frames by the sample | no `renditions.json`, so no scan | the sample; the package is the original's video bit for bit |
 | Copy of whole frames marked as fields, read through, nothing seen | `progressive` | every frame: the middle, the whole frame and every strip of it |
-| the same, a part of it surely in fields | `mixed`, made as a field-matched encode (more than 8 bits: the marked chain) | the whole title |
+| the same, a part of it surely in fields | `mixed`, made as an encode with the marked chain | the whole title |
 | the same, anything less seen: short woven runs, titles that roll, the finest detail, fields in the margins or in a strip | `mixed`, the copy as it is | the whole title, the whole frame |
 | the same, a stretch idet could not see, or not read to the end | `unexamined` | the whole title, or the sample |
 | Encode, whole frames by the sample (`progressive` or `none`), read through, nothing seen | `progressive` | every source and output frame: the middle, the whole frame and every strip of it |
-| the same, a part of it surely in fields | `mixed`, made again field-matched (more than 8 bits: the marked chain) | the whole title |
+| the same, a part of it surely in fields | `mixed`, made again with the marked chain | the whole title |
 | the same, anything less seen: short woven runs, titles that roll, the finest detail, fields in the margins or in a strip | `mixed`, the package as made (woven as its source) | the whole title, the whole frame |
 | the same, a stretch idet could not see, or not read to the end (an empty or short print among it) | `unexamined` | the whole title, or the sample |
 | Fields in one order too few to make it over, or in a strip of the picture alone, or titles that roll (`fields-left`), an encode read through | `mixed`, `verified.ok` false: the package as made; made again as above where a part of it is surely in fields | the sample, and the whole title |
@@ -761,23 +764,23 @@ first keyframe on, but for those 16. The word stands when:
 | `inverse-telecine` at its own rate | repeated fields in at most 0.5 % of the frames, and every chunk film or whole after fieldmatch |
 
 A title of whole frames is made again only for a part of it that is surely in
-fields: a chunk of 200 frames in whose middle 5 % of the determined frames
-(and 10) comb in one order, by the frames' own lines too, there 5 in a row or
-more, or with fields repeated as in a 3:2 film. Everything less is written
-down and left as it is: a few frames in a row, the finest detail, titles that
-roll, a strip of the picture, a stretch idet cannot see. The package is then
-its source's frames, as woven as they were and as sharp.
+fields: a chunk of 200 frames, 50 of them determined at the least, in whose
+middle 5 % of those (and 10) comb in one order, by the frames' own lines too,
+there 5 in a row or more, or with fields repeated as in a 3:2 film. Everything
+less is written down and left as it is: a few frames in a row, the finest
+detail, titles that roll, a strip of the picture, a stretch idet cannot see.
+The package is then its source's frames, as woven as they were and as sharp.
 
 Any other word that does not stand, and that part in fields, has the title
-made again with the chain that is safe for what it holds: video with a part in
-the other order at the frame rate (`deinterlaced-frame`), anything else with
-the field-matched chain, never decimated (`field-matched`; of more than 8
-bits, whole frames beside fields by the marked chain: `deinterlaced-frame`), at
-most once. Its `verified` is the first encode's read-through, which refused
-it. Each encode is written to a folder of its own in the inbox (so the inbox
-holds two for a while), and the one that stands is moved out of it at the end
-([Inbox](#inbox)); where the second fails, or cannot be moved (no room for
-two, say), the first one stands, the word its own, `verified.ok` false.
+made again with the chain that is safe for what it holds: whole frames with the
+marked chain (`deinterlaced-frame`), video with a part in the other order at
+the frame rate (`deinterlaced-frame`), anything else with the field-matched
+chain, never decimated (`field-matched`), at most once. Its `verified` is the
+first encode's read-through, which refused it. Each encode is written to a
+folder of its own in the inbox (so the inbox holds two for a while), and the
+one that stands is moved out of it at the end ([Inbox](#inbox)); where the
+second fails, or cannot be moved (no room for two, say), the first one stands,
+the word its own, `verified.ok` false.
 
 A title not read through, or too short of its end to be judged, is left as it
 was made, `verified.ok` false beside its word and whole frames found
@@ -865,11 +868,13 @@ Known limits beside them, each said by its record or harmless to the picture:
 - A ticker in fields over whole frames stays woven (`mixed`); one over a film
   in fields is not told apart from it. Titles in fields over a film in fields
   are left combed in part of their frames.
-- Where a part in fields has whole frames made again, `fieldmatch` or `idet`
-  may mark one of them (the finest detail, titles that roll) and soften it; a
-  combed frame both miss stays combed. Of more than 8 bits only `idet` marks,
-  so a film in 3:2 or shifted by a field, with whole frames beside it, comes
-  out with every combed frame made from one of its two fields.
+- Where a part in fields has whole frames made again, `idet` at 1.25 may mark
+  one of them (the finest detail) and soften it, and a combed frame it misses
+  stays combed: 4 of 280 in a part that pans, most of one where only
+  something small or slow moves, or in crossfades. A part that is a film in
+  3:2 or shifted by a field comes out with every combed frame made from one of
+  its two fields. The same holds of more than 8 bits for any whole frames
+  beside fields.
 - A whole-frame part shorter than 10 frames in video deinterlaced at the frame
   rate is deinterlaced with it (softened, never combed); of more than 8 bits, a
   longer one too that lies between the windows (found `mixed`), and a film in
@@ -987,8 +992,8 @@ contract's words: `scan=fields:pictures:deinterlaced-frame@25/1`,
 `scan=film:pictures:inverse-telecine@25/1`,
 `scan=mixed:pictures:field-matched@30000/1001`,
 `scan=progressive:pictures:progressive@25/1`,
-`scan=mixed:pictures:field-matched@25/1` (made again: the read-through found
-fields where the sample saw none), `scan=mixed:pictures:fields-left@25/1`
+`scan=mixed:pictures:deinterlaced-frame@25/1` (made again: the read-through
+found fields where the sample saw none), `scan=mixed:pictures:fields-left@25/1`
 (the share),
 `scan=unknown:failed:unexamined@25/1`,
 `scan=field-pictures:bitstream:fields-kept@50/1`; nothing for a source

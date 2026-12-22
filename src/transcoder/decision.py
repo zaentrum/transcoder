@@ -216,8 +216,10 @@ INTERLACED_FIELD_ORDERS = {"tt", "bb", "tb", "bt"}
 # frames are among them, or may be (Fields.spared), only the frames idet marks
 # as combed are. Its record says "deinterlaced-frame" either way, and which.
 #
-# Whole frames are never softened: no chain here takes one for a combed one
-# untold, and what is doubtful is said ("mixed", "unexamined"), not repaired.
+# Whole frames are never softened: a title whose sample is whole frames, with a
+# part in fields, takes that last chain whatever its bits (fieldmatch marks
+# every film frame under a ticker as combed), and what is doubtful is said
+# ("mixed", "unexamined"), not repaired.
 #
 # A chain that takes a field order runs only where something names one (idet
 # or the mark, below). Where nothing does, the order is not guessed: the
@@ -365,9 +367,10 @@ FOUND_UNEXAMINED = "unexamined"
 # 2:2 field-matched), "progressive" (whole frames, as found),
 # "deinterlaced-field" (video, one frame a field, in the order idet saw:
 # every moment of it), "deinterlaced-frame" (one frame of two fields: video,
-# every second moment dropped; and what fieldmatch cannot take for its bits,
-# there only the frames idet marks as combed where whole ones are among them:
-# `filter` says which), "field-matched" (film and video mixed, or a film not
+# every second moment dropped; what fieldmatch cannot take for its bits; and
+# whole frames with a part in fields: there, and in the deeper ones that hold
+# whole frames, only the frames idet marks as combed: `filter` says which),
+# "field-matched" (film and video mixed, or a film not
 # decimated or not sure, at the source's rate: whole frames where fieldmatch
 # found them, the rest deinterlaced at the frame rate), "fields-kept" (HEVC
 # field pictures, as they are), "fields-left" (fields in one order too few to
@@ -1150,6 +1153,8 @@ class Fields:
     whole_windows: int = 0
     unsure_windows: int = 0
     detail_windows: int = 0
+    # Those of the unsure ones that were doubtful (_window_kind).
+    doubtful_windows: int = 0
     # Fields in one order, too few to make a source marked progressive (or
     # not marked) over, or in a strip of whole frames alone (a ticker): left
     # as it is, its record keeping the original.
@@ -1159,7 +1164,7 @@ class Fields:
     blind_blocks: int = 0
 
     # Its sample was whole frames, though a part of the title is in fields
-    # (worker._remade), or a window of it was a doubtful one (_window_kind).
+    # (worker._remade).
     whole: bool = False
 
     @property
@@ -1167,8 +1172,8 @@ class Fields:
         """Whether whole frames are, or may be, among its pictures, which no
         chain may take for combed ones untold (bwdif's deint=all): only those
         idet marks as combed may be deinterlaced then."""
-        return (self.whole or self.whole_windows + self.detail_windows > 0
-                or self.found == "unknown")
+        return (self.whole or self.found == "unknown"
+                or self.whole_windows + self.detail_windows + self.doubtful_windows > 0)
 
     @property
     def order_named(self) -> bool:
@@ -1444,7 +1449,8 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
         if kind in ("whole", "blind"):
             continue
         in_fields += 1
-        sure += kind not in ("detail", "doubtful")
+        sure += (kind not in ("detail", "doubtful")
+                 and len(c) - c.count("undetermined") >= FIELDS_MIN_DETERMINED)
         t, b = c.count("tff"), c.count("bff")
         if (b if f.order == "tff" else t) >= FIELDS_MIN_ORDER_SHARE * (t + b):
             other += 1
@@ -1645,7 +1651,7 @@ def judge_fields(mark: str, windows: list[FieldsWindow], frame_rate: str = "") -
                  film_windows=kinds["film"], video_windows=kinds["video"],
                  whole_windows=kinds["whole"],
                  unsure_windows=kinds["unsure"] + kinds["doubtful"],
-                 detail_windows=kinds["detail"], whole=kinds["doubtful"] > 0,
+                 detail_windows=kinds["detail"], doubtful_windows=kinds["doubtful"],
                  cadence_blocks=on, other_blocks=off, blind_blocks=blind)
     if frames == 0 or any(w.failed for w in windows):
         return Fields(found="unknown", by="failed", **facts)
@@ -1873,8 +1879,9 @@ class Plan:
     def made_progressive(self) -> str:
         """What the encode does about fields, at the start of its filter
         chain: "deinterlaced" (video, at `deinterlace_rate`),
-        "marked" (whole frames among fields, more than FIELDMATCH_MAX_BITS:
-        the frames idet marks combed deinterlaced, no other),
+        "marked" (whole frames by the sample with a part in fields, and,
+        above FIELDMATCH_MAX_BITS, any whole ones among fields: the frames
+        idet marks combed deinterlaced, no other),
         "inverse_telecine" (a 3:2 film, field-matched and decimated),
         "field_matched" (a film at its own rate, film and video mixed, or a
         source the pictures could not tell of: fields put back into whole
@@ -1893,7 +1900,7 @@ class Plan:
             return "fields_kept"
         if f.may_hold_fields and not f.order_named:
             return "none"
-        if f.may_hold_fields and self.source.bit_depth > FIELDMATCH_MAX_BITS:
+        if f.may_hold_fields and (f.whole or self.source.bit_depth > FIELDMATCH_MAX_BITS):
             return "marked" if f.spared else "deinterlaced"
         if found == "telecine" and self.read_through:
             return "inverse_telecine"
@@ -1927,11 +1934,12 @@ class Plan:
     def remade_done(self) -> str | None:
         """The word the title is made again as where the read-through did not
         bear the sample's word out (`verification` not ok): video with a part
-        in the other order at the frame rate ("deinterlaced-frame"), anything
-        else with the field-matched chain, never decimated ("field-matched"),
-        or, of more than FIELDMATCH_MAX_BITS, with the frames idet marks
-        combed deinterlaced and no other ("deinterlaced-frame"; as it is where
-        it was made so).
+        in the other order at the frame rate ("deinterlaced-frame"); whole
+        frames with a part in fields, and what has more than
+        FIELDMATCH_MAX_BITS, with the frames idet marks combed deinterlaced
+        and no other ("deinterlaced-frame"; as it is where it was made so);
+        anything else with the field-matched chain, never decimated
+        ("field-matched").
         A decimated plan not read through at all is made again too (it is
         decimated only where its output shows every dropped frame a
         near-duplicate); any other one not read through, or not to its end
@@ -1955,7 +1963,7 @@ class Plan:
             return None
         if word == "deinterlaced-field" and v.why == "fields in the other order":
             return "deinterlaced-frame"
-        if self.source.bit_depth > FIELDMATCH_MAX_BITS:
+        if self.says_whole or self.source.bit_depth > FIELDMATCH_MAX_BITS:
             return "deinterlaced-frame" if word != "deinterlaced-frame" else None
         return "field-matched"
 

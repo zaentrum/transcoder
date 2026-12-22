@@ -294,12 +294,13 @@ def test_a_part_in_fields_is_made_again_whatever_the_sample_saw_in_a_strip() -> 
     assert (plan.sample_done, plan.needs_verification) == ("fields-left", True)
     title = "p" * 700 + "t" * 200 + "p" * 600
     v = _mixed(plan, title, title, "t" * 1500)
-    assert (v.remade_done, v.verification.why) == ("field-matched", "fields in the title")
+    assert (v.remade_done, v.verification.why) == ("deinterlaced-frame", "fields in the title")
     remade = worker._remade(v, _probe("mpeg2video", 720, 576, field_order="tb"), _item(SRC),
                             EncodeSettings(encoders=CPU_ENCODERS))
     rec = scan_record(remade)
-    assert (rec["found"], rec["done"], rec["verified"]["sampleDone"]) == (
-        "mixed", "field-matched", "fields-left")
+    # Only the frames idet marks: fieldmatch marks every frame under a ticker.
+    assert (rec["found"], rec["done"], rec["filter"], rec["verified"]["sampleDone"]) == (
+        "mixed", "deinterlaced-frame", MARKED, "fields-left")
     # The ticker alone: left, said, and never borne out.
     for strip in ("t" * 1500, "p" * 1500):
         v = _mixed(plan, "p" * 1500, "p" * 1500, strip)
@@ -312,6 +313,7 @@ def test_what_is_doubtful_in_the_title_is_said_and_not_made_again() -> None:
     whole = "p" * 1500
     for title, own in (
             ("p" * 1200 + "t" * 300, whole),                    # titles that roll at the end
+            ("p" * 1200 + "u" * 80 + "t" * 19 + "u" * 201, None),   # and idet hardly sees them
             ("p" * 700 + "tb" * 40 + "p" * 720, None),          # the finest detail
             ("p" * 700 + "t" * 8 + "p" * 792, None)):           # a few frames in a row
         v = _mixed(plan, title, own or title, whole)
@@ -322,7 +324,7 @@ def test_what_is_doubtful_in_the_title_is_said_and_not_made_again() -> None:
                "p" * 500 + "b" * 200 + "p" * 800, whole)
     remade = worker._remade(v, _probe("mpeg2video", 720, 576, field_order="tb"), _item(SRC),
                             EncodeSettings(encoders=CPU_ENCODERS))
-    assert (remade.scan_done, remade.fields.order) == ("field-matched", "bff")
+    assert (remade.scan_done, remade.fields.order) == ("deinterlaced-frame", "bff")
 
 
 def test_the_read_through_can_be_switched_off() -> None:
@@ -520,7 +522,7 @@ def test_a_title_made_again_takes_the_first_ones_place(tmp_path: Path,
     assert [v["file"] for v in run.contract["video"]] == ["prepared.mkv"]
     scan = run.contract["scan"]
     assert (scan["found"], scan["done"], scan["verified"]["sampleDone"]) == (
-        "mixed", "field-matched", "progressive")
+        "mixed", "deinterlaced-frame", "progressive")
 
 
 @pytest.mark.parametrize(("codec", "fails", "step", "files"), [

@@ -723,7 +723,7 @@ WHOLE = Fields(found="progressive", by="pictures", mark="tb", order="tff", order
      "not_applicable", "fields-left"),
     # Encoded and read through; and made again, as its whole title said.
     ("mpeg2video", WHOLE, True, 1, "done", "progressive"),
-    ("mpeg2video", WHOLE, False, 2, "done", "field-matched"),
+    ("mpeg2video", WHOLE, False, 2, "done", "deinterlaced-frame"),
 ], ids=["copy", "encode", "made-again"])
 def test_the_record_of_a_source_in_fields_is_sent_again_and_nothing_else(
     loop: Loop, monkeypatch: pytest.MonkeyPatch, codec: str, fields: Fields, stands: bool,
@@ -741,7 +741,8 @@ def test_the_record_of_a_source_in_fields_is_sent_again_and_nothing_else(
         named_if_unchanged=lambda: {"sizeBytes": 1, "qh1": "qh1:0"}))
     monkeypatch.setattr(worker, "examine_fields", lambda *_a, **_k: fields)
     monkeypatch.setattr(worker, "read_verification", lambda *_a: FieldsVerification(
-        ok=stands, why="" if stands else "fields in the title", frames=1500))
+        ok=stands, why="" if stands else "fields in the title", frames=1500,
+        sample_done="progressive"))
     encodes: list[str] = []
 
     def encode(_args, outputs, *, log_label, cpu_fallback=None):

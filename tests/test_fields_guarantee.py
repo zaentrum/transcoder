@@ -168,7 +168,7 @@ def test_whole_frames_with_fields_between_the_windows_are_not_released():
     assert plan.sample_done == "progressive" and plan.needs_verification
     # 76 woven frames between two windows: the read-through sees them.
     title = "p" * 1400 + "t" * 76 + "p" * 600
-    assert _verified(plan, title, out=title).scan_done == "field-matched"
+    assert _verified(plan, title, out=title).scan_done == "deinterlaced-frame"
     assert _verified(plan, "p" * 2076, out="p" * 2076).scan_done == "progressive"
 
 
@@ -370,7 +370,7 @@ def test_a_remade_titles_record_keeps_what_the_sample_said(tmp_path):
     refused = _verified(plan, title, out=title.replace("t", "p"))
     remade = _remade(refused, probe, item, settings)
     rec = scan_record(remade)
-    assert (rec["found"], rec["done"]) == ("mixed", "field-matched")
+    assert (rec["found"], rec["done"]) == ("mixed", "deinterlaced-frame")
     assert {k: rec["verified"][k] for k in ("ok", "why", "sampleDone", "sampleFound")} == {
         "ok": False, "why": "fields in the title", "sampleDone": "progressive",
         "sampleFound": "progressive"}
@@ -445,7 +445,7 @@ def test_no_word_stands_where_a_picture_was_not_decoded(tmp_path):
     # its output is the source).
     v = _read(tmp_path, plan, "p" * 1400 + "t" * 100, failed="corrupt decoded frame")
     read = replace(plan, verification=v)
-    assert (read.remade_done, v.why) == ("field-matched", "fields in the title")
+    assert (read.remade_done, v.why) == ("deinterlaced-frame", "fields in the title")
     assert scan_record(read)["verified"]["complete"] is False
 
 
@@ -523,7 +523,8 @@ def test_found_progressive_only_where_the_whole_title_was_read_through():
     assert scan_record(short)["verified"]["complete"] is False
     # Fields found: made again, found what the whole title showed.
     title = "p" * 1400 + "t" * 76 + "p" * 600
-    assert _verified(plan, title, out=title.replace("t", "p")).scan_done == "field-matched"
+    v = _verified(plan, title, out=title.replace("t", "p"))
+    assert v.scan_done == "deinterlaced-frame"
     # Not examined: too tall, or Dolby Vision; by the mark alone.
     tall = plan_renditions(_probe("hevc", 3840, 2160, field_order="progressive"),
                            parse_ladder(""), CPU_ENCODERS, fields=fields_by_mark("progressive"))

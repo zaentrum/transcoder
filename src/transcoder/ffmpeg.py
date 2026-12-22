@@ -203,10 +203,12 @@ DOVI_STRIP_BSF = "filter_units=remove_types=62|63,dovi_rpu=strip=1"
 #     picture, stay combed in some frames (69 of 240). A lower combpel, for
 #     which fieldmatch marks more of those, is no way out: at 20 (its default
 #     is 80) it marks every whole frame of a finely detailed moving picture;
-#   * marked (whole frames with fields among them, of more bits a sample than
-#     fieldmatch reads): the end of that chain alone, idet's marks at 1.25 and
-#     bwdif on the frames that carry one. A frame idet misses stays combed; no
-#     whole one is made from half of its lines;
+#   * marked (a title whose sample is whole frames, with a part in fields; whole
+#     frames with fields among them, of more bits a sample than fieldmatch
+#     reads): the end of that chain alone, idet's marks at 1.25 and bwdif on
+#     the frames that carry one. A frame idet misses stays combed; no whole one
+#     is made from half of its lines, as fieldmatch's marks have it for every
+#     film frame under a ticker in fields (51 dB to 40);
 #   * inverse telecine (a 3:2 film whose cadence holds): the same, and
 #     decimate drops the one duplicate in every 5 (29.97 -> 23.976), its
 #     closed captions carried to the frames it keeps (CARRY_CAPTIONS_GRAPH);

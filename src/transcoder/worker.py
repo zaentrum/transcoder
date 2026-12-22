@@ -578,13 +578,12 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
             settings: EncodeSettings) -> Plan:
     """The plan to make again when the whole title did not bear the sample's
     word out (Plan.remade_done): video in the other field order somewhere
-    deinterlaced at the frame rate; anything else with the field-matched
-    chain (whole frames pass it as they are, fields are put back or
-    deinterlaced), never decimated, and found "mixed" where the sample saw
-    whole frames only ("film" for a 3:2 film); of more than
-    FIELDMATCH_MAX_BITS, which no fieldmatch reads, with only the frames idet
-    marks combed deinterlaced where the sample saw whole ones
-    (Fields.spared). It carries the failed read-through, which keeps what
+    deinterlaced at the frame rate; whole frames by the sample with only the
+    frames idet marks combed deinterlaced (as anything of more than
+    FIELDMATCH_MAX_BITS that holds whole ones: Fields.spared), and found
+    "mixed"; anything else with the field-matched chain (whole frames pass it
+    as they are, fields are put back or deinterlaced), never decimated
+    ("film" for a 3:2 film). It carries the failed read-through, which keeps what
     the sample said (its word and its finding). `plan` itself where nothing
     is to be made again: the word stood, it needed no read-through, or it is
     a remade plan already (whose word needs none), so a title is made again

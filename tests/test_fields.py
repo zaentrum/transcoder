@@ -398,7 +398,7 @@ def test_a_remake_takes_the_order_the_whole_title_names_and_never_guesses_one() 
 
     one_order = read("p" * 200 + "b" * 200)
     assert one_order.verification.order == "bff"
-    assert one_order.remade_done == "field-matched"
+    assert one_order.remade_done == "deinterlaced-frame"
     both_orders = read("p" * 200 + "t" * 200 + "b" * 200)
     assert both_orders.verification.order == ""
     assert (both_orders.verification.ok, both_orders.remade_done) == (False, None)
