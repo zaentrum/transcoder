@@ -58,17 +58,20 @@ class Clock:
 
 class Stop(threading.Event):
     """The stop signal, whose waits take the test's time. With `in_pause`,
-    the signal comes during the next wait."""
+    the signal comes during the next wait; `on_wait` is told how many waits
+    there have been."""
 
     def __init__(self, clock: Clock) -> None:
         super().__init__()
         self.clock = clock
         self.waited: list[float] = []
         self.in_pause = False
+        self.on_wait: Callable[[int], None] = lambda _waits: None
 
     def wait(self, timeout: float | None = None) -> bool:
         self.waited.append(timeout)
         self.clock.now += timeout
+        self.on_wait(len(self.waited))
         if self.in_pause:
             self.set()
         return self.is_set()
@@ -155,42 +158,64 @@ class Broker:
         return [entry for entry in self.timeline if entry[0] in kinds]
 
 
+def failing(how: int | str | Exception) -> httpx.Response:
+    """A call that fails: with a status, with a 200 nothing can be read from
+    (a str, its body), or with an error on the way."""
+    if isinstance(how, Exception):
+        raise how
+    if isinstance(how, str):
+        return httpx.Response(200, text=how)
+    return httpx.Response(how)
+
+
 class Catalog:
-    """An item and an extra, and the transcode step as the worker reports
+    """Any item and any extra, and the transcode step as the worker reports
     it: the catalog moves an extra to `transcoded`, and an item's package
     step to pending, on done."""
 
     def __init__(self) -> None:
-        self.steps: dict[str, str] = {"transcode": "pending"}
-        self.state = "queued"
+        self.steps: dict[str, dict[str, str]] = {}
+        self.states: dict[str, str] = {}
         self.reads = 0
         self.writes: list[str] = []
         self.loses_writes = False
-        self.down = False
+        # What every call meets while set (see failing), the token's
+        # endpoint apart, which has its own.
+        self.down: int | str | Exception | None = None
+        self.token_down: int | Exception | None = None
+        # The same for the next reads of a step list only, one each.
+        self.steps_answers: list[int | str | Exception] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/token":
+            if self.token_down is not None:
+                return failing(self.token_down)
             return httpx.Response(200, json={"access_token": "t", "expires_in": 300})
-        if self.down:
-            return httpx.Response(503)
+        if self.down is not None:
+            return failing(self.down)
+        _, _api, _analyze, kind, work_id, *rest = path.split("/")
+        steps = self.steps.setdefault(work_id, {"transcode": "pending"})
         if request.method == "GET":
             self.reads += 1
-            if path == f"/api/analyze/items/{ITEM}/steps":
-                return httpx.Response(200, json={"itemId": ITEM, "steps": self.steps})
-            if path == f"/api/analyze/items/{ITEM}":
-                return httpx.Response(200, json={"id": ITEM, "type": "movie",
+            if rest == ["steps"]:
+                if self.steps_answers:
+                    return failing(self.steps_answers.pop(0))
+                return httpx.Response(200, json={"itemId": work_id, "steps": steps})
+            if kind == "items":
+                return httpx.Response(200, json={"id": work_id, "type": "movie",
                                                  "path": "/media/clip.mkv"})
             return httpx.Response(200, json={"parentId": ITEM, "kind": "trailer",
-                                             "path": "/media/trailer.mov", "state": self.state})
+                                             "path": "/media/trailer.mov",
+                                             "state": self.states.get(work_id, "queued")})
         status = json.loads(request.content)["status"]
         self.writes.append(status)
         if self.loses_writes:
             return httpx.Response(500)
-        self.steps["transcode"] = status
+        steps["transcode"] = status
         if status == "done":
-            self.steps["package"] = "pending"
-            self.state = "transcoded"
+            steps["package"] = "pending"
+            self.states[work_id] = "transcoded"
         return httpx.Response(200, json={})
 
 
@@ -304,7 +329,7 @@ def test_the_work_is_not_done_again_when_the_catalog_cannot_say_it_is_done(
     seek = broker.seek
 
     def seek_and_lose_the_catalog(to: TopicPartition) -> None:
-        loop.catalog.down = True
+        loop.catalog.down = 503
         seek(to)
 
     broker.seek = seek_and_lose_the_catalog
@@ -389,6 +414,90 @@ def test_a_rewind_that_fails_does_not_end_the_loop(loop: Loop) -> None:
     logs = loop.run(broker)
     assert broker.did("commit", "seek") == []
     assert [e["event"] for e in loop.undelivered(logs)][-1] == "transcoder.consume.rewind_failed"
+
+
+# ----------------------------------------------- the catalog cannot answer
+def waiting(loop: Loop, reason: str) -> dict:
+    """The one line of a message left for a catalog that cannot answer."""
+    event = ("transcoder.catalog.unavailable" if loop.kind == "item"
+             else "transcoder.extra.catalog.unavailable")
+    return {"event": event, "log_level": "error", loop.id_field: loop.id, "reason": reason}
+
+
+@pytest.mark.parametrize(("part", "failure", "reason"), [
+    ("down", 503, "http 503"),
+    ("down", 500, "http 500"),
+    ("down", httpx.ConnectError("refused"), "ConnectError"),
+    ("down", httpx.ReadTimeout("slow"), "ReadTimeout"),
+    ("token_down", 502, "http 502"),
+    ("token_down", httpx.ConnectTimeout("slow"), "ConnectTimeout"),
+], ids=["503", "500", "refused", "timeout", "token-502", "token-timeout"])
+def test_a_message_the_catalog_cannot_answer_for_waits_uncommitted(
+    loop: Loop, part: str, failure: int | Exception, reason: str,
+) -> None:
+    setattr(loop.catalog, part, failure)
+    broker = loop.broker()
+
+    def back_after_two(waits: int) -> None:
+        if waits == 2:
+            setattr(loop.catalog, part, None)
+
+    broker.stop.on_wait = back_after_two
+    logs = loop.run(broker)
+    assert broker.did("taken", "commit", "seek") == [
+        ("seek", 0), ("seek", 0), ("taken", loop.id), ("commit", 0)]
+    assert broker.stop.waited == [30, 30]
+    assert loop.undelivered(logs) == [waiting(loop, reason)] * 2
+    assert loop.encodes == [loop.id]
+    assert loop.catalog.writes == ["done"]
+
+
+def test_after_a_restart_an_unreachable_catalog_does_not_lose_the_handover(loop: Loop) -> None:
+    first = loop.broker(refused())
+    first.stop.in_pause = True
+    loop.run(first)
+    # A new process meets a catalog that answers 503, and is stopped.
+    loop.catalog.down = 503
+    second = loop.broker()
+    second.stop.in_pause = True
+    loop.run(second)
+    assert second.did("taken", "commit") == []
+    assert second.stop.waited == [30]
+    loop.catalog.down = None
+    third = loop.broker()
+    loop.run(third)
+    assert third.did("taken", "commit") == [("taken", loop.id), ("commit", 0)]
+    assert loop.encodes == [loop.id]
+
+
+@pytest.mark.parametrize("part", ["down", "token_down"])
+def test_a_read_the_catalog_refuses_is_not_waited_for(loop: Loop, part: str) -> None:
+    # A 4xx is no outage: the message is done with, as before.
+    setattr(loop.catalog, part, 403)
+    broker = loop.broker()
+    loop.run(broker)
+    assert broker.did("commit", "seek") == [("commit", 0)]
+    assert broker.stop.waited == []
+    assert loop.encodes == []
+
+
+@pytest.mark.parametrize("failure", [
+    502, httpx.ConnectError("refused"), "<html>starting</html>",
+], ids=["502", "refused", "unreadable"])
+def test_a_step_list_that_cannot_be_read_does_not_encode_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: int | str | Exception,
+) -> None:
+    loop = Loop("item", monkeypatch, tmp_path)
+    first = loop.broker(refused())
+    first.stop.in_pause = True
+    loop.run(first)
+    loop.catalog.steps_answers = [failure]
+    second = loop.broker()
+    loop.run(second)
+    assert loop.encodes == [loop.id]
+    assert loop.catalog.writes == ["done"]
+    assert second.did("seek", "taken", "commit") == [
+        ("seek", 0), ("taken", loop.id), ("commit", 0)]
 
 
 def test_the_producer_reports_on_every_message_within_a_try(

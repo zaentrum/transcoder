@@ -62,6 +62,18 @@ TOKEN_REFRESH_LEAD_SECONDS = 30
 LIBRARY_CONTRACT = 1
 
 
+class Unavailable(Exception):
+    """The catalog cannot answer a read: it (or the token endpoint) is not
+    reached, does not answer in time, or answers 5xx; for a step list also
+    an answer that cannot be read. Nothing is known about the work then, so
+    its message must not be committed. A 4xx is not this."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        # The error's class name or the status: never an address.
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class LibraryRecord:
     """A worker record's `library` block. The catalog adds it to an item's
@@ -207,6 +219,22 @@ class KatalogClient:
             return resp
         return resp  # type: ignore[return-value]
 
+    def _read(self, path: str) -> httpx.Response:
+        """A GET the worker's next step depends on. Raises Unavailable when
+        no answer comes or it is a 5xx, the token's included; any other
+        status is the caller's to read."""
+        try:
+            resp = self._request("GET", path)
+        except httpx.TransportError as e:
+            raise Unavailable(type(e).__name__) from e
+        except httpx.HTTPStatusError as e:  # the token endpoint's answer
+            if e.response.status_code >= 500:
+                raise Unavailable(f"http {e.response.status_code}") from e
+            raise
+        if resp.status_code >= 500:
+            raise Unavailable(f"http {resp.status_code}")
+        return resp
+
     # -------------------------------------------------------------- reads
     def get_item(self, item_id: str) -> ClaimedItem | None:
         """Fetch one item with its full detail + primary playback path.
@@ -219,7 +247,7 @@ class KatalogClient:
         seriesTitle,seriesTmdbId,movieTmdbId}); ClaimedItem.from_json
         reads only the fields the encode path needs and tolerates the
         rest."""
-        resp = self._request("GET", f"/api/analyze/items/{item_id}")
+        resp = self._read(f"/api/analyze/items/{item_id}")
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -234,14 +262,13 @@ class KatalogClient:
         """Return the current status of every step on `item_id`. The
         event loop uses this as the pre-work idempotency guard: if the
         `transcode` step is already finished, skip the encode (but still
-        emit the next event). Best-effort — on error return {} so the
-        guard falls through to doing the work."""
+        emit the next event). A list that cannot be had is unknown, not
+        empty: Unavailable, or the guard would encode finished work again
+        and clear its inbox. A 4xx returns {}, so the guard falls through
+        to doing the work."""
         try:
-            resp = self._request(
-                "GET",
-                f"/api/analyze/items/{item_id}/steps",
-            )
-            if resp.status_code >= 400:
+            resp = self._read(f"/api/analyze/items/{item_id}/steps")
+            if 400 <= resp.status_code < 500:
                 log.warning(
                     "steps.get_failed",
                     item_id=item_id,
@@ -252,17 +279,21 @@ class KatalogClient:
             body = resp.json()
             steps = body.get("steps") or {}
             return {str(k): str(v) for k, v in steps.items()}
-        except Exception as e:
+        except Unavailable:
+            raise
+        except httpx.HTTPStatusError as e:  # the token endpoint's 4xx
             log.warning("steps.get_exception", item_id=item_id, error=str(e)[:200])
             return {}
+        except Exception as e:
+            raise Unavailable(type(e).__name__) from e
 
     def get_extra(self, extra_id: str) -> ClaimedExtra | None:
         """Fetch one extra's worker record, driven by the extraId on a
         consumed `catalog.extra.queued` event. None when the catalog
         doesn't know the extra or has removed it (404): the extras loop
         then logs, commits and skips. Any other error raises, like
-        get_item."""
-        resp = self._request("GET", f"/api/analyze/extras/{extra_id}")
+        get_item (Unavailable when the catalog cannot answer)."""
+        resp = self._read(f"/api/analyze/extras/{extra_id}")
         if resp.status_code == 404:
             return None
         resp.raise_for_status()

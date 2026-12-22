@@ -18,7 +18,9 @@ Per message, as the item loop does it (worker.run_worker):
   1. The extraId from the envelope, a lower-case UUID. Malformed -> warn,
      commit, skip.
   2. `GET /api/analyze/extras/{id}`. Unknown or removed (404) -> log,
-     commit, skip: no step write, no event.
+     commit, skip: no step write, no event. A catalog that cannot answer
+     (katalog.Unavailable) -> log, leave uncommitted, wait, read the
+     message again.
   3. The guard on the extra's state. Past its transcode (`transcoded`,
      `packaging`, `ready`), nothing runs: a redelivered or duplicate
      trigger passes the chain on (catalog.extra.transcoded again, so a
@@ -64,8 +66,9 @@ from .kafka import (
     produce_event,
     rewind,
 )
-from .katalog import ClaimedExtra, KatalogClient
+from .katalog import ClaimedExtra, KatalogClient, Unavailable
 from .worker import (
+    CATALOG_PAUSE_SECONDS,
     EVENT_SOURCE,
     NEXT_STEP,
     POLL_TIMEOUT_SECONDS,
@@ -181,8 +184,14 @@ def run_extras_worker(
                 owed[place] = e.again
                 rewind(consumer, msg)
                 continue
+            except Unavailable as e:
+                log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
+                          reason=e.reason)
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
             except Exception as e:
-                # A catalog that would not answer, or a bug in this loop:
+                # A catalog that refused the read, or a bug in this loop:
                 # the encode path reports its own errors on the step.
                 log.exception(
                     "transcoder.extra.process_unexpected",
@@ -219,7 +228,7 @@ def _handle_extra(
     on a terminal success, and for a redelivered trigger of an extra past
     its transcode; nothing for an extra that is gone or missing, for a
     failure, or for a retry of an extra the packager has taken. The caller
-    commits, except on Undelivered."""
+    commits, except on Undelivered and Unavailable."""
     stop = stop or threading.Event()
     retry = is_retry(envelope)
     extra = client.get_extra(extra_id)

@@ -33,7 +33,8 @@ Contract (must match the analyzer, packager, and the Go hub exactly):
     commits the consumed offset only once the broker has said it took the
     event: each send's delivery report is read, and a failed send is made
     again for SEND_SECONDS (produce_event). After that the consumed
-    message is left uncommitted and read again (rewind).
+    message is left uncommitted and read again (rewind), as it is when the
+    catalog cannot say what there is to do (katalog.Unavailable).
   * Envelope (JSON value): consumers REQUIRE only itemId and tolerate any
     extra fields; producers emit the full shape below. The extras
     envelope carries extraId, parentId and kind instead, and no itemId:

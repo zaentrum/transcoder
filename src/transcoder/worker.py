@@ -62,7 +62,14 @@ from .kafka import (
     produce_event,
     rewind,
 )
-from .katalog import LIBRARY_CONTRACT, ClaimedExtra, ClaimedItem, KatalogClient, LibraryRecord
+from .katalog import (
+    LIBRARY_CONTRACT,
+    ClaimedExtra,
+    ClaimedItem,
+    KatalogClient,
+    LibraryRecord,
+    Unavailable,
+)
 from .renditions import build_contract, write_contract
 
 log = structlog.get_logger(__name__)
@@ -86,6 +93,10 @@ FINISHED_STATUSES = frozenset({"done", "not_applicable", "skipped"})
 # Consumer poll timeout — how long poll() blocks before returning None so
 # the loop can re-check the stop event.
 POLL_TIMEOUT_SECONDS = 1.0
+
+# How long a message whose work the catalog cannot say anything about waits
+# before it is read again (katalog.Unavailable). A stop ends the wait.
+CATALOG_PAUSE_SECONDS = 30.0
 
 
 def _inbox_dir(packages_root: Path, item_id: str) -> Path:
@@ -473,7 +484,10 @@ def run_worker(
 
     Per-message flow (replaces the claim poll loop):
       1. Parse the JSON value -> itemId. Malformed -> warn + commit + skip.
-      2. get_item(itemId). None/404/no-path -> log + commit + skip.
+      2. get_item(itemId). None/404/no-path -> log + commit + skip. A
+         catalog that cannot answer this read or the step list's
+         (katalog.Unavailable) -> log, leave uncommitted, wait, read the
+         message again.
       3. Non-video type -> log + commit + skip (no event).
       4. Idempotency guard: if transcode is already finished (`done`,
          `not_applicable` or `skipped`), skip the encode but STILL
@@ -546,6 +560,11 @@ def run_worker(
                 owed[place] = e.again
                 rewind(consumer, msg)
                 continue
+            except Unavailable as e:
+                log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
             except Exception as e:
                 # Anything that escapes _handle_item is a bug in this loop
                 # (the encode path already attributes its own errors to
@@ -596,7 +615,7 @@ def _handle_item(
 
     The offset commit lives in the caller so this stays free to raise;
     the caller commits regardless to avoid poison loops, except on
-    Undelivered."""
+    Undelivered and Unavailable."""
     stop = stop or threading.Event()
     item = client.get_item(item_id)
     if item is None:

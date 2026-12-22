@@ -60,6 +60,15 @@ same, so an event can arrive twice, with the same `eventId`. A stop ends
 the waiting: the try in flight has 3 s for its report, and the message
 stays uncommitted.
 
+The catalog is asked before anything is done: the item's or extra's
+record, and an item's step list. When it cannot answer — not reached, no
+answer in time, a 5xx, the token endpoint's included, or a step list that
+cannot be read — nothing is known about the work: the worker logs one
+line (`transcoder.catalog.unavailable`, for an extra
+`transcoder.extra.catalog.unavailable`, with the reason), leaves the
+message uncommitted, waits 30 s and reads it again. A 4xx is no outage
+and does not wait.
+
 ## Redelivered and retried events
 
 The transcode step is finished when it is `done`, `not_applicable` (the

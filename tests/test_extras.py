@@ -169,7 +169,7 @@ class Catalog:
         if request.method == "GET":
             self.reads.append(path)
             if self.fail_reads:
-                return httpx.Response(503)
+                return httpx.Response(403)
             if path == f"/api/analyze/extras/{EXTRA}" and self.record is not None:
                 return httpx.Response(200, json=self.record)
             return httpx.Response(404)
@@ -333,11 +333,12 @@ def test_a_failed_encode_passes_nothing_on(
     assert broker.committed == [0]
 
 
-def test_a_catalog_that_does_not_answer_fails_the_run(
+def test_a_catalog_that_refuses_the_read_fails_the_run(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     # As for an item: the step is reported failed (the catalog retries it)
-    # and the offset committed, so one extra never blocks the next.
+    # and the offset committed, so one extra never blocks the next. One
+    # that cannot answer is waited for instead (test_delivery.py).
     catalog = Catalog("queued")
     catalog.fail_reads = True
     broker, encodes = run(monkeypatch, tmp_path, [trigger(), trigger()], catalog)

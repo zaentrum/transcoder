@@ -10,7 +10,13 @@ import json
 import httpx
 import pytest
 
-from transcoder.katalog import ClaimedExtra, ClaimedItem, KatalogClient, LibraryRecord
+from transcoder.katalog import (
+    ClaimedExtra,
+    ClaimedItem,
+    KatalogClient,
+    LibraryRecord,
+    Unavailable,
+)
 
 BASE = "http://catalog.test"
 ITEM = "7a1c0de0-0000-4000-8000-000000000001"
@@ -63,11 +69,40 @@ def test_get_extra_that_says_it_was_removed() -> None:
     assert extra is not None and extra.removed
 
 
-def test_get_extra_server_error_raises() -> None:
-    # As get_item: the loop reports the run failed, and the catalog retries.
-    client, _ = client_for(lambda _r: httpx.Response(503))
+READS = [
+    lambda client: client.get_item(ITEM),
+    lambda client: client.get_steps(ITEM),
+    lambda client: client.get_extra(EXTRA),
+]
+READ_IDS = ["item", "steps", "extra"]
+
+
+@pytest.mark.parametrize("read", READS, ids=READ_IDS)
+@pytest.mark.parametrize("answer", [
+    httpx.Response(500), httpx.Response(503), httpx.ConnectError("down"),
+    httpx.ReadTimeout("slow"),
+], ids=["500", "503", "refused", "timeout"])
+def test_a_read_the_catalog_cannot_answer_is_unavailable(read, answer) -> None:
+    def handler(_r: httpx.Request) -> httpx.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    client, _ = client_for(handler)
+    with pytest.raises(Unavailable):
+        read(client)
+
+
+@pytest.mark.parametrize("read", [READS[0], READS[2]], ids=["item", "extra"])
+def test_a_record_the_catalog_refuses_raises_as_before(read) -> None:
+    client, _ = client_for(lambda _r: httpx.Response(403))
     with pytest.raises(httpx.HTTPStatusError):
-        client.get_extra(EXTRA)
+        read(client)
+
+
+def test_a_step_list_the_catalog_refuses_reads_as_none_as_before() -> None:
+    client, _ = client_for(lambda _r: httpx.Response(403))
+    assert client.get_steps(ITEM) == {}
 
 
 def test_get_extra_keeps_the_id_it_asked_for() -> None:
