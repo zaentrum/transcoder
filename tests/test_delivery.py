@@ -501,19 +501,25 @@ def test_after_a_restart_an_unreachable_catalog_does_not_lose_the_handover(loop:
 
 
 def test_a_read_the_catalog_refuses_is_not_waited_for(loop: Loop) -> None:
-    # A 4xx is no outage: the message is done with, as before.
-    loop.catalog.down = 403
+    # Such a 4xx is no outage: the title is failed and the message done with.
+    loop.catalog.errors[loop.id] = 400
     broker = loop.broker()
     broker.stop.in_pause = True  # a wait would end the loop, not repeat it
     loop.run(broker)
     assert broker.did("commit", "seek") == [("commit", 0)]
     assert broker.stop.waited == []
     assert loop.encodes == []
+    assert loop.catalog.failed == [loop.id]
+
+
+def tries(answer: object) -> int:
+    """The requests one call makes: a 401 is asked again with a new token."""
+    return 2 if answer == 401 else 1
 
 
 @pytest.mark.parametrize("failure", [
-    502, httpx.ConnectError("refused"), "<html>starting</html>",
-], ids=["502", "refused", "unreadable"])
+    502, httpx.ConnectError("refused"), "<html>starting</html>", 401, 403, 408, 429,
+], ids=["502", "refused", "unreadable", "401", "403", "408", "429"])
 def test_a_step_list_that_cannot_be_read_does_not_encode_again(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: int | str | Exception,
 ) -> None:
@@ -521,7 +527,7 @@ def test_a_step_list_that_cannot_be_read_does_not_encode_again(
     first = loop.broker(refused())
     first.stop.in_pause = True
     loop.run(first)
-    loop.catalog.steps_answers = [failure]
+    loop.catalog.steps_answers = [failure] * tries(failure)
     second = loop.broker()
     loop.run(second)
     assert loop.encodes == [loop.id]
@@ -534,7 +540,9 @@ def test_a_step_list_that_cannot_be_read_does_not_encode_again(
     ("down", 502), ("down", 503), ("down", 504),
     ("down", httpx.ConnectError("refused")), ("down", httpx.ReadTimeout("slow")),
     ("token_down", 500), ("token_down", 403), ("token_down", httpx.ConnectTimeout("slow")),
-], ids=["502", "503", "504", "refused", "timeout", "token-500", "token-403", "token-timeout"])
+    ("down", 401), ("down", 403), ("down", 408), ("down", 429),
+], ids=["502", "503", "504", "refused", "timeout", "token-500", "token-403", "token-timeout",
+        "401", "403", "408", "429"])
 def test_an_outage_is_waited_out_however_long(
     loop: Loop, part: str, failure: int | Exception,
 ) -> None:

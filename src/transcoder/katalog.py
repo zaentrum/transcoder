@@ -61,13 +61,17 @@ TOKEN_REFRESH_LEAD_SECONDS = 30
 # reads (`"contract": 1`).
 LIBRARY_CONTRACT = 1
 
+# Statuses that say nothing about the title asked for: the catalog takes no
+# call from this worker (401, 403), or none just now (408, 429).
+AWAY_STATUSES = frozenset({401, 403, 408, 429})
+
 
 class Unavailable(Exception):
     """The catalog cannot answer a read: it is not reached, does not answer
-    in time, or answers 5xx; no token can be had, whatever its endpoint
-    says; for a step list also an answer that cannot be read. Nothing is
-    known about the work then, so its message must not be committed. A
-    catalog's 4xx is not this.
+    in time, answers 5xx or one of AWAY_STATUSES; no token can be had,
+    whatever its endpoint says; for a step list also an answer that cannot
+    be read. Nothing is known about the work then, so its message must not
+    be committed. A catalog's other 4xx is not this.
 
     `limited`: the catalog answered, and it may be this one title it cannot
     answer for (a plain 500, a step list that cannot be read), so the loops
@@ -227,15 +231,15 @@ class KatalogClient:
 
     def _read(self, path: str) -> httpx.Response:
         """A GET the worker's next step depends on. Raises Unavailable when
-        no token can be had, no answer comes or it is a 5xx; any other
-        status is the caller's to read."""
+        no token can be had, no answer comes, or it is a 5xx or one of
+        AWAY_STATUSES; any other status is the caller's to read."""
         try:
             resp = self._request("GET", path)
         except httpx.HTTPStatusError as e:  # the token endpoint's answer
             raise Unavailable(f"http {e.response.status_code}") from e
         except Exception as e:  # nothing reached or answered, or no token
             raise Unavailable(type(e).__name__) from e
-        if resp.status_code >= 500:
+        if resp.status_code >= 500 or resp.status_code in AWAY_STATUSES:
             raise Unavailable(f"http {resp.status_code}", limited=resp.status_code == 500)
         return resp
 
@@ -268,8 +272,8 @@ class KatalogClient:
         `transcode` step is already finished, skip the encode (but still
         emit the next event). A list that cannot be had is unknown, not
         empty: Unavailable, or the guard would encode finished work again
-        and clear its inbox. A 4xx returns {}, so the guard falls through
-        to doing the work."""
+        and clear its inbox. A 4xx that _read passes on returns {}, so the
+        guard falls through to doing the work."""
         try:
             resp = self._read(f"/api/analyze/items/{item_id}/steps")
             if 400 <= resp.status_code < 500:

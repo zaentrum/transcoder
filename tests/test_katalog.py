@@ -117,15 +117,24 @@ def test_no_token_is_unavailable_whatever_its_endpoint_says(read, answer) -> Non
     assert not raised.value.limited
 
 
+@pytest.mark.parametrize("read", READS, ids=READ_IDS)
+@pytest.mark.parametrize("status", [401, 403, 408, 429])
+def test_the_statuses_that_say_nothing_of_the_title_are_unavailable(read, status) -> None:
+    client, _ = client_for(lambda _r: httpx.Response(status))
+    with pytest.raises(Unavailable) as raised:
+        read(client)
+    assert (raised.value.reason, raised.value.limited) == (f"http {status}", False)
+
+
 @pytest.mark.parametrize("read", [READS[0], READS[2]], ids=["item", "extra"])
 def test_a_record_the_catalog_refuses_raises_as_before(read) -> None:
-    client, _ = client_for(lambda _r: httpx.Response(403))
+    client, _ = client_for(lambda _r: httpx.Response(400))
     with pytest.raises(httpx.HTTPStatusError):
         read(client)
 
 
 def test_a_step_list_the_catalog_refuses_reads_as_none_as_before() -> None:
-    client, _ = client_for(lambda _r: httpx.Response(403))
+    client, _ = client_for(lambda _r: httpx.Response(400))
     assert client.get_steps(ITEM) == {}
 
 

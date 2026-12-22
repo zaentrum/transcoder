@@ -169,7 +169,7 @@ class Catalog:
         if request.method == "GET":
             self.reads.append(path)
             if self.fail_reads:
-                return httpx.Response(403)
+                return httpx.Response(400)
             if path == f"/api/analyze/extras/{EXTRA}" and self.record is not None:
                 return httpx.Response(200, json=self.record)
             return httpx.Response(404)
