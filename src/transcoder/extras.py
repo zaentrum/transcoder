@@ -20,7 +20,8 @@ Per message, as the item loop does it (worker.run_worker):
   2. `GET /api/analyze/extras/{id}`. Unknown or removed (404) -> log,
      commit, skip: no step write, no event. A catalog that cannot answer
      (katalog.Unavailable) -> log, leave uncommitted, wait, read the
-     message again.
+     message again. One that keeps answering a plain 500 is waited on for
+     worker.CATALOG_ERROR_SECONDS in all, then the extra's step is failed.
   3. The guard on the extra's state. Past its transcode (`transcoded`,
      `packaging`, `ready`), nothing runs: a redelivered or duplicate
      trigger passes the chain on (catalog.extra.transcoded again, so a
@@ -75,6 +76,7 @@ from .worker import (
     InboxError,
     _process_one,
     handoff_inbox,
+    waited_out,
 )
 
 log = structlog.get_logger(__name__)
@@ -143,6 +145,7 @@ def run_extras_worker(
     producer = build_producer(kafka_brokers, security_protocol)
     # As in the item loop: the events of finished work still to be sent.
     owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
+    errored: dict[tuple[int, int, bytes], float] = {}
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -185,11 +188,15 @@ def run_extras_worker(
                 rewind(consumer, msg)
                 continue
             except Unavailable as e:
-                log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
+                if not waited_out(errored, place, e):
+                    log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
+                              reason=e.reason)
+                    rewind(consumer, msg)
+                    stop.wait(CATALOG_PAUSE_SECONDS)
+                    continue
+                log.error("transcoder.extra.catalog.given_up", extra_id=extra_id,
                           reason=e.reason)
-                rewind(consumer, msg)
-                stop.wait(CATALOG_PAUSE_SECONDS)
-                continue
+                client.upsert_extra_step(extra_id, "failed", error=f"catalog: {e.reason}")
             except Exception as e:
                 # A catalog that refused the read, or a bug in this loop:
                 # the encode path reports its own errors on the step.
@@ -204,6 +211,7 @@ def run_extras_worker(
                     log.exception("transcoder.extra.fail_report_failed", extra_id=extra_id)
 
             owed.pop(place, None)
+            errored.pop(place, None)
             consumer.commit(message=msg)
     finally:
         try:

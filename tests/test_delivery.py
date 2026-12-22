@@ -186,6 +186,10 @@ class Catalog:
         self.token_down: int | Exception | None = None
         # The same for the next reads of a step list only, one each.
         self.steps_answers: list[int | str | Exception] = []
+        # What every read of one title meets, by its id; and the titles
+        # reported failed.
+        self.errors: dict[str, int] = {}
+        self.failed: list[str] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -199,6 +203,8 @@ class Catalog:
         steps = self.steps.setdefault(work_id, {"transcode": "pending"})
         if request.method == "GET":
             self.reads += 1
+            if work_id in self.errors:
+                return failing(self.errors[work_id])
             if rest == ["steps"]:
                 if self.steps_answers:
                     return failing(self.steps_answers.pop(0))
@@ -209,8 +215,13 @@ class Catalog:
             return httpx.Response(200, json={"parentId": ITEM, "kind": "trailer",
                                              "path": "/media/trailer.mov",
                                              "state": self.states.get(work_id, "queued")})
+        if rest == ["fail"]:
+            self.failed.append(work_id)
+            return httpx.Response(200, json={})
         status = json.loads(request.content)["status"]
         self.writes.append(status)
+        if status == "failed":
+            self.failed.append(work_id)
         if self.loses_writes:
             return httpx.Response(500)
         steps["transcode"] = status
@@ -489,10 +500,9 @@ def test_after_a_restart_an_unreachable_catalog_does_not_lose_the_handover(loop:
     assert loop.encodes == [loop.id]
 
 
-@pytest.mark.parametrize("part", ["down", "token_down"])
-def test_a_read_the_catalog_refuses_is_not_waited_for(loop: Loop, part: str) -> None:
+def test_a_read_the_catalog_refuses_is_not_waited_for(loop: Loop) -> None:
     # A 4xx is no outage: the message is done with, as before.
-    setattr(loop.catalog, part, 403)
+    loop.catalog.down = 403
     broker = loop.broker()
     broker.stop.in_pause = True  # a wait would end the loop, not repeat it
     loop.run(broker)
@@ -518,6 +528,84 @@ def test_a_step_list_that_cannot_be_read_does_not_encode_again(
     assert loop.catalog.writes == ["done"]
     assert second.did("seek", "taken", "commit") == [
         ("seek", 0), ("taken", loop.id), ("commit", 0)]
+
+
+@pytest.mark.parametrize(("part", "failure"), [
+    ("down", 502), ("down", 503), ("down", 504),
+    ("down", httpx.ConnectError("refused")), ("down", httpx.ReadTimeout("slow")),
+    ("token_down", 500), ("token_down", 403), ("token_down", httpx.ConnectTimeout("slow")),
+], ids=["502", "503", "504", "refused", "timeout", "token-500", "token-403", "token-timeout"])
+def test_an_outage_is_waited_out_however_long(
+    loop: Loop, part: str, failure: int | Exception,
+) -> None:
+    setattr(loop.catalog, part, failure)
+    broker = loop.broker()
+    broker.stop.on_wait = lambda waits: setattr(loop.catalog, part, None) if waits == 25 else None
+    loop.run(broker)
+    assert broker.stop.waited == [30] * 25
+    assert broker.did("commit") == [("commit", 0)]
+    assert loop.encodes == [loop.id]
+    assert loop.catalog.failed == []
+
+
+def given_up(loop: Loop, reason: str) -> dict:
+    event = ("transcoder.catalog.given_up" if loop.kind == "item"
+             else "transcoder.extra.catalog.given_up")
+    return {"event": event, "log_level": "error", loop.id_field: loop.id, "reason": reason}
+
+
+def test_a_title_the_catalog_keeps_erroring_on_fails_and_the_next_goes_on(loop: Loop) -> None:
+    loop.catalog.errors[loop.id] = 500
+    key = "itemId" if loop.kind == "item" else "extraId"
+    broker = Broker([loop.trigger(), {**loop.trigger(), key: OTHER}], Stop(loop.clock), [])
+    # A wait without end stops the loop instead, and fails below.
+    broker.stop.on_wait = lambda waits: broker.stop.set() if waits > 40 else None
+    logs = loop.run(broker)
+    # Five minutes of waits, and no more.
+    assert broker.stop.waited == [30] * 10
+    assert broker.did("taken", "commit") == [("commit", 0), ("taken", OTHER), ("commit", 1)]
+    assert loop.catalog.failed == [loop.id]
+    assert loop.encodes == [OTHER]
+    assert loop.undelivered(logs) == [waiting(loop, "http 500")] * 10 + [
+        given_up(loop, "http 500")]
+
+
+def test_an_outage_in_between_does_not_count_against_the_five_minutes(loop: Loop) -> None:
+    loop.catalog.errors[loop.id] = 500
+    broker = loop.broker()
+
+    def outage_after_five(waits: int) -> None:
+        if waits == 5:
+            loop.catalog.down = 503
+        if waits == 20:
+            loop.catalog.down = None
+        if waits > 40:
+            broker.stop.set()
+
+    broker.stop.on_wait = outage_after_five
+    loop.run(broker)
+    # 10 waits for the 500, 15 for the outage.
+    assert broker.stop.waited == [30] * 25
+    assert loop.catalog.failed == [loop.id]
+    assert broker.did("commit") == [("commit", 0)]
+
+
+@pytest.mark.parametrize("failure", [500, "<html>starting</html>"], ids=["500", "unreadable"])
+def test_a_step_list_that_keeps_failing_fails_the_title_and_keeps_its_encode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: int | str,
+) -> None:
+    loop = Loop("item", monkeypatch, tmp_path)
+    made = worker._inbox_dir(tmp_path, ITEM) / "prepared.mkv"
+    made.parent.mkdir(parents=True)
+    made.write_bytes(b"an earlier run's encode")
+    loop.catalog.steps_answers = [failure] * 11
+    broker = loop.broker()
+    loop.run(broker)
+    assert broker.stop.waited == [30] * 10
+    assert loop.encodes == []
+    assert loop.catalog.failed == [ITEM]
+    assert broker.did("commit") == [("commit", 0)]
+    assert made.read_bytes() == b"an earlier run's encode"
 
 
 def test_the_producer_reports_on_every_message_within_a_try(

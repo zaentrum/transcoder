@@ -63,15 +63,21 @@ LIBRARY_CONTRACT = 1
 
 
 class Unavailable(Exception):
-    """The catalog cannot answer a read: it (or the token endpoint) is not
-    reached, does not answer in time, or answers 5xx; for a step list also
-    an answer that cannot be read. Nothing is known about the work then, so
-    its message must not be committed. A 4xx is not this."""
+    """The catalog cannot answer a read: it is not reached, does not answer
+    in time, or answers 5xx; no token can be had, whatever its endpoint
+    says; for a step list also an answer that cannot be read. Nothing is
+    known about the work then, so its message must not be committed. A
+    catalog's 4xx is not this.
 
-    def __init__(self, reason: str) -> None:
+    `limited`: the catalog answered, and it may be this one title it cannot
+    answer for (a plain 500, a step list that cannot be read), so the loops
+    do not wait for it for ever."""
+
+    def __init__(self, reason: str, *, limited: bool = False) -> None:
         super().__init__(reason)
         # The error's class name or the status: never an address.
         self.reason = reason
+        self.limited = limited
 
 
 @dataclass(frozen=True)
@@ -221,18 +227,16 @@ class KatalogClient:
 
     def _read(self, path: str) -> httpx.Response:
         """A GET the worker's next step depends on. Raises Unavailable when
-        no answer comes or it is a 5xx, the token's included; any other
+        no token can be had, no answer comes or it is a 5xx; any other
         status is the caller's to read."""
         try:
             resp = self._request("GET", path)
-        except httpx.TransportError as e:
-            raise Unavailable(type(e).__name__) from e
         except httpx.HTTPStatusError as e:  # the token endpoint's answer
-            if e.response.status_code >= 500:
-                raise Unavailable(f"http {e.response.status_code}") from e
-            raise
+            raise Unavailable(f"http {e.response.status_code}") from e
+        except Exception as e:  # nothing reached or answered, or no token
+            raise Unavailable(type(e).__name__) from e
         if resp.status_code >= 500:
-            raise Unavailable(f"http {resp.status_code}")
+            raise Unavailable(f"http {resp.status_code}", limited=resp.status_code == 500)
         return resp
 
     # -------------------------------------------------------------- reads
@@ -281,11 +285,8 @@ class KatalogClient:
             return {str(k): str(v) for k, v in steps.items()}
         except Unavailable:
             raise
-        except httpx.HTTPStatusError as e:  # the token endpoint's 4xx
-            log.warning("steps.get_exception", item_id=item_id, error=str(e)[:200])
-            return {}
-        except Exception as e:
-            raise Unavailable(type(e).__name__) from e
+        except Exception as e:  # an answer nothing can be read from
+            raise Unavailable(type(e).__name__, limited=True) from e
 
     def get_extra(self, extra_id: str) -> ClaimedExtra | None:
         """Fetch one extra's worker record, driven by the extraId on a

@@ -98,6 +98,11 @@ POLL_TIMEOUT_SECONDS = 1.0
 # before it is read again (katalog.Unavailable). A stop ends the wait.
 CATALOG_PAUSE_SECONDS = 30.0
 
+# How long one message is waited on, in all, for the answers that may be its
+# one title's fault (Unavailable.limited: a plain 500). After that the title
+# fails and the next message goes on. An outage is waited out.
+CATALOG_ERROR_SECONDS = 300.0
+
 
 def _inbox_dir(packages_root: Path, item_id: str) -> Path:
     """Per-item handoff directory the packager reads from on the legacy
@@ -468,6 +473,20 @@ def _decode_details(decoder: str, cpu_because: str | None) -> str:
     return f"cpu({cpu_because or 'cuda failed'})"
 
 
+def waited_out(errored: dict[tuple[int, int, bytes], float],
+               place: tuple[int, int, bytes], error: Unavailable) -> bool:
+    """Whether the message at `place` has been waited on for long enough to
+    fail its title. Where it has not, the wait that follows is counted
+    (`errored`, seconds by message)."""
+    if not error.limited:
+        return False
+    waited = errored.get(place, 0.0)
+    if waited >= CATALOG_ERROR_SECONDS:
+        return True
+    errored[place] = waited + CATALOG_PAUSE_SECONDS
+    return False
+
+
 def run_worker(
     client: KatalogClient,
     packages_root: Path,
@@ -487,7 +506,8 @@ def run_worker(
       2. get_item(itemId). None/404/no-path -> log + commit + skip. A
          catalog that cannot answer this read or the step list's
          (katalog.Unavailable) -> log, leave uncommitted, wait, read the
-         message again.
+         message again. One that keeps answering a plain 500 is waited on
+         for CATALOG_ERROR_SECONDS in all, then the title fails.
       3. Non-video type -> log + commit + skip (no event).
       4. Idempotency guard: if transcode is already finished (`done`,
          `not_applicable` or `skipped`), skip the encode but STILL
@@ -512,6 +532,8 @@ def run_worker(
     # message's partition, offset and value, what sends it again. The value,
     # because a broker that lost its log gives the offset to another one.
     owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
+    # And how long a message has been waited on for a catalog's 500.
+    errored: dict[tuple[int, int, bytes], float] = {}
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -562,10 +584,15 @@ def run_worker(
                 rewind(consumer, msg)
                 continue
             except Unavailable as e:
-                log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)
-                rewind(consumer, msg)
-                stop.wait(CATALOG_PAUSE_SECONDS)
-                continue
+                if not waited_out(errored, place, e):
+                    log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)
+                    rewind(consumer, msg)
+                    stop.wait(CATALOG_PAUSE_SECONDS)
+                    continue
+                # Only a read failed: nothing was run, so nothing in the
+                # inbox is touched.
+                log.error("transcoder.catalog.given_up", item_id=item_id, reason=e.reason)
+                client.fail(item_id, f"catalog: {e.reason}")
             except Exception as e:
                 # Anything that escapes _handle_item is a bug in this loop
                 # (the encode path already attributes its own errors to
@@ -586,6 +613,7 @@ def run_worker(
             # commit to avoid a poison loop — the failed step row is the
             # durable record for operator triage.
             owed.pop(place, None)
+            errored.pop(place, None)
             consumer.commit(message=msg)
     finally:
         # flush any buffered produce before we tear the consumer down.

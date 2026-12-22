@@ -93,6 +93,30 @@ def test_a_read_the_catalog_cannot_answer_is_unavailable(read, answer) -> None:
         read(client)
 
 
+@pytest.mark.parametrize("read", READS, ids=READ_IDS)
+@pytest.mark.parametrize(("status", "limited"), [
+    (500, True), (501, False), (502, False), (503, False), (504, False),
+])
+def test_only_a_plain_500_is_not_waited_for_without_end(read, status, limited) -> None:
+    client, _ = client_for(lambda _r: httpx.Response(status))
+    with pytest.raises(Unavailable) as raised:
+        read(client)
+    assert (raised.value.reason, raised.value.limited) == (f"http {status}", limited)
+
+
+@pytest.mark.parametrize("read", READS, ids=READ_IDS)
+@pytest.mark.parametrize("answer", [
+    httpx.Response(400), httpx.Response(401), httpx.Response(403), httpx.Response(500),
+    httpx.Response(200, json={}), httpx.Response(200, text="<html>starting</html>"),
+], ids=["400", "401", "403", "500", "no-token", "unreadable"])
+def test_no_token_is_unavailable_whatever_its_endpoint_says(read, answer) -> None:
+    client = KatalogClient(BASE, f"{BASE}/token", "worker", "not-a-secret")
+    client._http = httpx.Client(transport=httpx.MockTransport(lambda _r: answer))
+    with pytest.raises(Unavailable) as raised:
+        read(client)
+    assert not raised.value.limited
+
+
 @pytest.mark.parametrize("read", [READS[0], READS[2]], ids=["item", "extra"])
 def test_a_record_the_catalog_refuses_raises_as_before(read) -> None:
     client, _ = client_for(lambda _r: httpx.Response(403))

@@ -63,12 +63,20 @@ stays uncommitted. The process waits up to 15 s for both consumers to end.
 
 The catalog is asked before anything is done: the item's or extra's
 record, and an item's step list. When it cannot answer — not reached, no
-answer in time, a 5xx, the token endpoint's included, or a step list that
-cannot be read — nothing is known about the work: the worker logs one
-line (`transcoder.catalog.unavailable`, for an extra
+answer in time, a 5xx, any error of the token endpoint (a 4xx too), or a
+step list that cannot be read — nothing is known about the work: the worker
+logs one line (`transcoder.catalog.unavailable`, for an extra
 `transcoder.extra.catalog.unavailable`, with the reason), leaves the
-message uncommitted, waits 30 s and reads it again. A 4xx is no outage
-and does not wait.
+message uncommitted, waits 30 s and reads it again. A 4xx of the catalog
+is no outage and does not wait.
+
+No answer, a 502, 503 or 504 and a token that cannot be had are waited out,
+however long. A plain 500 (or a step list that cannot be read) may be one
+title's own fault: its message is waited on for 5 minutes in all, then the
+title fails (`transcoder.catalog.given_up`, for an extra
+`transcoder.extra.catalog.given_up`), the message is committed and the next
+one goes on. Nothing is run or removed for it: what an earlier run left in
+the inbox stays there.
 
 ## Redelivered and retried events
 
