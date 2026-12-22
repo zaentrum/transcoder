@@ -92,6 +92,10 @@ def test_titles_that_roll_are_no_video(mark: str) -> None:
         rec = scan_record(_plan(f, mark=mark))
         assert (rec["found"], rec["done"], f.video_windows) == ("mixed", "fields-left", 0)
         assert rec["filter"] in (None, "setfield=prog")
+    # Thin letters: idet determines few of the frames, and those comb.
+    thin = _w("u" * 80 + "t" * 19 + "u" * 101)
+    f = judge_fields(mark, [replace(thin, own=thin.single)] * 5, "25/1")
+    assert (f.found, _plan(f, mark=mark).scan_done) == ("progressive", "fields-left")
     # Its lines comb too: video, made over.
     video = replace(VIDEO, own=VIDEO.single)
     assert judge_fields(mark, [video] * 5, "25/1").found == "fields"
