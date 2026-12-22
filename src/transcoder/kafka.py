@@ -21,7 +21,8 @@ the JSON envelope, so the per-worker loop only deals with domain work.
 Contract (must match the analyzer, packager, and the Go hub exactly):
   * Consumer: enable.auto.commit=false, auto.offset.reset=earliest. The
     caller commits the offset ONLY after the item is fully processed AND
-    (for analyzer/transcoder) the next event has been produced + flushed.
+    (for analyzer/transcoder) the next event has been produced and taken
+    by the broker.
     A crash mid-work therefore reprocesses the message; reprocessing is
     safe because the katalog (item_id, step) unique index and the
     pre-work step-status guard make the DB writes idempotent. The work
