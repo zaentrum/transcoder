@@ -858,6 +858,14 @@ def test_the_setting_defaults_to_the_frame_rate(monkeypatch: pytest.MonkeyPatch)
         _env(monkeypatch, DEINTERLACE="50p")
 
 
+def test_the_read_through_is_on_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("READ_THROUGH", raising=False)
+    assert _env(monkeypatch).read_through is True and EncodeSettings().read_through is True
+    assert _env(monkeypatch, READ_THROUGH=" Off ").read_through is False
+    with pytest.raises(RuntimeError, match="READ_THROUGH must be on or off"):
+        _env(monkeypatch, READ_THROUGH="no")
+
+
 # ------------------------------------------------------- the examination run
 FRAME = ("frame:0 pts:0 pts_time:0\nlavfi.idet.repeated.current_frame=neither\n"
          "lavfi.idet.single.current_frame={v}\nlavfi.idet.multiple.current_frame={v}\n")

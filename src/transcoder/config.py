@@ -89,6 +89,10 @@ class Config:
     # frames a second: no motion dropped). A telecined film is brought back
     # to its own frames either way.
     deinterlace: str = DEFAULT_DEINTERLACE
+    # Whether an encode's whole title is read through for fields (README "The
+    # read-through"): on, or off (what the sample said is not borne out then:
+    # whole frames are found "unexamined", and no film is decimated).
+    read_through: bool = True
     # Forced keyframe interval. MUST equal the packager's segment
     # duration (it reads this value back from renditions.json).
     segment_seconds: int = 6
@@ -150,6 +154,7 @@ class Config:
             encoder=os.environ.get("ENCODER", "auto"),
             decoder=os.environ.get("DECODER", "auto"),
             deinterlace=_choice("DEINTERLACE", DEINTERLACE_RATES, DEFAULT_DEINTERLACE),
+            read_through=_choice("READ_THROUGH", ("on", "off"), "on") == "on",
             segment_seconds=int(os.environ.get("SEGMENT_SECONDS", "6")),
             x264_preset=os.environ.get("X264_PRESET", "medium"),
             x264_crf=int(os.environ.get("X264_CRF", "23")),
