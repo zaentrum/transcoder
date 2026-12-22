@@ -43,7 +43,14 @@ from typing import Protocol
 
 import structlog
 
-from .decision import INTERLACED_FIELD_ORDERS, Fields, Plan, SourceError, plan_renditions
+from .decision import (
+    INTERLACED_FIELD_ORDERS,
+    Fields,
+    FieldsVerification,
+    Plan,
+    SourceError,
+    plan_renditions,
+)
 from .ffmpeg import (
     EncodeSettings,
     TranscodeError,
@@ -115,6 +122,11 @@ CATALOG_PAUSE_SECONDS = 30.0
 CATALOG_ERROR_SECONDS = 300.0
 
 
+# Where a title is encoded a second time, inside its inbox: beside the first
+# encode's files, which stand until the second one's take their place.
+AGAIN_DIR = "again"
+
+
 def _inbox_dir(packages_root: Path, item_id: str) -> Path:
     """Per-item handoff directory the packager reads from on the legacy
     layout (a worker record without `library`). Flat layout under
@@ -166,9 +178,12 @@ def handoff_inbox(library: LibraryRecord | None, name: str, legacy: Path) -> Pat
 def _clear_inbox_files(inbox: Path, item_id: str) -> None:
     """Remove every file in the item's inbox dir (stale handoff from a
     prior run — e.g. a prepared.mkv from before the source was replaced,
-    or a v2.mkv from a longer ladder). Best-effort."""
+    or a v2.mkv from a longer ladder), and a second encode's folder in it
+    that a crash left (AGAIN_DIR). Best-effort."""
     if not inbox.exists():
         return
+    if inbox.name != AGAIN_DIR:
+        _drop_inbox(inbox / AGAIN_DIR, item_id)
     for child in inbox.iterdir():
         try:
             if child.is_file():
@@ -410,6 +425,7 @@ def _process_one(
         over=plan.cap.over,
     )
     cap_details = _cap_details(plan)
+    made: tuple[list, str | None] | None = None
     if plan.all_copy:
         # Nothing to encode (an HEVC source on the default ladder, or a
         # browser-friendly H.264 one without a GPU). The packager will read
@@ -420,11 +436,8 @@ def _process_one(
             # Whole frames marked as fields: the copy (the source as it is)
             # is read through first, every frame of it, and made as an
             # encode where it holds fields.
-            with tempfile.TemporaryDirectory(prefix="transcoder-verify-") as tmp:
-                plan = replace(plan, verification=verify_copy(
-                    Path(item.path), probe.get("video_index"), Path(tmp), plan))
-            _log_verification(item.id, plan)
-            plan = _remade(plan, probe, item, settings)
+            plan = _copy_read_through(item, plan, probe)
+            plan, made = _made_again(item, inbox, plan, settings, probe)
     if plan.all_copy:
         if plan.scan_done != "none":
             # A copy that is, or may be, more than whole frames without a
@@ -439,8 +452,9 @@ def _process_one(
                     duration_ms=int(probe.get("duration_ms") or 0),
                     source_start_time=float(probe.get("start_time") or 0.0),
                     source_bit_rate=_bit_rate(probe.get("bit_rate")),
+                    made_from=source_file.named_if_unchanged(),
                 ))
-            except OSError as e:
+            except (TranscodeError, OSError) as e:
                 _drop_inbox(inbox, item.id)
                 log.exception("transcoder.handoff.failed", item_id=item.id, error=str(e)[:300])
                 client.upsert_step(item.id, "failed", error=f"handoff: {e}"[:500])
@@ -470,14 +484,11 @@ def _process_one(
     # plan lets it (README "GPU decoding"), with today's command, decoding
     # on the CPU, in reserve: a CUDA run that fails is made again on it.
     try:
-        results, plan, cpu_because = _encode(item, inbox, plan, settings, probe)
-        if plan.verification is not None and not plan.verification.ok:
-            remade = _remade(plan, probe, item, settings)
-            if remade is not plan:
-                # The whole title said otherwise than the sample: made again,
-                # once, with the chain that is safe for what it holds; its
-                # record says that chain's word and what the sample said.
-                results, plan, cpu_because = _encode(item, inbox, remade, settings, probe)
+        if made is None:
+            results, plan, cpu_because = _encode(item, inbox, plan, settings, probe)
+            plan, made = _made_again(item, inbox, plan, settings, probe)
+        if made is not None:
+            results, cpu_because = made
         write_contract(
             inbox,
             build_contract(
@@ -563,8 +574,10 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
     deinterlaced at the frame rate; anything else with the field-matched
     chain (whole frames pass it as they are, fields are put back or
     deinterlaced), never decimated, and found "mixed" where the sample saw
-    whole frames only ("film" for a 3:2 film). It carries the failed
-    read-through, which keeps what
+    whole frames only ("film" for a 3:2 film); of more than
+    FIELDMATCH_MAX_BITS, which no fieldmatch reads, deinterlaced at the frame
+    rate instead, and found the same. It carries the failed read-through,
+    which keeps what
     the sample said (its word and its finding). `plan` itself where nothing
     is to be made again: the word stood, it needed no read-through, or it is
     a remade plan already (whose word needs none), so a title is made again
@@ -572,7 +585,7 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
     v, word = plan.verification, plan.remade_done
     if v is None or word is None:
         return plan
-    if word == "deinterlaced-frame":
+    if word == "deinterlaced-frame" and plan.fields.found == "fields":
         remade = _plan(probe, item, settings, plan.fields, "frame")
     else:
         fields = plan.fields
@@ -587,6 +600,75 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
     log.warning("transcoder.item.fields_remade", item_id=item.id, why=v.why,
                 sample_done=plan.sample_done, done=remade.scan_done)
     return replace(remade, verification=v)
+
+
+def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
+                settings: EncodeSettings, probe: dict,
+                ) -> tuple[Plan, tuple[list, str | None] | None]:
+    """A title whose whole said otherwise than the sample, made again, once,
+    with the chain that is safe for what it holds: its plan, whose record says
+    that chain's word and what the sample said, and its results with why the
+    source was decoded on the CPU. `plan` and None where nothing is to be made
+    again (_remade).
+
+    It is encoded in a folder of its own, and takes the first package's place
+    only once it is whole. Where it fails, the first one (or the copy) stands,
+    its word its own, and its record says why the word is not borne out and
+    that the second encode failed."""
+    remade = _remade(plan, probe, item, settings)
+    if remade is plan:
+        return plan, None
+    again = inbox / AGAIN_DIR
+    try:
+        results, remade, cpu_because = _encode(item, again, remade, settings, probe)
+    except (TranscodeError, OSError) as e:
+        _drop_inbox(again, item.id)
+        log.exception("transcoder.encode.again_failed", item_id=item.id, error=str(e)[:300],
+                      then="the first package stands")
+        v = plan.verification
+        assert v is not None
+        return replace(plan, verification=replace(
+            v, remake=False, why=f"{v.why}; made again for it, the encode failed")), None
+    placed = [replace(r, path=inbox / r.path.name) for r in results]
+    for made, final in zip(results, placed, strict=True):
+        made.path.replace(final.path)
+    for left in inbox.iterdir():
+        if left.is_file() and left not in {r.path for r in placed}:
+            left.unlink()
+    _drop_inbox(again, item.id)
+    return remade, (placed, cpu_because)
+
+
+def _verify_dir(item_id: str) -> Path | None:
+    """A new folder for a read-through's prints; None where there is no room
+    for one: the title is made all the same, its record saying that it was
+    not read through."""
+    try:
+        return Path(tempfile.mkdtemp(prefix="transcoder-verify-"))
+    except OSError as e:
+        log.warning("transcoder.fields.no_room", item_id=item_id, error=str(e)[:300])
+        return None
+
+
+def _not_read_through(plan: Plan) -> Plan:
+    """`plan` with the read-through it needs and could not have."""
+    return replace(plan, verification=FieldsVerification(
+        ok=False, why="no room for the read-through", complete=False,
+        sample_done=plan.sample_done, sample_found=plan.fields.found.replace("_", "-")))
+
+
+def _copy_read_through(item: ClaimedItem | ClaimedExtra, plan: Plan, probe: dict) -> Plan:
+    """The plan of a copy with its read-through (verify_copy)."""
+    verify_dir = _verify_dir(item.id)
+    if verify_dir is None:
+        return _not_read_through(plan)
+    try:
+        plan = replace(plan, verification=verify_copy(
+            Path(item.path), probe.get("video_index"), verify_dir, plan))
+    finally:
+        shutil.rmtree(verify_dir, ignore_errors=True)
+    _log_verification(item.id, plan)
+    return plan
 
 
 def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
@@ -604,7 +686,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
         # NVDEC's first frame must be the picture ffprobe says (its top or
         # left crop, which libavutil leaves on a hardware frame).
         cpu_because = cuda_frame_blocker(Path(item.path), plan, probe.get("video_index"))
-    verify_dir = Path(tempfile.mkdtemp(prefix="transcoder-verify-")) if verify else None
+    verify_dir = _verify_dir(item.id) if verify else None
     try:
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
         args, outputs = build_encode_command(Path(item.path), inbox, plan, settings,
@@ -627,6 +709,8 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
                 plan, verify_dir, top, Path(item.path), video_index,
                 next((r.decode_error for r in results if r.decode_error), "")))
             _log_verification(item.id, plan)
+        elif verify:
+            plan = _not_read_through(plan)
         return results, plan, cpu_because
     finally:
         if verify_dir is not None:

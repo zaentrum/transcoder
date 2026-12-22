@@ -737,6 +737,8 @@ def test_the_record_of_a_source_in_fields_is_sent_again_and_nothing_else(
         "video": {"codec_name": codec, "width": 720, "height": 576, "pix_fmt": "yuv420p",
                   "avg_frame_rate": "25/1", "profile": "Main", "field_order": fields.mark},
         "video_index": 0, "audio": [], "subtitles": [], "duration_ms": 60_000})
+    monkeypatch.setattr(worker, "read_source_file", lambda _p: SimpleNamespace(
+        named_if_unchanged=lambda: {"sizeBytes": 1, "qh1": "qh1:0"}))
     monkeypatch.setattr(worker, "examine_fields", lambda *_a, **_k: fields)
     monkeypatch.setattr(worker, "read_verification", lambda *_a: FieldsVerification(
         ok=stands, why="" if stands else "fields in the title", frames=1500))
