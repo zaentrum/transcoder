@@ -229,10 +229,10 @@ FIELDS_STRIP_Y = 0.15
 FIELDS_STRIP_STEP = 0.10
 # A strip is in fields where idet calls this many of its frames in a row one
 # way, or half of FIELDS_WINDOW_FRAMES (video idet calls whole every now and
-# then). A ticker holds for as long as it runs (the made clips': 89 frames at
-# the least, where it stays); a strip in which little but the edge of something
-# moves combs a few frames in a row at the most (5, whole titles rolling two
-# lines a frame 13).
+# then), by idet's own first verdict. A ticker holds for as long as it runs
+# (the made clips': 89 frames at the least); whole frames' strips comb a few
+# frames in a row at the most (8, titles rolling two lines a frame 13), and 86
+# of 200 one way.
 STRIP_FIELDS_RUN = 15
 STRIP_FIELDS_SHARE = 0.5
 FIELDS_MAX_HEIGHT = 1088

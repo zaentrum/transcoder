@@ -628,7 +628,7 @@ an output, 30 (a slow film's: 16 at most).
 | The mark | the stream's; a stored source record's (`sourceFieldOrder` in the worker record) where it gives one; where either says fields, the one that does | a copy of a source keeps its video bit for bit, but its fMP4 reads `unknown` where the source said `tb` |
 | Where | 5 windows of 200 frames, from 10, 30, 50, 70 and 90 % of the video's duration (its own, where its stream says it) | a title's start is its logos and black; five places see a programme's parts. What lies between the windows the read-through sees |
 | What of the picture | its middle: 10 % of the width off each side, 15 % of the height off the top and the bottom, the offsets in multiples of 4 lines | a broadcaster's logo in fields over a dark film frame is all idet sees of it: a made MPEG-2 film transfer reads 9 TFF frames of 157 determined uncropped and 0 cropped. A 2.39:1 film's letterbox bars in a 16:9 frame are 12.8 % of its height each. An offset of an odd line would make the top field the bottom one |
-| Strips | all of the height too, in ten strips of 15 % of it, one every 10 %, the whole width, each by itself. One is in fields where `idet` calls 15 of its frames in a row one way, or 100 of 200 (video it calls whole now and then) | idet sums over all the lines it is given: a ticker in fields of 8 % of the height under a film that pans or shakes leaves both the middle and the whole frame reading whole, every frame, wherever it runs, also where it lies half in the margin. In its strip it combs for as long as it moves (89 frames in a row and more). Strips a tenth apart hold a ticker of 5 % whole. A strip in which only the edge of something moves combs in 5 frames in a row at the most, the finest detail crawling by in 8, whole titles that roll by two lines a frame in 13 |
+| Strips | all of the height too, in ten strips of 15 % of it, one every 10 %, the whole width, each by itself, by one plain `idet`. One is in fields where `idet` calls 15 of its frames in a row one way, or 100 of 200 (video it calls whole now and then) | idet sums over all the lines it is given: a ticker in fields of 8 % of the height under a film that pans or shakes leaves both the middle and the whole frame reading whole, every frame, wherever it runs, also where it lies half in the margin. In its strip it combs for as long as it moves (89 frames in a row and more). Strips a tenth apart hold a ticker of 5 % whole. Chance falls both ways, so a run needs no second reading: a strip of whole frames combs in 8 frames in a row at the most (whole titles that roll by two lines a frame: 13), and in 86 of 200 |
 | Each window | "whole" where fewer than 5 % of its determined frames (and 10) are combed, as they are and after fieldmatch (a short window, cut short by the end, whose few frames comb is blind); "detail" where they comb in both orders (under 80 % one way); else "film" where fieldmatch leaves at most 5 % combed, never 5 in a row; "video" where every sign of it holds (below); "unsure" for anything else | a 3:2 film combs in 2 of 5 frames, whole frames in at most 1 %. Fields come in one order, fine detail misread as combing in both. Film after fieldmatch: at most about 2 % left combed, but 5 to 10 % of a small object's film and 6 to 23 % of an animation's on twos or threes (unsure, so mixed). Whole frames that comb only after fieldmatch are fields too dark to be seen as they are: unsure |
 | A video window | all of: at least 70 % of its frames combed; at least 70 % of the determined ones left so by fieldmatch; no 10 whole frames without a combed one between; no 3 repeated fields within 10 frames; the strips at its sides, 15 % of the middle's width each, combed in at least 60 % of their determined frames, where half of them are determined | deinterlacing rebuilds every frame from one field, so it is done only where nothing speaks for a film. Each figure is the worst window of the made videos found `fields`. Combed: 79 %, a 3:2 film crawling by 63 %. Left by fieldmatch: 70 %, a film shifted by a field 39 %. Whole in a row: 9. Repeats: 2 at cuts, a 3:2 part 4. Sides: 75 %, titles in fields over a 3:2 film 41 %, over whole frames 0 %. A slow video at a low bit rate falls short of them, loses nothing by it, and is `mixed` |
 | Progressive | every window whole, and no strip in fields. A strip in fields beside whole windows: found `mixed`, `fields-left`, nothing deinterlaced (the film under a ticker would lose half of its lines) | one window that is not whole frames rules it out, whatever the rest's share: a 50i part filling one window is 19 % of the sample. Windows that comb in both orders, and no fields in one: `unknown`, whatever the mark, never called whole |
@@ -760,9 +760,9 @@ itself decodes nothing.
 
 The readings are printed to the temporary folder (`/tmp`) and removed once
 they are judged. For a title of 200,000 frames (two hours and a quarter at
-25 a second), measured: 830 MB for whole frames, 36 files, and 420 MB for a
+25 a second), measured: 460 MB for whole frames, 16 files, and 420 MB for a
 3:2 film, 11 files. They are read line by line: the transcoder's own memory
-rises by 60 MB while it judges them, in 4 seconds.
+rises by about 40 MB while it judges them, in 2 seconds.
 
 Known limits: HEVC coded as field pictures, copied, plays as its pictures
 are, each a field, half as tall; a field-matched film that cuts to video
@@ -1041,14 +1041,14 @@ gives its encoder (`p010le`, or `yuv420p` for 8 bits).
 
 A source of whole frames is read through for fields in the same run
 ([The read-through](#the-read-through)) on the GPU's decode as on the
-CPU's: the frames for the rungs stay in GPU memory, and four copies of each
+CPU's: the frames for the rungs stay in GPU memory, and three copies of each
 come down (`hwdownload`, in the planar layout the CPU's decoders give) for
 `idet`, whose filters are the CPU path's to the letter. NVDEC decodes
 bit-exactly, so it reads the same frames; tried with another GPU decoder in
 its place (VideoToolbox, 8 and 10 bits), the frames for the encoder and every
 verdict were the CPU path's. The CPU then does the reading instead of the
 decoding: `idet` on one thread for the whole frame, one for its middle and
-two for its strips.
+one for its strips.
 
 NVENC now and then sizes the DPB of an HEVC encode one frame larger than
 its own and raises its level to fit it: a 720p rung from level 3.1 to

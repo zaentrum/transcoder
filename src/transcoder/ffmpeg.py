@@ -1448,9 +1448,6 @@ FIELDS_STRIPS = {
     **{f"strip{at:02d}": f"crop=w=iw:h={_STRIP}:x=0:y=trunc(ih*{at / 100:g}/4)*4,copy"
        for at in range(0, _LAST_STRIP, round(100 * FIELDS_STRIP_STEP))},
     f"strip{_LAST_STRIP}": f"crop=w=iw:h={_STRIP}:x=0:y=trunc(ih/4)*4-{_STRIP},copy"}
-# How many of them share a filter graph, so a thread: as much picture as the
-# reading of the whole frame has at the most.
-STRIPS_A_GRAPH = 5
 _IDET_KEY = re.compile(r"^lavfi\.idet\.(single|repeated)\.current_frame=(\w+)\s*$")
 
 
@@ -1486,16 +1483,13 @@ ORDER_RUN = 10
 ORDER_RUN_MADE = 30
 
 
-def idet_reading(file: Path, verdict_only: bool = False) -> str:
+def idet_reading(file: Path) -> str:
     """The filters that print idet's reading of every frame, a multiple of 4
     lines tall, to `file`, and beside it those of its own lines, as it is and
     upside down (IDET_OWN_LINES): what _idet_lines reads. A title's prints are
-    long: of those two, and with `verdict_only` of all three, the
-    single-frame verdicts alone."""
-    verdict = f"metadata=mode=print:key={IDET_SINGLE_KEY}:file={file}"
-    first = verdict if verdict_only else f"metadata=mode=print:file={file}"
-    own = f"{IDET_OWN_LINES},{verdict}"
-    return (f"idet,{first},{own}{IDET_OWN_SUFFIX},"
+    long: of those two the single-frame verdicts alone."""
+    own = f"{IDET_OWN_LINES},metadata=mode=print:key={IDET_SINGLE_KEY}:file={file}"
+    return (f"idet,metadata=mode=print:file={file},{own}{IDET_OWN_SUFFIX},"
             f"vflip,{own}{IDET_FLIPPED_SUFFIX}")
 
 
@@ -1534,19 +1528,19 @@ def _idet_lines(path: Path, order_run: int = ORDER_RUN,
     return single, repeated[:len(single)]
 
 
-def _strip_graphs(source: str, folder: Path, label: str) -> list[str]:
-    """The readings of the strips (FIELDS_STRIPS) of `source` (a stream's
+def _strips_graph(source: str, folder: Path, label: str) -> str:
+    """The reading of the strips (FIELDS_STRIPS) of `source` (a stream's
     label, with any filters ahead of them), printed to VERIFY_FILES in
-    `folder`, STRIPS_A_GRAPH in a graph; each ends in the output label
-    `label`, which names it."""
-    names = list(FIELDS_STRIPS)
-    graphs = []
-    for i in range(0, len(names), STRIPS_A_GRAPH):
-        some = names[i:i + STRIPS_A_GRAPH]
-        graphs.append(f"{source}split={len(some)}" + "".join(f"[s{k}]" for k in some) + "".join(
-            f";[s{k}]{FIELDS_STRIPS[k]},{idet_reading(folder / VERIFY_FILES[k], verdict_only=True)}"
-            f"{label.format(k)}" for k in some))
-    return graphs
+    `folder`; each ends in the output label `label`, which names it.
+
+    One idet a strip, its first verdict as it is: chance does not call the
+    same order long enough to make a strip one in fields
+    (decision._strip_in_fields), and a slow film's titles in fields do, whose
+    frames' own lines pass for whole ones."""
+    return f"{source}split={len(FIELDS_STRIPS)}" + "".join(f"[s{k}]" for k in FIELDS_STRIPS) + (
+        "".join(f";[s{k}]{crop},idet,"
+                f"metadata=mode=print:key={IDET_SINGLE_KEY}:file={folder / VERIFY_FILES[k]}"
+                f"{label.format(k)}" for k, crop in FIELDS_STRIPS.items()))
 
 
 def _idet_print(path: Path) -> tuple[list[str], list[str]]:
@@ -1611,7 +1605,7 @@ def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
     if start:
         args += ["-ss", f"{start:.3f}"]
     args += ["-i", str(path)]
-    for g in (graph, *_strip_graphs(f"[{vin}]", tmp, "[o{}]")):
+    for g in (graph, _strips_graph(f"[{vin}]", tmp, "[o{}]")):
         args += ["-filter_complex", g]
     for kind in kinds:
         args += ["-map", f"[o{kind}]", "-frames:v", str(frames), "-f", "null", "-"]
@@ -1631,7 +1625,8 @@ def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
     return FieldsWindow(single, repeated,
                         {o: said(o, ORDER_RUN_MADE)[0] for o in ("tff", "bff")},
                         failed=result.returncode != 0, side=said("side")[0],
-                        strips=tuple(said(k)[0] for k in FIELDS_STRIPS)), why
+                        strips=tuple(tuple(_idet_print(files[k])[0][:frames])
+                                     for k in FIELDS_STRIPS)), why
 
 
 # HEVC coded as field pictures, as its parameter sets say it (the VUI's
@@ -1742,7 +1737,7 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
     but graphs run beside each other. In the encode's own graph they would be
     what a quick encoder waits for. "raw" is the middle of the picture
     (FIELDS_CROP); of `whole` frames all of it is read too, "full" the frame
-    in one (FULL_FRAME_CHECK) and the strips over its height (_strip_graphs).
+    in one (FULL_FRAME_CHECK) and the strips over its height (_strips_graph).
     Each ends in an output label [vck_<kind>].
 
     `cuda`: the frames are NVDEC's, in GPU memory. A copy of each comes down
@@ -1754,7 +1749,7 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
     graphs = [f"[{vin}]{down}{crop},{idet_reading(verify_dir / VERIFY_FILES[kind])}[vck_{kind}]"
               for kind, crop in (("raw", FIELDS_CROP), ("full", FULL_FRAME_CHECK))
               if whole or kind == "raw"]
-    return graphs + (_strip_graphs(f"[{vin}]{down}", verify_dir, "[vck_{}]") if whole else [])
+    return graphs + ([_strips_graph(f"[{vin}]{down}", verify_dir, "[vck_{}]")] if whole else [])
 
 
 def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
@@ -1991,7 +1986,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     if plan.sample_done in ("progressive", "none"):
         # Whole frames are said of all of the picture (_source_readings).
         full, black = _full_lines(verify_dir / VERIFY_FILES["full"])
-        strips = [_idet_lines(verify_dir / VERIFY_FILES[k])[0] for k in FIELDS_STRIPS]
+        strips = [_idet_print(verify_dir / VERIFY_FILES[k])[0] for k in FIELDS_STRIPS]
         for name, read in zip(("whole", *FIELDS_STRIPS), (full, *strips), strict=True):
             if len(read) != len(raw):
                 return FieldsVerification(ok=False, frames=len(raw), complete=False,

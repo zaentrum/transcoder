@@ -128,7 +128,8 @@ them):
     each frame the middle is read (FIELDS_CROP), for "progressive" and "none"
     the whole frame and the strips over its height (FIELDS_STRIPS) too, each
     by itself. "Combed" is a frame idet calls TFF or BFF, unless its
-    own lines show it whole (ffmpeg.whole_by_own_lines). A chunk is
+    own lines show it whole (ffmpeg.whole_by_own_lines; of a strip they are
+    not asked). A chunk is
     FIELDS_WINDOW_FRAMES (200) source frames in a row, the last one shorter.
     decision.verify_title judges the counts, by the limits named here;
     nothing after the transcoder needs to judge them again. A count that was

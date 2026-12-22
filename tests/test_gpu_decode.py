@@ -243,12 +243,12 @@ def test_whole_frames_are_read_through_on_the_gpus_decode(tmp_path: Path, probe:
     assert g_cuda == f"[0:0]{chain}[fout];[fout]format=cuda[ov0]"
     # A copy of each comes down for idet. The readings are the CPU path's, to
     # the letter, and go to the same files: the middle, the whole frame with
-    # what is black, and the strips over its height, five in a graph.
+    # what is black, and the strips over its height.
     assert read_cuda == [g.replace("[0:0]", f"[0:0]hwdownload,{down},") for g in read_cpu]
     labels = ["[vck_raw]", "[vck_full]", *(f"[vck_{k}]" for k in ff.FIELDS_STRIPS)]
     assert [re.findall(r"\[vck_\w+\]", g) for g in read_cpu] == [
-        labels[:1], labels[1:2], labels[2:7], labels[7:]]
-    assert ["blackframe" in g for g in read_cpu] == [False, True, False, False]
+        labels[:1], labels[1:2], labels[2:]]
+    assert ["blackframe" in g for g in read_cpu] == [False, True, False]
     for args in (cpu, cuda):
         assert [args[i + 1] for i, a in enumerate(args) if a == "-map"][-12:] == labels
     assert cpu[-16:] == cuda[-16:]
