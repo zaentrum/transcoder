@@ -888,7 +888,8 @@ Known limits beside them, each said by its record or harmless to the picture:
 - Whole frames marked as fields that `idet` cannot judge (a still, a dark or a
   flat picture, the finest detail) go through the safe chain, which can soften
   some of them, and are found `unknown` or `unexamined`.
-- A strobe, video that moves for a few frames at a time, or a nearly black one,
+- A strobe, video that moves for a few frames at a time, one that pans up by
+  half a line a field, one that crawls at a low bit rate, or a nearly black one,
   without a mark of fields: `fields-left`, `mixed`, not deinterlaced.
 - A video that shows too little for certain (crawling, near black, moving only
   in its middle in every window) is field-matched. A slow video at a low bit
