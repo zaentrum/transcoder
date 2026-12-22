@@ -494,6 +494,7 @@ def test_a_read_the_catalog_refuses_is_not_waited_for(loop: Loop, part: str) -> 
     # A 4xx is no outage: the message is done with, as before.
     setattr(loop.catalog, part, 403)
     broker = loop.broker()
+    broker.stop.in_pause = True  # a wait would end the loop, not repeat it
     loop.run(broker)
     assert broker.did("commit", "seek") == [("commit", 0)]
     assert broker.stop.waited == []
