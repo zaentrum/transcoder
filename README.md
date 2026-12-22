@@ -870,9 +870,10 @@ Known limits beside them, each said by its record or harmless to the picture:
   a line, the pictures of titles in fields that roll by a line a field: taken
   for those, `fields` or `mixed`, and deinterlaced. No real font of the
   measured ones is.
-- A ticker in fields over whole frames stays woven (`mixed`); one over a film
-  in fields is not told apart from it. Titles in fields over a film in fields
-  are left combed in part of their frames.
+- A ticker in fields over whole frames stays woven (`mixed`), and so does text
+  that rolls or a smaller picture in fields (measured up to half of the width
+  and the height); one over a film in fields is not told apart from it. Titles
+  in fields over a film in fields are left combed in part of their frames.
 - Where a part in fields has whole frames made again, `idet` at 1.25 may mark
   one of them (the finest detail) and soften it, and a combed frame it misses
   stays combed: 4 of 280 in a part that pans, most of one where only
