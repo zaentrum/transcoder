@@ -122,12 +122,42 @@ def _replaced_alike(source: Path) -> None:
     os.replace(new, source)
 
 
+def _rewritten_and_restamped(source: Path) -> None:
+    """Written over in place: the same size and modification time."""
+    mtime = source.stat().st_mtime_ns
+    with open(source, "r+b") as f:
+        f.write(b"other")
+    os.utime(source, ns=(mtime, mtime))
+
+
+def test_an_unchanged_file_that_gets_another_inode_is_no_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Some network file systems do that to a file nobody touched.
+    source = _source(tmp_path)
+
+    def renumbered() -> None:
+        mtime = source.stat().st_mtime_ns
+        same = source.with_name("same.mpg")
+        same.write_bytes(source.read_bytes())
+        os.utime(same, ns=(mtime, mtime))
+        was = source.stat().st_ino
+        os.replace(same, source)
+        assert source.stat().st_ino != was
+
+    ok, steps, inbox = _run(tmp_path, monkeypatch, source, during=renumbered)
+    assert ok and steps.written[-1][0] == "done"
+    block = json.loads((inbox / "renditions.json").read_text())["source"]
+    assert (block["sizeBytes"], block["qh1"]) == (200_000, qh1(source))
+
+
 @pytest.mark.parametrize(("change", "said"), [
     (_appended, "source file changed during the encode: "),
     (_rewritten_in_place, "source file changed during the encode: "),
+    (_rewritten_and_restamped, "source file changed during the encode: "),
     (_replaced_alike, "source file changed during the encode: "),
     (os.unlink, "source file gone during the encode: "),
-], ids=["appended", "rewritten", "replaced", "removed"])
+], ids=["appended", "rewritten", "restamped", "replaced", "removed"])
 def test_a_file_that_changes_during_the_encode_fails_the_run_and_leaves_no_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Callable, said: str,
 ) -> None:

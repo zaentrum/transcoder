@@ -36,21 +36,21 @@ class SourceFile:
     path: Path
     size_bytes: int
     qh1: str
-    inode: int
     mtime_ns: int
 
     def named_if_unchanged(self) -> dict[str, int | str]:
         """The keys renditions.json's `source` names it by, while its path
-        still holds the file that was read: the same inode, size and
-        modification time. A run over a file replaced or written meanwhile
-        fails (TranscodeError): what it made may be of neither."""
+        still holds the file that was read: the same size, modification time
+        and quick hash, taken again. Not the inode: some network file systems
+        give an unchanged file another one. A run over a file replaced or
+        written meanwhile fails (TranscodeError): what it made may be of
+        neither."""
         try:
-            now = os.stat(self.path)
+            now = read_source_file(self.path)
         except OSError as e:
             raise TranscodeError(
                 f"source file gone during the encode: {self.path}: {e.strerror}") from e
-        if (now.st_ino, now.st_size, now.st_mtime_ns) != (
-                self.inode, self.size_bytes, self.mtime_ns):
+        if now != self:
             raise TranscodeError(f"source file changed during the encode: {self.path}")
         return {"sizeBytes": self.size_bytes, "qh1": self.qh1}
 
@@ -58,4 +58,4 @@ class SourceFile:
 def read_source_file(path: Path) -> SourceFile:
     """`path` as it is now. Raises OSError when it can't be read."""
     st = os.stat(path)
-    return SourceFile(path, st.st_size, qh1(path), st.st_ino, st.st_mtime_ns)
+    return SourceFile(path, st.st_size, qh1(path), st.st_mtime_ns)

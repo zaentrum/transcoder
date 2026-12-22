@@ -180,7 +180,7 @@ Per item, in its [inbox](#inbox):
   larger than that, and the size as a big-endian uint64). The packager
   refuses a handoff that names another file than the title has by then, and
   keeps these two keys from the catalog. A file that is gone, or whose
-  inode, size or modification time changed, by the end of the encode fails
+  size, modification time or quick hash changed, by the end of the encode fails
   the step, and nothing is handed off.
 - **Keyframes** are identical on every encoded rung. `interval`: an IDR
   every `segmentSeconds`, so every segment is exactly that long.
