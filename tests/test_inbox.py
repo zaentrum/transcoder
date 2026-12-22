@@ -112,8 +112,9 @@ class Producer:
     def __init__(self) -> None:
         self.produced: list[tuple[str, str]] = []
 
-    def produce(self, topic: str, key: bytes, value: bytes) -> None:
+    def produce(self, topic: str, key: bytes, value: bytes, on_delivery) -> None:
         self.produced.append((topic, key.decode()))
+        on_delivery(None, None)
 
     def flush(self, *_args: object) -> int:
         return 0

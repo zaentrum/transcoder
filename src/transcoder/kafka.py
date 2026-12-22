@@ -28,8 +28,11 @@ Contract (must match the analyzer, packager, and the Go hub exactly):
     runs on the poll thread, so max.poll.interval.ms outlasts the
     longest run (MAX_POLL_INTERVAL_MS).
   * Producer: acks=all, key = itemId encoded utf-8 so all events for one
-    item land on the same partition (per-item ordering). flush() before
-    the caller commits the consumed offset.
+    item land on the same partition (per-item ordering). The caller
+    commits the consumed offset only once the broker has said it took the
+    event: each send's delivery report is read, and a failed send is made
+    again for SEND_SECONDS (produce_event). After that the consumed
+    message is left uncommitted and read again (rewind).
   * Envelope (JSON value): consumers REQUIRE only itemId and tolerate any
     extra fields; producers emit the full shape below. The extras
     envelope carries extraId, parentId and kind instead, and no itemId:
@@ -41,12 +44,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
 import structlog
-from confluent_kafka import Consumer, Producer
+from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
 
 log = structlog.get_logger(__name__)
 
@@ -63,6 +69,23 @@ log = structlog.get_logger(__name__)
 # replica joining or leaving) waits until every busy member has finished
 # its item.
 MAX_POLL_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+# Handing work on. One try ends with the broker's delivery report, which
+# librdkafka gives within SEND_TIMEOUT_MS (message.timeout.ms). A failed
+# try is made again after a pause that doubles from SEND_PAUSE_SECONDS up
+# to SEND_PAUSE_MAX_SECONDS, for SEND_SECONDS in all; then the message the
+# work came from is left uncommitted. The loop polls again after that, so
+# a broker that refuses for hours never costs the worker its place in the
+# group (MAX_POLL_INTERVAL_MS).
+SEND_SECONDS = 300.0
+SEND_TIMEOUT_MS = 30_000
+SEND_PAUSE_SECONDS = 1.0
+SEND_PAUSE_MAX_SECONDS = 30.0
+
+# How often a wait for a delivery report looks at the stop signal, and how
+# long a stop leaves the try in flight to get its report.
+SEND_SLICE_SECONDS = 0.5
+SEND_STOP_SECONDS = 3.0
 
 # An extra's id as the catalog and the library name it: a lower-case
 # RFC 4122 UUID. It names a directory (`_inbox/extra-<id>/`) and a URL
@@ -127,11 +150,13 @@ def build_producer(
 ) -> Producer:
     """Construct a Producer with acks=all (a produce isn't durable until
     the full ISR acknowledges — we only commit the consumed offset after
-    the produced event is safe)."""
+    the produced event is safe). Each message's delivery report comes
+    within SEND_TIMEOUT_MS."""
     producer = Producer(
         {
             "bootstrap.servers": brokers,
             "acks": "all",
+            "message.timeout.ms": SEND_TIMEOUT_MS,
             **_security_conf(security_protocol),
         }
     )
@@ -246,15 +271,92 @@ def build_extra_event(
     return json.dumps(envelope).encode("utf-8")
 
 
+class Undelivered(Exception):
+    """The broker did not take an event, through every try (`tries`) or
+    until a stop. The message the work came from must not be committed."""
+
+    def __init__(self, reason: str, tries: int) -> None:
+        super().__init__(f"{reason} after {tries} tries")
+        # librdkafka's name of the last error, "BufferError" (its queue is
+        # full) or "stopped" (no report before the stop): never an address.
+        self.reason = reason
+        self.tries = tries
+        # Sends the same event once more, which is all that is left of the
+        # work (hand_on).
+        self.again: Callable[[], None] | None = None
+
+
+def hand_on(send: Callable[[], None]) -> None:
+    """Call `send`, which produces the event of a finished piece of work.
+    When it raises Undelivered, `again` on it does this once more."""
+    try:
+        send()
+    except Undelivered as e:
+        e.again = lambda: hand_on(send)
+        raise
+
+
 def produce_event(
     producer: Producer,
     topic: str,
     item_id: str,
     value: bytes,
+    stop: threading.Event,
 ) -> None:
     """Produce keyed by itemId (utf-8) so per-item events stay ordered
-    on one partition, then flush so the message is durable before the
-    caller commits the consumed offset. An extra's events are keyed by
-    its extraId the same way."""
-    producer.produce(topic, key=item_id.encode("utf-8"), value=value)
-    producer.flush()
+    on one partition, and return once the broker has taken it: only then
+    may the caller commit the consumed offset. A failed send is made again
+    for SEND_SECONDS; raises Undelivered after that, or when `stop` is set.
+    An extra's events are keyed by its extraId the same way. A try that
+    failed may still have reached the broker, so an event can arrive
+    twice (the same eventId both times)."""
+    deadline = time.monotonic() + SEND_SECONDS
+    pause = SEND_PAUSE_SECONDS
+    tries = 0
+    while True:
+        tries += 1
+        reason = _send_once(producer, topic, item_id.encode("utf-8"), value, stop)
+        if reason is None:
+            return
+        left = deadline - time.monotonic()
+        if left <= 0 or stop.wait(min(pause, left)):
+            raise Undelivered(reason, tries)
+        pause = min(pause * 2, SEND_PAUSE_MAX_SECONDS)
+
+
+def _send_once(
+    producer: Producer, topic: str, key: bytes, value: bytes, stop: threading.Event,
+) -> str | None:
+    """One try: None when the delivery report says the broker took the
+    event, else why it did not."""
+    reports: list[Any] = []
+    try:
+        producer.produce(topic, key=key, value=value,
+                         on_delivery=lambda error, _message: reports.append(error))
+    except BufferError:
+        return "BufferError"
+    except KafkaException as e:
+        return e.args[0].name()
+    give_up = None
+    while not reports:
+        # Serves the report's callback; returns as soon as it has.
+        producer.flush(SEND_SLICE_SECONDS)
+        if not reports and stop.is_set():
+            if give_up is None:
+                give_up = time.monotonic() + SEND_STOP_SECONDS
+            elif time.monotonic() >= give_up:
+                return "stopped"
+    return None if reports[0] is None else reports[0].name()
+
+
+def rewind(consumer: Consumer, message: Any) -> None:
+    """Have the next poll hand `message` out again. Leaving it uncommitted
+    is not enough: the consumer's position is past it, and the next
+    message's commit would take it along."""
+    try:
+        consumer.seek(TopicPartition(message.topic(), message.partition(), message.offset()))
+    except KafkaException as e:
+        # The partition is no longer this consumer's: whoever has it now
+        # starts at the committed offset, before this message.
+        log.warning("transcoder.consume.rewind_failed", partition=message.partition(),
+                    offset=message.offset(), reason=e.args[0].name())

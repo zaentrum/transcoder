@@ -35,14 +35,16 @@ Per message, as the item loop does it (worker.run_worker):
      `_inbox/extra-<extraId>/` on the legacy one (`worker.handoff_inbox`;
      a v2 record that names no usable inbox fails the step). No
      VIDEO_TYPES gate: an extra is a video by the catalog's word.
-  5. On done / not_applicable: produce catalog.extra.transcoded, flush,
-     then commit. On failed: commit, no event; the catalog's retry sends
-     the trigger again.
+  5. On done / not_applicable: produce catalog.extra.transcoded, and
+     commit once the broker has taken it. While it does not, the message
+     stays uncommitted and comes again, and only the event is sent. On
+     failed: commit, no event; the catalog's retry sends the trigger again.
 """
 
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -50,13 +52,16 @@ import structlog
 
 from .ffmpeg import EncodeSettings
 from .kafka import (
+    Undelivered,
     build_consumer,
     build_extra_event,
     build_producer,
+    hand_on,
     is_retry,
     parse_envelope,
     parse_extra_id,
     produce_event,
+    rewind,
 )
 from .katalog import ClaimedExtra, KatalogClient
 from .worker import (
@@ -124,11 +129,13 @@ def run_extras_worker(
 ) -> None:
     """Blocking consume loop for the extras, the twin of the item loop:
     one message at a time, the offset committed only once the extra is
-    handled (its transcoded event produced and flushed), and committed on
+    handled (its transcoded event taken by the broker), and committed on
     a failure too, so that one bad extra never loops. Exits when `stop`
     is set."""
     consumer = build_consumer(kafka_brokers, kafka_group_id, consume_topic, security_protocol)
     producer = build_producer(kafka_brokers, security_protocol)
+    # As in the item loop: the events of finished work still to be sent.
+    owed: dict[tuple[int, int], Callable[[], None]] = {}
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -149,16 +156,27 @@ def run_extras_worker(
                 consumer.commit(message=msg)
                 continue
 
+            place = (msg.partition(), msg.offset())
             try:
-                _handle_extra(
-                    extra_id=extra_id,
-                    envelope=parse_envelope(raw),
-                    client=client,
-                    producer=producer,
-                    produce_topic=produce_topic,
-                    packages_root=packages_root,
-                    settings=settings,
-                )
+                if place in owed:
+                    owed[place]()
+                else:
+                    _handle_extra(
+                        extra_id=extra_id,
+                        envelope=parse_envelope(raw),
+                        client=client,
+                        producer=producer,
+                        produce_topic=produce_topic,
+                        packages_root=packages_root,
+                        settings=settings,
+                        stop=stop,
+                    )
+            except Undelivered as e:
+                log.error("transcoder.extra.handover.undelivered", extra_id=extra_id,
+                          step=NEXT_STEP, reason=e.reason, tries=e.tries)
+                owed[place] = e.again
+                rewind(consumer, msg)
+                continue
             except Exception as e:
                 # A catalog that would not answer, or a bug in this loop:
                 # the encode path reports its own errors on the step.
@@ -172,6 +190,7 @@ def run_extras_worker(
                 except Exception:
                     log.exception("transcoder.extra.fail_report_failed", extra_id=extra_id)
 
+            owed.pop(place, None)
             consumer.commit(message=msg)
     finally:
         try:
@@ -190,12 +209,14 @@ def _handle_extra(
     produce_topic: str,
     packages_root: Path,
     settings: EncodeSettings,
+    stop: threading.Event | None = None,
 ) -> None:
     """Resolve, guard and encode one extra. Produces catalog.extra.transcoded
     on a terminal success, and for a redelivered trigger of an extra past
     its transcode; nothing for an extra that is gone or missing, for a
     failure, or for a retry of an extra past its transcode. The caller
-    commits."""
+    commits, except on Undelivered."""
+    stop = stop or threading.Event()
     retry = is_retry(envelope)
     extra = client.get_extra(extra_id)
     if extra is None:
@@ -218,7 +239,7 @@ def _handle_extra(
         # a duplicate: no second encode, but the packager may never have
         # seen the transcoded event, so it goes again.
         log.info("transcoder.extra.already_done", extra_id=extra_id, state=extra.state)
-        _emit_transcoded(producer, produce_topic, extra, envelope)
+        _emit_transcoded(producer, produce_topic, extra, envelope, stop)
         return
 
     steps = ExtraSteps(client)
@@ -232,7 +253,7 @@ def _handle_extra(
         steps.upsert_step(extra.id, "failed", error=str(e)[:500])
         return
     if _process_one(extra, steps, inbox, settings):
-        _emit_transcoded(producer, produce_topic, extra, envelope)
+        _emit_transcoded(producer, produce_topic, extra, envelope, stop)
 
 
 def _emit_transcoded(
@@ -240,10 +261,11 @@ def _emit_transcoded(
     produce_topic: str,
     extra: ClaimedExtra,
     envelope: dict[str, Any],
+    stop: threading.Event,
 ) -> None:
-    """Produce catalog.extra.transcoded for `extra`, keyed by its id, and
-    flush. The record names the parent and the kind; the trigger's are
-    the fallback."""
+    """Produce catalog.extra.transcoded for `extra`, keyed by its id. The
+    record names the parent and the kind; the trigger's are the fallback.
+    Raises Undelivered (kafka.hand_on)."""
     parent_id = extra.parent_id or _text(envelope.get("parentId"))
     value = build_extra_event(
         extra.id,
@@ -253,14 +275,18 @@ def _emit_transcoded(
         status=QUEUED,
         source=EVENT_SOURCE,
     )
-    produce_event(producer, produce_topic, extra.id, value)  # type: ignore[arg-type]
-    log.info(
-        "transcoder.extra.event.produced",
-        extra_id=extra.id,
-        parent_id=parent_id,
-        topic=produce_topic,
-        step=NEXT_STEP,
-    )
+
+    def send() -> None:
+        produce_event(producer, produce_topic, extra.id, value, stop)  # type: ignore[arg-type]
+        log.info(
+            "transcoder.extra.event.produced",
+            extra_id=extra.id,
+            parent_id=parent_id,
+            topic=produce_topic,
+            step=NEXT_STEP,
+        )
+
+    hand_on(send)
 
 
 def _text(value: object) -> str | None:

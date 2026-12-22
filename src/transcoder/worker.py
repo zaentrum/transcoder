@@ -14,10 +14,10 @@ than one message concurrently. All rungs of one item come out of ONE
 ffmpeg run (decode once, split per rung).
 
 Crash-safety: the offset is committed ONLY after the transcode step is
-written AND the `stube.catalog.item.transcoded` event is produced +
-flushed. A crash mid-encode therefore reprocesses the message; that is
-safe because the katalog (item_id, step) unique index plus the pre-work
-`get_steps` guard make the DB writes idempotent.
+written AND the broker has taken the `stube.catalog.item.transcoded`
+event (kafka.produce_event). A crash mid-encode therefore reprocesses the
+message; that is safe because the katalog (item_id, step) unique index
+plus the pre-work `get_steps` guard make the DB writes idempotent.
 
 The handoff (README "Rendition contract") goes to the inbox the item's
 worker record names, `library.inboxDir`, once the catalog runs the v2
@@ -33,6 +33,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -50,13 +51,16 @@ from .ffmpeg import (
     run_encode,
 )
 from .kafka import (
+    Undelivered,
     build_consumer,
     build_event,
     build_producer,
+    hand_on,
     is_retry,
     parse_envelope,
     parse_item_id,
     produce_event,
+    rewind,
 )
 from .katalog import LIBRARY_CONTRACT, ClaimedExtra, ClaimedItem, KatalogClient, LibraryRecord
 from .renditions import build_contract, write_contract
@@ -479,14 +483,19 @@ def run_worker(
       5. Run the encode body into the item's inbox (handoff_inbox; a v2
          record that names no usable one fails the step instead); keep
          every katalog step write.
-      6. On success, produce stube.catalog.item.transcoded + flush, then
-         commit. On failure, mark step failed then commit (no event) to
-         avoid a poison loop.
+      6. On success, produce stube.catalog.item.transcoded, and commit once
+         the broker has taken it. While it does not (produce_event gives
+         up after a while), the message stays uncommitted and comes again,
+         and only the event is sent: the work is done. On failure, mark
+         step failed then commit (no event) to avoid a poison loop.
     """
     consumer = build_consumer(
         kafka_brokers, kafka_group_id, consume_topic, security_protocol
     )
     producer = build_producer(kafka_brokers, security_protocol)
+    # Finished work whose event the broker has not taken: by the consumed
+    # message's partition and offset, what sends it again.
+    owed: dict[tuple[int, int], Callable[[], None]] = {}
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -512,18 +521,30 @@ def run_worker(
 
             envelope = parse_envelope(raw)
             upstream_type = envelope.get("type") or None
+            place = (msg.partition(), msg.offset())
 
             try:
-                _handle_item(
-                    item_id=item_id,
-                    upstream_type=upstream_type,
-                    client=client,
-                    producer=producer,
-                    produce_topic=produce_topic,
-                    packages_root=packages_root,
-                    settings=settings,
-                    retry=is_retry(envelope),
-                )
+                if place in owed:
+                    owed[place]()
+                else:
+                    _handle_item(
+                        item_id=item_id,
+                        upstream_type=upstream_type,
+                        client=client,
+                        producer=producer,
+                        produce_topic=produce_topic,
+                        packages_root=packages_root,
+                        settings=settings,
+                        retry=is_retry(envelope),
+                        stop=stop,
+                    )
+            except Undelivered as e:
+                # Not a failure of the item: its step stands as reported.
+                log.error("transcoder.handover.undelivered", item_id=item_id, step=NEXT_STEP,
+                          reason=e.reason, tries=e.tries)
+                owed[place] = e.again
+                rewind(consumer, msg)
+                continue
             except Exception as e:
                 # Anything that escapes _handle_item is a bug in this loop
                 # (the encode path already attributes its own errors to
@@ -540,9 +561,10 @@ def run_worker(
                     log.exception("transcoder.fail_report_failed", item_id=item_id)
 
             # Commit AFTER the item is fully processed (and the next event
-            # produced, inside _handle_item). Even on failure we commit to
-            # avoid a poison loop — the failed step row is the durable
-            # record for operator triage.
+            # taken by the broker, inside _handle_item). Even on failure we
+            # commit to avoid a poison loop — the failed step row is the
+            # durable record for operator triage.
+            owed.pop(place, None)
             consumer.commit(message=msg)
     finally:
         # flush any buffered produce before we tear the consumer down.
@@ -563,6 +585,7 @@ def _handle_item(
     packages_root: Path,
     settings: EncodeSettings,
     retry: bool = False,
+    stop: threading.Event | None = None,
 ) -> None:
     """Resolve + process a single itemId. Produces the next event on any
     terminal-success outcome (including the idempotent already-done and
@@ -570,7 +593,9 @@ def _handle_item(
     for a `retry` whose step has finished since the catalog sent it.
 
     The offset commit lives in the caller so this stays free to raise;
-    the caller commits regardless to avoid poison loops."""
+    the caller commits regardless to avoid poison loops, except on
+    Undelivered."""
+    stop = stop or threading.Event()
     item = client.get_item(item_id)
     if item is None:
         # Unknown item, or metadata-only row with no primary path.
@@ -608,7 +633,7 @@ def _handle_item(
             status=status,
         )
         _emit_transcoded(
-            producer, produce_topic, item, upstream_type
+            producer, produce_topic, item, upstream_type, stop
         )
         return
 
@@ -622,7 +647,7 @@ def _handle_item(
         return
     advanced = _process_one(item, client, inbox, settings)
     if advanced:
-        _emit_transcoded(producer, produce_topic, item, upstream_type)
+        _emit_transcoded(producer, produce_topic, item, upstream_type, stop)
 
 
 def _emit_transcoded(
@@ -630,11 +655,13 @@ def _emit_transcoded(
     produce_topic: str,
     item: ClaimedItem,
     upstream_type: str | None,
+    stop: threading.Event,
 ) -> None:
-    """Produce stube.catalog.item.transcoded for `item` and flush. Called
-    only on a terminal-success outcome; the caller commits the consumed
-    offset afterwards so a crash between step-write and produce reprocesses
-    (safely, via the idempotency guard)."""
+    """Produce stube.catalog.item.transcoded for `item`. Called only on a
+    terminal-success outcome; the caller commits the consumed offset once
+    the broker has taken the event, so a crash between step-write and
+    delivery reprocesses (safely, via the idempotency guard). Raises
+    Undelivered (kafka.hand_on)."""
     value = build_event(
         item.id,
         step=NEXT_STEP,
@@ -643,10 +670,14 @@ def _emit_transcoded(
         event_type=upstream_type,
         source=EVENT_SOURCE,
     )
-    produce_event(producer, produce_topic, item.id, value)  # type: ignore[arg-type]
-    log.info(
-        "transcoder.event.produced",
-        item_id=item.id,
-        topic=produce_topic,
-        step=NEXT_STEP,
-    )
+
+    def send() -> None:
+        produce_event(producer, produce_topic, item.id, value, stop)  # type: ignore[arg-type]
+        log.info(
+            "transcoder.event.produced",
+            item_id=item.id,
+            topic=produce_topic,
+            step=NEXT_STEP,
+        )
+
+    hand_on(send)

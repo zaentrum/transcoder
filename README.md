@@ -43,6 +43,23 @@ second time into the same inbox. It is the catalog's reaper, not Kafka,
 that decides when a silent run is dead. A rebalance (a replica joining
 or leaving) waits until every busy replica has finished its item.
 
+## Handing on
+
+A consumed offset is committed only once the broker has taken the next
+event: the delivery report of every `transcoded` event is read. A try
+ends within 30 s (`message.timeout.ms`), and a failed one is made again
+after 1, 2, 4, 8, 16 and then every 30 s, for 5 minutes. After that the
+worker logs one line (`transcoder.handover.undelivered`, for an extra
+`transcoder.extra.handover.undelivered`: the step it hands on to, the
+client's name of the error, the tries), leaves the message uncommitted
+and reads it again, so it stays on that message until the broker takes
+the event. The finished work is not done again: the running worker sends
+only the event, and one restarted in between finds the transcode step
+finished (below). A try that failed may have reached the broker all the
+same, so an event can arrive twice, with the same `eventId`. A stop ends
+the waiting: the try in flight has 3 s for its report, and the message
+stays uncommitted.
+
 ## Redelivered and retried events
 
 The transcode step is finished when it is `done`, `not_applicable` (the
@@ -676,7 +693,8 @@ Per trigger:
    extra's source). The step goes `in_progress`, then `done`,
    `not_applicable` or `failed`, with the body an item's step takes; on
    `done` or `not_applicable` the transcoder sends
-   `catalog.extra.transcoded`. The item types gate (movie, episode) does
+   `catalog.extra.transcoded` (and commits once the broker has taken it,
+   [Handing on](#handing-on)). The item types gate (movie, episode) does
    not apply.
 
 The extras' default ladder has no source rung, so whatever the source,
