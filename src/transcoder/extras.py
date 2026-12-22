@@ -142,7 +142,7 @@ def run_extras_worker(
     consumer = build_consumer(kafka_brokers, kafka_group_id, consume_topic, security_protocol)
     producer = build_producer(kafka_brokers, security_protocol)
     # As in the item loop: the events of finished work still to be sent.
-    owed: dict[tuple[int, int], Callable[[], None]] = {}
+    owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -163,7 +163,7 @@ def run_extras_worker(
                 consumer.commit(message=msg)
                 continue
 
-            place = (msg.partition(), msg.offset())
+            place = (msg.partition(), msg.offset(), raw)
             try:
                 if place in owed:
                     owed[place]()

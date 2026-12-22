@@ -509,8 +509,9 @@ def run_worker(
     )
     producer = build_producer(kafka_brokers, security_protocol)
     # Finished work whose event the broker has not taken: by the consumed
-    # message's partition and offset, what sends it again.
-    owed: dict[tuple[int, int], Callable[[], None]] = {}
+    # message's partition, offset and value, what sends it again. The value,
+    # because a broker that lost its log gives the offset to another one.
+    owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -536,7 +537,7 @@ def run_worker(
 
             envelope = parse_envelope(raw)
             upstream_type = envelope.get("type") or None
-            place = (msg.partition(), msg.offset())
+            place = (msg.partition(), msg.offset(), raw)
 
             try:
                 if place in owed:

@@ -29,6 +29,7 @@ from transcoder.katalog import KatalogClient
 
 ITEM = "7a1c0de0-0000-4000-8000-000000000001"
 EXTRA = "1b5c2a8e-0000-4000-8000-0000000000e1"
+OTHER = "9f9f9f9f-0000-4000-8000-000000000009"
 BASE = "http://catalog.test"
 CONSUMED = "stube.consumed"
 PRODUCED = "stube.produced"
@@ -414,6 +415,24 @@ def test_a_rewind_that_fails_does_not_end_the_loop(loop: Loop) -> None:
     logs = loop.run(broker)
     assert broker.did("commit", "seek") == []
     assert [e["event"] for e in loop.undelivered(logs)][-1] == "transcoder.consume.rewind_failed"
+
+
+def test_another_message_at_an_owed_offset_is_run_for_itself(loop: Loop) -> None:
+    # The broker refuses, and comes back without its log: another title's
+    # message sits at the same partition and offset.
+    broker = loop.broker(*[refused()] * ROUND)
+    seek = broker.seek
+    key = "itemId" if loop.kind == "item" else "extraId"
+
+    def seek_into_a_new_log(to: TopicPartition) -> None:
+        seek(to)
+        broker.messages = [Message({**loop.trigger(), key: OTHER}, 0)]
+
+    broker.seek = seek_into_a_new_log
+    loop.run(broker)
+    assert loop.encodes == [loop.id, OTHER]
+    assert broker.did("taken", "commit") == [("taken", OTHER), ("commit", 0)]
+    assert OTHER.encode() in broker.sends[-1] and loop.id.encode() not in broker.sends[-1]
 
 
 # ----------------------------------------------- the catalog cannot answer
