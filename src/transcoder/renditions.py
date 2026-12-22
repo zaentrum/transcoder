@@ -74,17 +74,20 @@ them):
     reach the end, a source not examined) are "unexamined"
     (decision.FOUND_UNEXAMINED); a source left as it is with fields in one
     order too few to make it over, or in a strip of the picture alone (a
-    ticker over a film), is "mixed".
+    ticker over a film), or whose whole frames comb by chance (titles that
+    roll), is "mixed".
   * `done`, what was done (decision.SCAN_DONE): "inverse-telecine" (a film
     at its own frames), "progressive" (whole frames, as found),
     "deinterlaced-field" (video at the field rate, in the order idet saw),
     "deinterlaced-frame" (at the frame rate: every second moment of video
-    dropped, every second line of a film; anything in fields of more than 8
-    bits, which fieldmatch does not read), "field-matched" (film and video mixed, or a film not
-    decimated or not sure), "fields-kept" (HEVC field pictures),
+    dropped, every second line of a film; anything of more than 8 bits,
+    which fieldmatch does not read, and there, where whole frames are among
+    it, only the frames idet marks as combed: `filter` says which, deint=all
+    or deint=interlaced), "field-matched" (film and video mixed, or a film
+    not decimated or not sure), "fields-kept" (HEVC field pictures),
     "fields-left" (fields too few to make a source marked progressive over,
-    or in a strip of the picture alone, left as they are; or fields whose
-    order nothing names), "unexamined"
+    in a strip of the picture alone, or doubtful, left as they are; or
+    fields whose order nothing names), "unexamined"
     (nothing told, or nothing read: the safe chain, or nothing where no
     order is named) or "none" (marked progressive, nothing found).
     inverse-telecine, progressive and deinterlaced-field
@@ -113,7 +116,7 @@ them):
     after fieldmatch. The strips over the picture's height are read too, and
     have no count here.
   * `verified`: what the read-through of the whole title found, null where
-    none ran. `ok`: whether `sampleDone` stands; `why`: the reason it does
+    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands; `why`: the reason it does
     not; `sampleDone`, `sampleFound`: the sample's `done` and `found`. `ok`
     false beside a `done`: the title was made again with the chain `done`
     names (its `verified` is the first encode's, which refused it), or left
@@ -123,11 +126,12 @@ them):
     Read are two streams, frame by frame, by idet in the encode's own run (a
     copy: in a run of its own): the source's video as decoded, and the output,
     which is the frames the `filter` chain hands to the encoder, before they
-    are scaled and encoded; for "progressive", "none" and a copy the output is
-    the source. The encoded file is not decoded, its packets are counted. Of
-    each frame the middle is read (FIELDS_CROP), for "progressive" and "none"
-    the whole frame and the strips over its height (FIELDS_STRIPS) too, each
-    by itself. "Combed" is a frame idet calls TFF or BFF, unless its
+    are scaled and encoded; for a sample of whole frames ("progressive",
+    "none", and "fields-left" beside a `sampleFound` "progressive") and a copy
+    the output is the source. The encoded file is not decoded, its packets are
+    counted. Of each frame the middle is read (FIELDS_CROP), for a sample of
+    whole frames the whole frame and the strips over its height
+    (FIELDS_STRIPS) too, each by itself. "Combed" is a frame idet calls TFF or BFF, unless its
     own lines show it whole (ffmpeg.whole_by_own_lines; of a strip they are
     not asked). A chunk is
     FIELDS_WINDOW_FRAMES (200) source frames in a row, the last one shorter.
@@ -138,7 +142,9 @@ them):
       * `frames`: source frames read.
       * `chunksInFields`: chunks in which at least 5 % of the frames idet
         determines, and 10, are combed, in the source or after fieldmatch; one
-        refuses "progressive" and "none".
+        refuses a sample of whole frames: found "mixed", and made again where
+        the combing is sure (the frames' own lines comb in 5 in a row or
+        more, or fields repeat as in a 3:2 film: decision.OWN_FIELDS_RUN).
       * `otherOrder`: chunks in fields whose combed source frames are to 80 %
         or more of the order opposite to `order`; one refuses
         "deinterlaced-field".
@@ -151,9 +157,10 @@ them):
         row, or combed in both orders); one refuses "inverse-telecine". For
         any other word fieldmatch is not read: then `chunksInFields` again.
       * `combedOut`: combed frames of the output; over 0.2 % of those idet
-        determines, and over 2, refuse every word.
+        determines, and over 2, refuse every word but a sample's of whole
+        frames, which `seen` judges.
       * `combedOutRun`: the most combed frames of the output in a row; 2
-        refuse every word.
+        refuse the same words.
       * `droppedDistinct`: frames decimate dropped that were no near-duplicate
         of the one before; one refuses "inverse-telecine". 0 where nothing is
         decimated, as the next is.
@@ -163,18 +170,19 @@ them):
         counted in the middle and again in the whole frame (there also every
         frame of a chunk in fields), and those of each strip combed 15 or
         more in a row, or in half of a chunk (decision.STRIP_FIELDS_RUN); one
-        makes "progressive"
-        and "none" `found` "mixed", nothing made again. Left out for any
-        other word.
+        makes a sample of whole frames `found` "mixed", by itself nothing
+        made again. Left out for any other.
       * `blindRun`: the most source frames in a row that idet leaves
         undetermined in the whole frame and that are not black (at least 98 %
-        of the pixels under a luma of 32: ffmpeg.FULL_FRAME_CHECK); 50 make
-        "progressive" and "none" `found` "unexamined", nothing made again.
+        of the pixels under a luma of 32: ffmpeg.FULL_FRAME_CHECK); 50 make a
+        sample of whole frames `found` "unexamined", nothing made again.
         Left out as `seen` is.
       * `complete`: whether every picture was read: as many source frames as
         the stream has pictures in its packets (two packets a picture where
         H.264 codes each field by itself), but for the leading pictures shown
-        before the first keyframe, 16 at most; no hole between two pictures
+        before the first keyframe, 16 at most (a recording begun inside a
+        group of pictures, more packets ahead of its first keyframe, is
+        judged by the rest, and false); no hole between two pictures
         and none missing at the end, by their times and the stream's length;
         as many output frames as the encoded file has; no error of the
         decoder's or the file reader's (ffmpeg.DECODE_ERRORS). false: `ok`

@@ -122,8 +122,11 @@ CATALOG_PAUSE_SECONDS = 30.0
 CATALOG_ERROR_SECONDS = 300.0
 
 
-# Where a title is encoded a second time, inside its inbox: beside the first
-# encode's files, which stand until the second one's take their place.
+# Where a title is encoded, and where it is encoded a second time, inside its
+# inbox: a packager takes a prepared.mkv in the inbox for a whole handoff, also
+# without a contract, so none is there before the contract can be written
+# (_placed).
+FIRST_DIR = "first"
 AGAIN_DIR = "again"
 
 
@@ -178,12 +181,13 @@ def handoff_inbox(library: LibraryRecord | None, name: str, legacy: Path) -> Pat
 def _clear_inbox_files(inbox: Path, item_id: str) -> None:
     """Remove every file in the item's inbox dir (stale handoff from a
     prior run — e.g. a prepared.mkv from before the source was replaced,
-    or a v2.mkv from a longer ladder), and a second encode's folder in it
-    that a crash left (AGAIN_DIR). Best-effort."""
+    or a v2.mkv from a longer ladder), and the encodes' folders in it that a
+    crash left (FIRST_DIR, AGAIN_DIR). Best-effort."""
     if not inbox.exists():
         return
-    if inbox.name != AGAIN_DIR:
-        _drop_inbox(inbox / AGAIN_DIR, item_id)
+    if inbox.name not in (FIRST_DIR, AGAIN_DIR):
+        for folder in (FIRST_DIR, AGAIN_DIR):
+            _drop_inbox(inbox / folder, item_id)
     for child in inbox.iterdir():
         try:
             if child.is_file():
@@ -485,10 +489,12 @@ def _process_one(
     # on the CPU, in reserve: a CUDA run that fails is made again on it.
     try:
         if made is None:
-            results, plan, cpu_because = _encode(item, inbox, plan, settings, probe)
+            _clear_inbox_files(inbox, item.id)
+            first, plan, because = _encode(item, inbox / FIRST_DIR, plan, settings, probe)
             plan, made = _made_again(item, inbox, plan, settings, probe)
-        if made is not None:
-            results, cpu_because = made
+            if made is None:
+                made = _placed(first, inbox), because
+        results, cpu_because = made
         write_contract(
             inbox,
             build_contract(
@@ -564,6 +570,7 @@ def _plan(probe: dict, item: ClaimedItem | ClaimedExtra, settings: EncodeSetting
         vulkan=settings.vulkan,
         fields=fields,
         deinterlace=deinterlace,
+        read_through=settings.read_through,
     )
 
 
@@ -575,9 +582,9 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
     chain (whole frames pass it as they are, fields are put back or
     deinterlaced), never decimated, and found "mixed" where the sample saw
     whole frames only ("film" for a 3:2 film); of more than
-    FIELDMATCH_MAX_BITS, which no fieldmatch reads, deinterlaced at the frame
-    rate instead, and found the same. It carries the failed read-through,
-    which keeps what
+    FIELDMATCH_MAX_BITS, which no fieldmatch reads, with only the frames idet
+    marks combed deinterlaced where the sample saw whole ones
+    (Fields.spared). It carries the failed read-through, which keeps what
     the sample said (its word and its finding). `plan` itself where nothing
     is to be made again: the word stood, it needed no read-through, or it is
     a remade plan already (whose word needs none), so a title is made again
@@ -589,14 +596,16 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
         remade = _plan(probe, item, settings, plan.fields, "frame")
     else:
         fields = plan.fields
-        if not fields.order_named:
-            # The sample named no order, the whole title does (remade_done).
+        if v.order and (plan.says_whole or not fields.order_named):
+            # The sample named no order, or by what little it saw; the whole
+            # title does by its parts in fields.
             fields = replace(fields, order=v.order, order_by="pictures", order_seen=True)
         # What the whole title showed: fields where the sample saw whole
         # frames; a 3:2 film with parts decimate would thin, a film.
         found = {"progressive": "mixed", "fields": "mixed", "telecine": "film"}.get(
             fields.found, fields.found)
-        remade = _plan(probe, item, settings, replace(fields, found=found), plan.deinterlace)
+        remade = _plan(probe, item, settings, replace(
+            fields, found=found, whole=plan.says_whole, left_combed=False), plan.deinterlace)
     log.warning("transcoder.item.fields_remade", item_id=item.id, why=v.why,
                 sample_done=plan.sample_done, done=remade.scan_done)
     return replace(remade, verification=v)
@@ -611,16 +620,17 @@ def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     source was decoded on the CPU. `plan` and None where nothing is to be made
     again (_remade).
 
-    It is encoded in a folder of its own, and takes the first package's place
-    only once it is whole. Where it fails, the first one (or the copy) stands,
-    its word its own, and its record says why the word is not borne out and
-    that the second encode failed."""
+    It is encoded in a folder of its own, as the first package was, and is put
+    into the inbox in its place once it is whole. Where that fails, the first
+    one (or the copy) stands, its word its own, and its record says why the
+    word is not borne out and that it could not be made again."""
     remade = _remade(plan, probe, item, settings)
     if remade is plan:
         return plan, None
     again = inbox / AGAIN_DIR
     try:
         results, remade, cpu_because = _encode(item, again, remade, settings, probe)
+        return remade, (_placed(results, inbox), cpu_because)
     except (TranscodeError, OSError) as e:
         _drop_inbox(again, item.id)
         log.exception("transcoder.encode.again_failed", item_id=item.id, error=str(e)[:300],
@@ -629,14 +639,24 @@ def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
         assert v is not None
         return replace(plan, verification=replace(
             v, remake=False, why=f"{v.why}; made again for it, the encode failed")), None
+
+
+def _placed(results: list, inbox: Path) -> list:
+    """An encode's files put from their folder into the inbox, the first rung
+    last (an older packager takes its prepared.mkv alone for a handoff), and
+    the encodes' folders removed: what they hold is no part of it. Where one
+    cannot be moved, none is left there, and the OSError is raised."""
     placed = [replace(r, path=inbox / r.path.name) for r in results]
-    for made, final in zip(results, placed, strict=True):
-        made.path.replace(final.path)
-    for left in inbox.iterdir():
-        if left.is_file() and left not in {r.path for r in placed}:
-            left.unlink()
-    _drop_inbox(again, item.id)
-    return remade, (placed, cpu_because)
+    try:
+        for made, final in reversed(list(zip(results, placed, strict=True))):
+            made.path.replace(final.path)
+    except OSError:
+        for r in placed:
+            r.path.unlink(missing_ok=True)
+        raise
+    for folder in (FIRST_DIR, AGAIN_DIR):
+        _drop_inbox(inbox / folder, inbox.name)
+    return placed
 
 
 def _verify_dir(item_id: str) -> Path | None:

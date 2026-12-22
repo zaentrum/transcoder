@@ -203,6 +203,10 @@ DOVI_STRIP_BSF = "filter_units=remove_types=62|63,dovi_rpu=strip=1"
 #     picture, stay combed in some frames (69 of 240). A lower combpel, for
 #     which fieldmatch marks more of those, is no way out: at 20 (its default
 #     is 80) it marks every whole frame of a finely detailed moving picture;
+#   * marked (whole frames with fields among them, of more bits a sample than
+#     fieldmatch reads): the end of that chain alone, idet's marks at 1.25 and
+#     bwdif on the frames that carry one. A frame idet misses stays combed; no
+#     whole one is made from half of its lines;
 #   * inverse telecine (a 3:2 film whose cadence holds): the same, and
 #     decimate drops the one duplicate in every 5 (29.97 -> 23.976), its
 #     closed captions carried to the frames it keeps (CARRY_CAPTIONS_GRAPH);
@@ -210,10 +214,10 @@ DOVI_STRIP_BSF = "filter_units=remove_types=62|63,dovi_rpu=strip=1"
 #     so that the encode is not marked as fields where its frames are whole.
 DEINTERLACE_CHAIN = "bwdif=mode=send_{rate}:parity={order}:deint=all"
 FIELDMATCH_FILTER = "fieldmatch=order={order}:combmatch=full"
+MARKED_CHAIN = ("copy,idet=intl_thres=1.25,"
+                "bwdif=mode=send_frame:parity={order}:deint=interlaced")
 FIELDMATCH_CHAIN = (FIELDMATCH_FILTER + ","
-                    "bwdif=mode=send_frame:parity={order}:deint=interlaced,"
-                    "copy,idet=intl_thres=1.25,"
-                    "bwdif=mode=send_frame:parity={order}:deint=interlaced")
+                    "bwdif=mode=send_frame:parity={order}:deint=interlaced," + MARKED_CHAIN)
 # decimate's threshold of a duplicate, in its own units (a share of the
 # largest possible block difference, %): its default 1.1 calls a 3:2 film's
 # repeat a distinct frame where coding noise lifts it (a made MPEG-2 film:
@@ -520,6 +524,8 @@ class EncodeSettings:
     # The rate a source in fields is deinterlaced at (DEINTERLACE): "field"
     # or "frame" (decision.DEINTERLACE_RATES).
     deinterlace: str = DEFAULT_DEINTERLACE
+    # Whether whole titles are read through for fields (READ_THROUGH).
+    read_through: bool = True
 
 
 # ------------------------------------------------------- NVENC detection
@@ -901,7 +907,7 @@ def _plan_cuda_blocker(plan: Plan) -> str | None:
     # progressive on the CPU (fields_chain). Whole frames that carry no mark
     # ("as_found") are only marked progressive (setfield), wherever they are.
     return {"deinterlaced": "interlaced", "inverse_telecine": "telecine",
-            "field_matched": "field_matched",
+            "field_matched": "field_matched", "marked": "interlaced",
             "fields_kept": "field_pictures"}.get(plan.made_progressive)
 
 
@@ -950,7 +956,7 @@ def cuda_frame_blocker(src: Path, plan: Plan, video_index: int | None) -> str | 
 
 def fields_chain(plan: Plan) -> str | None:
     """The filters that make the plan's source progressive, ahead of
-    everything else in the graph (DEINTERLACE_CHAIN, FIELDMATCH_CHAIN,
+    everything else in the graph (DEINTERLACE_CHAIN, MARKED_CHAIN, FIELDMATCH_CHAIN,
     INVERSE_TELECINE_CHAIN, FIELDS_PROGRESSIVE_CHAIN), or None when it needs
     none: what is done to its pictures, as the package's record names it.
     The inverse telecine's graph carries the captions around decimate
@@ -961,6 +967,8 @@ def fields_chain(plan: Plan) -> str | None:
         if plan.deinterlace_rate == "field" and not captions_at_field_rate(plan):
             chain += "," + CAPTIONS_LEFT_OUT
         return chain
+    if done == "marked":
+        return MARKED_CHAIN.format(order=order)
     if done == "field_matched":
         return FIELDMATCH_CHAIN.format(order=order)
     if done == "inverse_telecine":
@@ -1509,13 +1517,29 @@ def whole_by_own_lines(single: list[str], own: list[str], flipped: list[str],
     return said
 
 
+def _beside(path: Path) -> tuple[list[str], list[str]]:
+    """The two readings of the frames' own lines beside the verdicts printed
+    to `path`."""
+    return (_idet_print(path.with_name(path.name + IDET_OWN_SUFFIX))[0],
+            _idet_print(path.with_name(path.name + IDET_FLIPPED_SUFFIX))[0])
+
+
 def _own_lines(single: list[str], path: Path, order_run: int = ORDER_RUN) -> list[str]:
     """whole_by_own_lines of the verdicts printed to `path` and the two
     readings beside it: one that is missing or short leaves them short, no
     verdict."""
-    own, flipped = (_idet_print(path.with_name(path.name + s))[0]
-                    for s in (IDET_OWN_SUFFIX, IDET_FLIPPED_SUFFIX))
-    return whole_by_own_lines(single, own, flipped, order_run)
+    return whole_by_own_lines(single, *_beside(path), order_run)
+
+
+def _source_lines(path: Path, frames: int | None = None
+                  ) -> tuple[list[str], list[str], list[str]]:
+    """_idet_lines of a source's frames as they are, and their single-frame
+    verdicts by their own lines alone, however long an order holds
+    (decision.FieldsWindow.own)."""
+    single, repeated = _idet_print(path)
+    single, beside = single[:frames], _beside(path)
+    said = whole_by_own_lines(single, *beside)
+    return said, repeated[:len(said)], whole_by_own_lines(single, *beside, len(single) + 1)
 
 
 def _idet_lines(path: Path, order_run: int = ORDER_RUN,
@@ -1612,21 +1636,20 @@ def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
     result = subprocess.run(args, capture_output=True, text=True, errors="replace",
                             timeout=FIELDS_WINDOW_TIMEOUT, stdin=subprocess.DEVNULL)
 
-    def said(kind: str, order_run: int = ORDER_RUN) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        single, repeated = _idet_lines(files[kind], order_run, frames)
-        return tuple(single), tuple(repeated)
+    def said(kind: str, order_run: int = ORDER_RUN) -> tuple[str, ...]:
+        return tuple(_idet_lines(files[kind], order_run, frames)[0])
 
-    single, repeated = said("raw")
+    single, repeated, own = map(tuple, _source_lines(files["raw"], frames))
     why = None
     if result.returncode != 0:
         why = f"exit {result.returncode}: {(result.stderr or '').strip()[-300:]}"
     elif not single:
         why = "no frame read"
     return FieldsWindow(single, repeated,
-                        {o: said(o, ORDER_RUN_MADE)[0] for o in ("tff", "bff")},
-                        failed=result.returncode != 0, side=said("side")[0],
+                        {o: said(o, ORDER_RUN_MADE) for o in ("tff", "bff")},
+                        failed=result.returncode != 0, side=said("side"),
                         strips=tuple(tuple(_idet_print(files[k])[0][:frames])
-                                     for k in FIELDS_STRIPS)), why
+                                     for k in FIELDS_STRIPS), own=own), why
 
 
 # HEVC coded as field pictures, as its parameter sets say it (the VUI's
@@ -1762,9 +1785,9 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
     each to its file in verify_dir (VERIFY_FILES) and an output label
     [vck_<kind>], which the command maps to a null output (a nullsink inside
     the graph trips an assertion in ffmpeg 7.1's scheduler). The chains end in
-    [fout], the frames the rungs are made from. Whole frames ("progressive",
-    "none") go to the rungs as they are read, so one reading serves for both
-    (read_verification).
+    [fout], the frames the rungs are made from. Whole frames
+    (Plan.says_whole) go to the rungs as they are read, so one reading serves
+    for both (read_verification).
 
     `cuda`: the source's frames are NVDEC's, in GPU memory (whole frames
     only, _plan_cuda_blocker), and stay there for the rungs."""
@@ -1773,7 +1796,7 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
     def check(label: str, kind: str) -> str:
         return f"[{label}]{FIELDS_CROP},{idet_reading(files[kind])}[vck_{kind}]"
 
-    if plan.sample_done in ("progressive", "none"):
+    if plan.says_whole:
         # Found "progressive" rests on all of the picture.
         return ([f"[{vin}]{chain or 'null'}[fout]"],
                 _source_readings(plan, vin, verify_dir, True, cuda))
@@ -1820,11 +1843,13 @@ class SourcePackets:
     """The packets of the source's video, as they lie in the file: when each is
     shown, in seconds (its decoding time where any has no other; none at all
     where one has neither), and the time of the first keyframe. `start`: the
-    file's own start."""
+    file's own start; `early`: the packets that lie ahead of that keyframe,
+    which no decoder makes a picture of."""
     count: int
     times: tuple[float, ...] = ()
     keyframe: float | None = None
     start: float = 0.0
+    early: int = 0
 
     def pictures(self, step: float) -> list[float]:
         """When each picture is shown, in that order, `step` seconds a frame:
@@ -1865,7 +1890,7 @@ def _source_packets(path: Path, video_index: int | None) -> SourcePackets | None
         return None
     times = next((t for t in (shown, decoded) if None not in t), [])
     return SourcePackets(len(shown), tuple(times), times[first_key]
-                         if times and first_key is not None else None, start)
+                         if times and first_key is not None else None, start, first_key or 0)
 
 
 def _seconds(said: object) -> float | None:
@@ -1908,9 +1933,15 @@ def _not_read(src: SourceInfo, packets: SourcePackets | None, read: int,
     fields, each a packet: SourcePackets.pictures), the pictures follow each
     other without a hole (VERIFY_MAX_STEP), and the last one ends where its
     length says it does (VERIFY_END_SLACK). A picture that comes at no fixed
-    rate has holes by that; it is not called whole."""
+    rate has holes by that; it is not called whole.
+
+    A recording may begin inside a group of pictures: the packets ahead of its
+    first keyframe, where they are more than VERIFY_MAX_LEADING, are counted
+    apart. What was read is judged; it is not all of the picture."""
     if packets is None:
         return f"{read} frames read, its packets could not be listed", True
+    early = packets.early if packets.early > VERIFY_MAX_LEADING else 0
+    packets = replace(packets, count=packets.count - early, times=packets.times[early:])
     step = 1 / src.fps
     pictures = packets.pictures(step)
     held = packets.count
@@ -1918,8 +1949,10 @@ def _not_read(src: SourceInfo, packets: SourcePackets | None, read: int,
         held = len(pictures)
     else:
         pictures = sorted(packets.times)
-    if not held - VERIFY_MAX_LEADING <= read <= held:
+    if not held - VERIFY_MAX_LEADING <= read <= held + early:
         return f"{read} of {held} packets read through", True
+    if early:
+        return f"{early} packets before its first keyframe", False
     first = None if first_read is None else first_read + packets.start
     if read < held and not _only_leading_missing(pictures, packets.keyframe, first, read):
         return f"{read} of {held} packets read through", False
@@ -1961,7 +1994,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     decoder could not read whole (decode_error), "" for nothing: the word does
     not stand then, whatever the frames that were read say."""
     said = dict(sample_done=plan.sample_done, sample_found=plan.fields.found.replace("_", "-"))
-    raw, repeated = _idet_lines(verify_dir / VERIFY_FILES["raw"])
+    raw, repeated, own = _source_lines(verify_dir / VERIFY_FILES["raw"])
     if not raw:
         return FieldsVerification(ok=False, why="the title was not read through", complete=False,
                                   **said)
@@ -1983,7 +2016,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
                                       why=f"{len(raw)} of {expected} frames read through",
                                       **said)
     full = black = mafd = strips = None
-    if plan.sample_done in ("progressive", "none"):
+    if plan.says_whole:
         # Whole frames are said of all of the picture (_source_readings).
         full, black = _full_lines(verify_dir / VERIFY_FILES["full"])
         strips = [_idet_print(verify_dir / VERIFY_FILES[k])[0] for k in FIELDS_STRIPS]
@@ -1997,8 +2030,8 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
         out = raw
     else:
         # Whole frames go to the rungs as they are read (_verify_graph).
-        out = (raw if plan.sample_done in ("progressive", "none")
-               else _idet_lines(verify_dir / VERIFY_FILES["out"], ORDER_RUN_MADE)[0])
+        out = raw if plan.says_whole else _idet_lines(verify_dir / VERIFY_FILES["out"],
+                                                      ORDER_RUN_MADE)[0]
         packets = _count_video_packets(top)
         if packets is None or len(out) != packets:
             return FieldsVerification(ok=False, frames=len(raw), complete=False,
@@ -2013,7 +2046,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
             kept = _count_printed(verify_dir / VERIFY_FILES["kept"])
         if (verify_dir / VERIFY_FILES["mafd"]).exists():
             mafd = _mafd_lines(verify_dir / VERIFY_FILES["mafd"])
-    v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips)
+    v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips or (), own)
     if not failed:
         return v
     if v.ok:

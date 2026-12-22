@@ -252,10 +252,12 @@ def test_a_short_part_in_the_other_order_or_in_fields_is_seen_by_its_run():
     plan = _plan(judge_fields("tb", [_w("t" * 200)] * 5), deinterlace="field")
     raw = "t" * 1270 + "b" * 30 + "t" * 700
     assert _verified(plan, raw, out="p" * 4000).scan_done == "deinterlaced-frame"
-    # 8 woven frames in a row inside whole frames (under a chunk's share).
+    # 8 woven frames in a row inside whole frames (under a chunk's share):
+    # found, and left as they are.
     whole = _plan(judge_fields("tb", [WHOLE] * 5))
     title = "p" * 1000 + "t" * 8 + "p" * 992
-    assert _verified(whole, title, out=title.replace("t", "p")).scan_done == "field-matched"
+    v = _verified(whole, title, out=title)
+    assert (v.scan_done, v.found_word, v.verification.ok) == ("progressive", "mixed", False)
     # A frame of fine detail here and there is no part in fields.
     sprinkled = ("p" * 99 + "t") * 20
     assert _verified(whole, sprinkled, out="p" * 2000).scan_done == "progressive"
@@ -443,7 +445,7 @@ def test_no_word_stands_where_a_picture_was_not_decoded(tmp_path):
     # its output is the source).
     v = _read(tmp_path, plan, "p" * 1400 + "t" * 100, failed="corrupt decoded frame")
     read = replace(plan, verification=v)
-    assert (read.remade_done, v.why) == ("field-matched", "the output is combed")
+    assert (read.remade_done, v.why) == ("field-matched", "fields in the title")
     assert scan_record(read)["verified"]["complete"] is False
 
 
