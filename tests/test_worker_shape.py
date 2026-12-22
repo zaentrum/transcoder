@@ -10,6 +10,7 @@ decision logic, profile picking.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -315,6 +316,31 @@ def test_main_hands_the_probed_decoder_to_both_loops(monkeypatch: pytest.MonkeyP
     settings = {t.name: t.kwargs.get("settings") for t in started}
     assert settings["transcoder-worker"].decoder == "cuda"
     assert settings["transcoder-extras"].decoder == "cuda"
+
+
+def test_main_leaves_both_loops_room_to_stop_within_one_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A stop can take a loop SEND_STOP_SECONDS for the send in flight and 5 s
+    # for the producer's last flush before it leaves its group. Both loops
+    # are told at once, so one deadline holds for both: here each join takes
+    # all it is given.
+    from transcoder import kafka
+    from transcoder import main as m
+
+    now = [100.0]
+    waits: list[float] = []
+
+    def join(_thread: _Thread, timeout: float | None = None) -> None:
+        waits.append(timeout)
+        now[0] += timeout
+
+    monkeypatch.setattr(_Thread, "join", join)
+    monkeypatch.setattr(m, "time", SimpleNamespace(monotonic=lambda: now[0]), raising=False)
+    _main(monkeypatch)
+    assert len(waits) == 2
+    assert waits[0] >= kafka.SEND_STOP_SECONDS + 5 + 5
+    assert sum(waits) <= 20  # Kubernetes' default grace period is 30 s
 
 
 def test_healthz_fails_once_an_ffmpeg_would_not_die(monkeypatch: pytest.MonkeyPatch) -> None:

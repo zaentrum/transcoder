@@ -17,6 +17,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -43,6 +44,9 @@ from .worker import run_worker
 # /var/lib/katalog/packages creates 0750 dirs the *other* packager pod
 # (different UID, same GID 0) cannot write into. 0002 → group rwx.
 os.umask(0o002)
+
+# How long main waits for the two consumer loops to end after a stop.
+STOP_SECONDS = 15.0
 
 
 def _configure_logging() -> None:
@@ -236,9 +240,13 @@ def main() -> int:
     client.close()
     extras_client.close()
     rules_client.close()
+    # One deadline for both loops, which were told at once. A stop can take
+    # one 3 s for the send in flight and 5 s for the producer's last flush
+    # before it leaves its group.
+    deadline = time.monotonic() + STOP_SECONDS
     for thread in (worker_thread, extras_thread):
         if thread.is_alive():  # neither starts after a failed self-test
-            thread.join(timeout=10)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
     return 0
 
 

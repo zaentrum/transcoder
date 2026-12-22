@@ -52,13 +52,14 @@ after 1, 2, 4, 8, 16 and then every 30 s, for 5 minutes. After that the
 worker logs one line (`transcoder.handover.undelivered`, for an extra
 `transcoder.extra.handover.undelivered`: the step it hands on to, the
 client's name of the error, the tries), leaves the message uncommitted
-and reads it again, so it stays on that message until the broker takes
-the event. The finished work is not done again: the running worker sends
+and reads it again, so in that partition it goes no further until the
+broker takes the event; messages of its other partitions are taken in
+between. The finished work is not done again: the running worker sends
 only the event, and one restarted in between finds the transcode step
 finished (below). A try that failed may have reached the broker all the
 same, so an event can arrive twice, with the same `eventId`. A stop ends
 the waiting: the try in flight has 3 s for its report, and the message
-stays uncommitted.
+stays uncommitted. The process waits up to 15 s for both consumers to end.
 
 The catalog is asked before anything is done: the item's or extra's
 record, and an item's step list. When it cannot answer — not reached, no
