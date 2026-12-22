@@ -97,6 +97,9 @@ def test_titles_that_roll_are_no_video(mark: str) -> None:
     thin = replace(thin, own=thin.single)
     f = judge_fields(mark, [thin] * 5, "25/1")
     assert (f.found, _plan(f, mark=mark).scan_done) == ("progressive", "fields-left")
+    # Titles by half lines: every second frame combs, or a few in a row.
+    half = replace(VIDEO, own=_w("tttp" * 50).single)
+    assert judge_fields(mark, [half] * 5, "25/1").doubtful_windows == 5
     # As few in a film that stands still: its fields repeat as a 3:2 film's.
     pulldown = replace(thin, repeated=("neither", "neither", "top", "neither", "bottom") * 40)
     assert judge_fields(mark, [pulldown] * 5, "25/1").found == "mixed"
@@ -469,7 +472,7 @@ class Run:
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str,
                  verdicts: list[FieldsVerification], fails: tuple[int, ...] = (),
-                 ladder: str = "") -> None:
+                 ladder: str = "", read_through: bool = True) -> None:
         self.source = tmp_path / "clip.mkv"
         self.source.write_bytes(b"source")
         self.inbox, self.steps = tmp_path / "inbox", Steps()
@@ -500,7 +503,8 @@ class Run:
         monkeypatch.setattr(worker, "verify_copy", verdict)
         self.ok = worker._process_one(_item(self.source), self.steps, self.inbox,
                                       EncodeSettings(encoders=CPU_ENCODERS,
-                                                     ladder=tuple(parse_ladder(ladder))))
+                                                     ladder=tuple(parse_ladder(ladder)),
+                                                     read_through=read_through))
 
     @property
     def contract(self) -> dict:
@@ -599,6 +603,41 @@ def test_a_package_that_cannot_be_moved_is_no_half_handoff(
     assert sorted(p.name for p in run.inbox.iterdir()) == sorted([*files, "renditions.json"])
     assert run.contract["scan"]["verified"]["why"] == (
         "fields in the title; made again for it, the encode failed")
+
+
+@pytest.mark.parametrize(("fails", "tried"), [
+    ("v1.mkv", ["v2.mkv", "v1.mkv"]), ("prepared.mkv", ["v2.mkv", "v1.mkv", "prepared.mkv"])])
+def test_a_ladder_is_moved_with_its_first_rung_last_or_not_at_all(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str, tried: list[str]) -> None:
+    made = tmp_path / worker.AGAIN_DIR
+    made.mkdir()
+    rungs = _plan(judge_fields("tb", [WHOLE] * 5)).rungs
+    results = []
+    for name in ("prepared.mkv", "v1.mkv", "v2.mkv"):
+        (made / name).write_text("made")
+        results.append(ff.RungResult(rung=rungs[0], path=made / name, size_bytes=4, width=720,
+                                     height=576, decoder="cpu"))
+    move, seen = Path.replace, []
+
+    def replace_(self: Path, target: Path) -> Path:
+        seen.append(self.name)
+        if self.name == fails:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return move(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace_)
+    with pytest.raises(OSError):
+        worker._placed(results, tmp_path)
+    assert seen == tried
+    assert [p.name for p in tmp_path.iterdir()] == [worker.AGAIN_DIR]
+
+
+def test_the_worker_takes_the_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # No verdict is made up: a read-through would ask for one.
+    run = Run(tmp_path, monkeypatch, "mpeg2video", [], read_through=False)
+    assert run.ok and len(run.encodes) == 1
+    scan = run.contract["scan"]
+    assert (scan["found"], scan["done"], scan["verified"]) == ("unexamined", "progressive", None)
 
 
 def _full(*_a: object, **_k: object) -> None:

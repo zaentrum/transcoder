@@ -604,7 +604,7 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
         found = {"progressive": "mixed", "fields": "mixed", "telecine": "film"}.get(
             fields.found, fields.found)
         remade = _plan(probe, item, settings, replace(
-            fields, found=found, whole=plan.says_whole, left_combed=False), plan.deinterlace)
+            fields, found=found, whole=plan.says_whole), plan.deinterlace)
     log.warning("transcoder.item.fields_remade", item_id=item.id, why=v.why,
                 sample_done=plan.sample_done, done=remade.scan_done)
     return replace(remade, verification=v)
