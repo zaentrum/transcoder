@@ -1,7 +1,8 @@
 """The consumer loop against a fake broker and a fake catalog API: which
 `analyzed` events run the transcode, which only pass the chain on
 because the item's transcode step has finished already, and which a
-worker only acks (a retry of a transcode that has finished since).
+worker only acks (a retry of a transcode that has finished since, once the
+packager has the work).
 
 The real KatalogClient talks to the fake catalog through an httpx mock
 transport, so the guard reads the step statuses exactly as it does in
@@ -176,6 +177,31 @@ def test_retry_of_a_finished_transcode_is_only_acked(
     said = [e for e in logs if e.get("item_id") == ITEM]
     assert [(e["event"], e["status"]) for e in said] == [
         ("transcoder.retry.already_finished", status)]
+
+
+@pytest.mark.parametrize("status", ["done", "not_applicable", "skipped"])
+def test_retry_while_the_packager_still_waits_passes_the_chain_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: str,
+) -> None:
+    # The run that finished the step may never have got its event through
+    # to the broker before the worker was restarted.
+    broker, catalog, encodes = run(monkeypatch, tmp_path, [retry()],
+                                   {"transcode": status, "package": "pending"})
+    assert encodes == []
+    assert catalog.writes == []
+    assert [(k, e["step"]) for _t, k, e in broker.produced] == [(ITEM, "package")]
+    assert broker.committed == [0]
+
+
+@pytest.mark.parametrize("package", ["in_progress", "done", "failed"])
+def test_retry_after_the_packager_took_the_work_is_only_acked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, package: str,
+) -> None:
+    broker, _catalog, encodes = run(monkeypatch, tmp_path, [retry()],
+                                    {"transcode": "done", "package": package})
+    assert encodes == []
+    assert broker.produced == []
+    assert broker.committed == [0]
 
 
 @pytest.mark.parametrize("status", ["pending", "failed", "in_progress"])

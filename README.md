@@ -71,10 +71,11 @@ nothing: no probe, no encode, no step write. It only passes the chain on
 The catalog retries a failed or silent transcode by sending its
 `analyzed` event again, marked `"status": "retry"`. A retry whose step
 has finished since — a long run the catalog's reaper took for dead that
-reported done after all — is acked with one log line
-(`transcoder.retry.already_finished`) and nothing else: the run that
-finished the step passed the chain on itself. Any other retry runs the
-transcode as usual.
+reported done after all — runs nothing. While the `package` step is still
+`pending` it passes the chain on (the finished run may not have got its
+event to the broker before a restart); once the packager has the work it
+is acked with one log line (`transcoder.retry.already_finished`) and
+nothing else. Any other retry runs the transcode as usual.
 
 ## Inbox
 
@@ -683,9 +684,10 @@ Per trigger:
 2. An extra past its transcode (`transcoded`, `packaging` or `ready`)
    runs nothing. A redelivered or duplicate trigger sends
    `catalog.extra.transcoded` again, so a packager that missed it
-   recovers; a retry (`"status": "retry"`) is acked with one log line
-   (`transcoder.extra.retry.already_finished`) and nothing else, as for
-   items.
+   recovers. A retry (`"status": "retry"`) does the same while the extra
+   is `transcoded`; once the packager has it (`packaging`, `ready`) it is
+   acked with one log line (`transcoder.extra.retry.already_finished`)
+   and nothing else, as for items.
 3. Otherwise the transcode runs as for an item (probe, plan, one ffmpeg),
    with `EXTRA_LADDER`, into the extra's [inbox](#inbox), under the
    unchanged [rendition contract](#rendition-contract-transcoder--packager)

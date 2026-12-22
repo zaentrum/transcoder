@@ -329,6 +329,20 @@ def test_after_a_restart_the_catalog_says_the_work_is_done(loop: Loop) -> None:
     assert second.did("taken", "commit") == [("taken", loop.id), ("commit", 0)]
 
 
+def test_after_a_restart_a_retry_that_was_not_handed_on_still_is(loop: Loop) -> None:
+    # The message is the catalog's retry of a failed run, which is only
+    # acked once the packager has the work. Here it never got it.
+    plain = loop.trigger
+    loop.trigger = lambda: {**plain(), "status": "retry", "source": "retry"}
+    first = loop.broker(refused())
+    first.stop.in_pause = True
+    loop.run(first)
+    second = loop.broker()
+    loop.run(second)
+    assert loop.encodes == [loop.id]
+    assert second.did("taken", "commit") == [("taken", loop.id), ("commit", 0)]
+
+
 def test_a_stop_ends_the_pause_between_two_tries(loop: Loop) -> None:
     broker = loop.broker(*[refused()] * ROUND, messages=2)
     broker.stop.in_pause = True

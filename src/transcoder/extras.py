@@ -22,8 +22,9 @@ Per message, as the item loop does it (worker.run_worker):
   3. The guard on the extra's state. Past its transcode (`transcoded`,
      `packaging`, `ready`), nothing runs: a redelivered or duplicate
      trigger passes the chain on (catalog.extra.transcoded again, so a
-     packager that missed it recovers), and a retry is only acked (the
-     run that finished the step passed the chain on itself). `missing`
+     packager that missed it recovers). A retry does the same while the
+     extra is `transcoded`, and is only acked once the packager has it.
+     `missing`
      (the scanner found the file gone) has nothing to encode; the state
      stays the scanner's to change.
   4. The item encode path (`worker._process_one`), with the extras'
@@ -80,6 +81,9 @@ log = structlog.get_logger(__name__)
 # `transcoded` when the packager starts, so all three are finished here —
 # and a run now would clear the inbox under the packager's feet.
 FINISHED_STATES = frozenset({"transcoded", "packaging", "ready"})
+
+# The one of them in which no packager has taken the extra yet.
+WAITING_STATE = "transcoded"
 
 # The scanner's state for an extra whose file is gone. The catalog queues
 # the extra again if the file comes back.
@@ -214,7 +218,7 @@ def _handle_extra(
     """Resolve, guard and encode one extra. Produces catalog.extra.transcoded
     on a terminal success, and for a redelivered trigger of an extra past
     its transcode; nothing for an extra that is gone or missing, for a
-    failure, or for a retry of an extra past its transcode. The caller
+    failure, or for a retry of an extra the packager has taken. The caller
     commits, except on Undelivered."""
     stop = stop or threading.Event()
     retry = is_retry(envelope)
@@ -229,9 +233,11 @@ def _handle_extra(
         log.info("transcoder.extra.missing_skip", extra_id=extra_id, path=extra.path)
         return
     if extra.state in FINISHED_STATES:
-        if retry:
+        if retry and extra.state != WAITING_STATE:
             # The catalog took a slow run for dead and sent the trigger
-            # again, and the run finished since: it passed the chain on.
+            # again, the run finished since and the packager has the extra.
+            # While it still waits, the event goes again below: the run may
+            # not have got it to the broker before a restart.
             log.info("transcoder.extra.retry.already_finished", extra_id=extra_id,
                      state=extra.state)
             return

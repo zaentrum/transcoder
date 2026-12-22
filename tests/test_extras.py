@@ -272,8 +272,21 @@ def test_a_redelivered_trigger_past_the_transcode_passes_the_chain_on(
     assert broker.committed == [0]
 
 
-@pytest.mark.parametrize("state", ["transcoded", "packaging", "ready"])
-def test_a_retry_past_the_transcode_is_only_acked(
+def test_a_retry_while_the_packager_still_waits_passes_the_chain_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # `transcoded`: no packager has taken the extra. The run that finished
+    # it may never have got its event through before a restart.
+    catalog = Catalog("transcoded")
+    broker, encodes = run(monkeypatch, tmp_path, [retry_trigger()], catalog)
+    assert encodes == []
+    assert catalog.writes == []
+    assert transcoded(broker) == PASSED_ON
+    assert broker.committed == [0]
+
+
+@pytest.mark.parametrize("state", ["packaging", "ready"])
+def test_a_retry_after_the_packager_took_the_extra_is_only_acked(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
 ) -> None:
     # The catalog took a slow run for dead and sent the trigger again; the

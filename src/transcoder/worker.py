@@ -478,8 +478,9 @@ def run_worker(
       4. Idempotency guard: if transcode is already finished (`done`,
          `not_applicable` or `skipped`), skip the encode but STILL
          produce the next event, then commit. A retry the catalog sent
-         for a step that has finished since is only committed (and
-         logged): the run that finished it passed the chain on.
+         for a step that has finished since does the same while the
+         package step is pending, and is only committed (and logged) once
+         the packager has the work.
       5. Run the encode body into the item's inbox (handoff_inbox; a v2
          record that names no usable one fails the step instead); keep
          every katalog step write.
@@ -590,7 +591,8 @@ def _handle_item(
     """Resolve + process a single itemId. Produces the next event on any
     terminal-success outcome (including the idempotent already-done and
     the not_applicable passthrough). Emits nothing on skip/failure, nor
-    for a `retry` whose step has finished since the catalog sent it.
+    for a `retry` whose step has finished since the catalog sent it and
+    whose work the packager has taken.
 
     The offset commit lives in the caller so this stays free to raise;
     the caller commits regardless to avoid poison loops, except on
@@ -618,11 +620,14 @@ def _handle_item(
     # push the chain forward so a stuck downstream recovers. A source
     # that needed no encode (not_applicable) is as finished as an encoded
     # one: running it again would only re-probe it and re-package it.
-    status = client.get_steps(item_id).get(OWNING_STEP)
-    if status in FINISHED_STATUSES and retry:
-        # The catalog retried a failed or silent transcode, and it has
-        # finished since (a run the reaper took for dead reported done
-        # after all). That run passed the chain on: nothing to do here.
+    steps = client.get_steps(item_id)
+    status = steps.get(OWNING_STEP)
+    if status in FINISHED_STATUSES and retry and steps.get(NEXT_STEP) != "pending":
+        # The catalog retried a failed or silent transcode, it has finished
+        # since (a run the reaper took for dead reported done after all)
+        # and the packager has the work. Nothing to do here. While the
+        # package step waits, the event goes again below: the finished run
+        # may not have got it to the broker before a restart.
         log.info("transcoder.retry.already_finished", item_id=item_id, status=status)
         return
     if status in FINISHED_STATUSES:
