@@ -20,8 +20,9 @@ state the Activity monitor reads — the worker never claims over HTTP):
     Java side will also push the chain forward by inserting
     `package=pending` for the next worker.
   * `POST /api/analyze/items/{id}/fail` — last-resort hard fail when
-    we can't even attribute the error to the transcode step (e.g.
-    the source file vanished from NFS between scan and encode).
+    the loop cannot even attribute the error to the transcode step (a
+    record it cannot read, an error of its own). The catalog records it
+    on the `scan` step.
 
 The extras mode (extras.py) makes the same two kinds of call for an
 extra — a trailer, a featurette — which the catalog keeps and packages
@@ -45,6 +46,7 @@ shape.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +67,10 @@ LIBRARY_CONTRACT = 1
 # call from this worker (401, 403), or none just now (408, 429).
 AWAY_STATUSES = frozenset({401, 403, 408, 429})
 
+# What a write is answered when nothing is left to record: the catalog does
+# not know the title, or (an extra's step) its file is gone.
+GONE_STATUSES = frozenset({404, 409})
+
 
 class Unavailable(Exception):
     """The catalog cannot answer a read: it is not reached, does not answer
@@ -82,6 +88,33 @@ class Unavailable(Exception):
         # The error's class name or the status: never an address.
         self.reason = reason
         self.limited = limited
+
+
+class Unrecorded(Exception):
+    """The catalog has not taken what became of a title, so its message must
+    not be committed. `again` sends that record and does nothing else.
+
+    `failure`: the record says the title failed, and is never given up.
+    `limited`: a result met a plain 500, and is waited for as long as a read
+    that does."""
+
+    def __init__(self, reason: str, again: Callable[[], None], *, failure: bool,
+                 limited: bool = False) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.again = again
+        self.failure = failure
+        self.limited = limited
+
+    def followed_by(self, then: Callable[[], None]) -> Unrecorded:
+        """The same, with `then` to be done once the record is taken."""
+        first = self.again
+
+        def both() -> None:
+            first()
+            then()
+
+        return Unrecorded(self.reason, both, failure=self.failure, limited=self.limited)
 
 
 @dataclass(frozen=True)
@@ -313,10 +346,10 @@ class KatalogClient:
         error: str | None = None,
         details: str | None = None,
     ) -> None:
-        """Move the transcode step to `status`. Best-effort; failures
-        are logged and swallowed so a flaky bookkeeping call doesn't
-        crash an otherwise-successful encode job. The endpoint is
-        idempotent via ON CONFLICT (item_id, step)."""
+        """Move the transcode step to `status`. The endpoint is idempotent
+        via ON CONFLICT (item_id, step). `in_progress` is best-effort:
+        logged and swallowed. Any other status records what became of the
+        title, and raises Unrecorded while the catalog has not taken it."""
         self._put_step(f"/api/analyze/items/{item_id}/steps/transcode", status, error, details,
                        item_id=item_id)
 
@@ -330,8 +363,7 @@ class KatalogClient:
     ) -> None:
         """Move an extra's transcode step to `status` (in_progress, done,
         not_applicable or failed), with the body an item's step takes; the
-        catalog moves the extra's state with it. Best-effort, as
-        upsert_step."""
+        catalog moves the extra's state with it. Raises as upsert_step."""
         self._put_step(f"/api/analyze/extras/{extra_id}/steps/transcode", status, error, details,
                        extra_id=extra_id)
 
@@ -348,23 +380,48 @@ class KatalogClient:
             body["error"] = error[:500]
         if details is not None:
             body["details"] = details
+        self._record(
+            lambda: self._request("PUT", path, json=body),
+            lambda: self._put_step(path, status, error, details, **ids),
+            status,
+            ("transcode.step.upsert_failed", "transcode.step.upsert_exception"),
+            **ids,
+        )
+
+    def _record(
+        self,
+        send: Callable[[], httpx.Response],
+        again: Callable[[], None],
+        status: str,
+        events: tuple[str, str],
+        **ids: str,
+    ) -> None:
+        """Send a write of a title's `status`, logging what was not taken
+        (`events`: for an answer, for none). Returns when the catalog has
+        taken it or knows nothing to record it on, and for a heartbeat
+        (`in_progress`) whatever happens. A failure otherwise raises
+        Unrecorded until it is taken; so does a result, unless the catalog
+        refuses it (a 4xx outside AWAY_STATUSES), which is only logged."""
+        code = None
         try:
-            resp = self._request("PUT", path, json=body)
-            if resp.status_code >= 400:
-                log.warning(
-                    "transcode.step.upsert_failed",
-                    **ids,
-                    status=status,
-                    http=resp.status_code,
-                    body=resp.text[:300],
-                )
+            resp = send()
         except Exception as e:
-            log.warning(
-                "transcode.step.upsert_exception",
-                **ids,
-                status=status,
-                error=str(e)[:200],
-            )
+            log.warning(events[1], **ids, status=status, error=str(e)[:200])
+            reason = (f"http {e.response.status_code}"  # the token endpoint's answer
+                      if isinstance(e, httpx.HTTPStatusError) else type(e).__name__)
+        else:
+            code = resp.status_code
+            if 200 <= code < 300:
+                return
+            log.warning(events[0], **ids, status=status, http=code, body=resp.text[:300])
+            reason = f"http {code}"
+        if status == "in_progress" or code in GONE_STATUSES:
+            return
+        failure = status == "failed"
+        refused = code is not None and 400 <= code < 500 and code not in AWAY_STATUSES
+        if refused and not failure:
+            return
+        raise Unrecorded(reason, again, failure=failure, limited=code == 500 and not failure)
 
     def put_rules(self, worker: str, payload: dict[str, Any]) -> httpx.Response:
         """Report the rules `worker` runs with (rules.py), and answer the
@@ -373,21 +430,15 @@ class KatalogClient:
         return self._request("PUT", f"/api/analyze/rules/{worker}", json=payload)
 
     def fail(self, item_id: str, reason: str) -> None:
-        """Catastrophic-failure fallback (source file missing, etc.).
-        Sets transcode=failed via the same global handler the analyzer
-        uses; logs are captured in the audit row."""
-        try:
-            resp = self._request(
-                "POST",
-                f"/api/analyze/items/{item_id}/fail",
-                json={"reason": reason},
-            )
-            if resp.status_code >= 400:
-                log.warning(
-                    "transcode.fail.report_failed",
-                    item_id=item_id,
-                    status=resp.status_code,
-                    body=resp.text[:300],
-                )
-        except Exception as e:
-            log.warning("transcode.fail.exception", item_id=item_id, error=str(e)[:200])
+        """Report that `item_id` could not be worked on at all. The catalog
+        records it as the `scan` step failed and skips the analyzer steps
+        still waiting; the transcode step is left as it is. Raises
+        Unrecorded until the catalog has taken it."""
+        self._record(
+            lambda: self._request("POST", f"/api/analyze/items/{item_id}/fail",
+                                  json={"reason": reason}),
+            lambda: self.fail(item_id, reason),
+            "failed",
+            ("transcode.fail.report_failed", "transcode.fail.exception"),
+            item_id=item_id,
+        )

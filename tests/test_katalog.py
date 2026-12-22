@@ -16,6 +16,7 @@ from transcoder.katalog import (
     KatalogClient,
     LibraryRecord,
     Unavailable,
+    Unrecorded,
 )
 
 BASE = "http://catalog.test"
@@ -245,13 +246,57 @@ def test_a_library_block_says_v2_even_when_it_is_unusable(block: object,
     assert LibraryRecord.from_json(block) == expected
 
 
-@pytest.mark.parametrize("answer", [httpx.Response(500, text="boom"), httpx.ConnectError("down")])
-def test_step_writes_are_best_effort(answer) -> None:
+def answering(answer):
+    """A client whose every call meets `answer`."""
     def handler(_r: httpx.Request) -> httpx.Response:
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return httpx.Response(answer, text="boom")
 
-    client, _ = client_for(handler)
-    client.upsert_extra_step(EXTRA, "done")  # logged, never raised
+    return client_for(handler)[0]
+
+
+# Every write that records what became of a title.
+RECORDS = [
+    lambda client: client.upsert_step(ITEM, "done"),
+    lambda client: client.upsert_step(ITEM, "not_applicable"),
+    lambda client: client.upsert_step(ITEM, "failed", error="boom"),
+    lambda client: client.upsert_extra_step(EXTRA, "done"),
+    lambda client: client.upsert_extra_step(EXTRA, "failed", error="boom"),
+    lambda client: client.fail(ITEM, "boom"),
+]
+RECORD_IDS = ["done", "not-applicable", "failed", "extra-done", "extra-failed", "fail"]
+NOT_TAKEN = [500, 502, 401, 403, 408, 429, httpx.ConnectError("down")]
+NOT_TAKEN_IDS = ["500", "502", "401", "403", "408", "429", "refused"]
+
+
+@pytest.mark.parametrize("record", RECORDS, ids=RECORD_IDS)
+@pytest.mark.parametrize("answer", NOT_TAKEN, ids=NOT_TAKEN_IDS)
+def test_a_record_that_is_not_taken_raises_and_can_be_sent_again(record, answer) -> None:
+    client = answering(answer)
+    with pytest.raises(Unrecorded) as raised:
+        record(client)
+    with pytest.raises(Unrecorded):
+        raised.value.again()
+
+
+@pytest.mark.parametrize("record", RECORDS, ids=RECORD_IDS)
+@pytest.mark.parametrize("status", [200, 404, 409])
+def test_a_record_taken_or_of_an_unknown_title_is_done_with(record, status) -> None:
+    record(answering(status))
+
+
+def test_a_refusal_of_a_result_is_done_with_and_one_of_a_failure_is_not() -> None:
+    client = answering(400)
     client.upsert_step(ITEM, "done")
+    with pytest.raises(Unrecorded):
+        client.upsert_step(ITEM, "failed", error="boom")
+    with pytest.raises(Unrecorded):
+        client.fail(ITEM, "boom")
+
+
+@pytest.mark.parametrize("answer", NOT_TAKEN, ids=NOT_TAKEN_IDS)
+def test_the_heartbeat_is_best_effort(answer) -> None:
+    client = answering(answer)
+    client.upsert_extra_step(EXTRA, "in_progress")  # logged, never raised
+    client.upsert_step(ITEM, "in_progress")

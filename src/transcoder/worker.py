@@ -34,6 +34,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -69,6 +70,7 @@ from .katalog import (
     KatalogClient,
     LibraryRecord,
     Unavailable,
+    Unrecorded,
 )
 from .renditions import build_contract, write_contract
 
@@ -94,13 +96,15 @@ FINISHED_STATUSES = frozenset({"done", "not_applicable", "skipped"})
 # the loop can re-check the stop event.
 POLL_TIMEOUT_SECONDS = 1.0
 
-# How long a message whose work the catalog cannot say anything about waits
-# before it is read again (katalog.Unavailable). A stop ends the wait.
+# How long a message waits before it is taken up again: the catalog cannot
+# say anything about its work (katalog.Unavailable), or has not taken what
+# became of it (katalog.Unrecorded). A stop ends the wait.
 CATALOG_PAUSE_SECONDS = 30.0
 
 # How long one message is waited on, in all, for the answers that may be its
-# one title's fault (Unavailable.limited: a plain 500). After that the title
-# fails and the next message goes on. An outage is waited out.
+# one title's fault (`limited`: a plain 500, to a read or to a result). After
+# that the title fails, and the next message goes on once the catalog has
+# recorded that. An outage is waited out.
 CATALOG_ERROR_SECONDS = 300.0
 
 
@@ -474,7 +478,7 @@ def _decode_details(decoder: str, cpu_because: str | None) -> str:
 
 
 def waited_out(errored: dict[tuple[int, int, bytes], float],
-               place: tuple[int, int, bytes], error: Unavailable) -> bool:
+               place: tuple[int, int, bytes], error: Unavailable | Unrecorded) -> bool:
     """Whether the message at `place` has been waited on for long enough to
     fail its title. Where it has not, the wait that follows is counted
     (`errored`, seconds by message)."""
@@ -508,6 +512,9 @@ def run_worker(
          (katalog.Unavailable) -> log, leave uncommitted, wait, read the
          message again. One that keeps answering a plain 500 is waited on
          for CATALOG_ERROR_SECONDS in all, then the title fails.
+         What became of a title (done, not_applicable, failed) is sent
+         until the catalog takes it (katalog.Unrecorded), and the message
+         stays uncommitted until then; nothing else is redone for it.
       3. Non-video type -> log + commit + skip (no event).
       4. Idempotency guard: if transcode is already finished (`done`,
          `not_applicable` or `skipped`), skip the encode but STILL
@@ -528,8 +535,9 @@ def run_worker(
         kafka_brokers, kafka_group_id, consume_topic, security_protocol
     )
     producer = build_producer(kafka_brokers, security_protocol)
-    # Finished work whose event the broker has not taken: by the consumed
-    # message's partition, offset and value, what sends it again. The value,
+    # What a message is still owed once its work is over: the event the broker
+    # has not taken, or what became of the title while the catalog has not.
+    # By partition, offset and value, what sends it again. The value,
     # because a broker that lost its log gives the offset to another one.
     owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
     # And how long a message has been waited on for a catalog's 500.
@@ -562,20 +570,43 @@ def run_worker(
             place = (msg.partition(), msg.offset(), raw)
 
             try:
-                if place in owed:
+                try:
+                    if place in owed:
+                        owed[place]()
+                    else:
+                        _handle_item(
+                            item_id=item_id,
+                            upstream_type=upstream_type,
+                            client=client,
+                            producer=producer,
+                            produce_topic=produce_topic,
+                            packages_root=packages_root,
+                            settings=settings,
+                            retry=is_retry(envelope),
+                            stop=stop,
+                        )
+                except Undelivered:
+                    raise
+                except (Unavailable, Unrecorded) as e:
+                    if not waited_out(errored, place, e):
+                        raise
+                    # A read or a result's write failed for good. Nothing in
+                    # the inbox is touched; only the failure is still owed.
+                    log.error("transcoder.catalog.given_up", item_id=item_id, reason=e.reason)
+                    owed[place] = partial(client.fail, item_id, f"catalog: {e.reason}")
                     owed[place]()
-                else:
-                    _handle_item(
+                except Exception as e:
+                    # Anything that escapes _handle_item is a bug in this loop
+                    # (the encode path already attributes its own errors to
+                    # the step). Report a hard fail, then commit so we don't
+                    # poison-loop on the same message forever.
+                    log.exception(
+                        "transcoder.process_unexpected",
                         item_id=item_id,
-                        upstream_type=upstream_type,
-                        client=client,
-                        producer=producer,
-                        produce_topic=produce_topic,
-                        packages_root=packages_root,
-                        settings=settings,
-                        retry=is_retry(envelope),
-                        stop=stop,
+                        error=str(e)[:300],
                     )
+                    owed[place] = partial(client.fail, item_id, f"worker bug: {e}"[:500])
+                    owed[place]()
             except Undelivered as e:
                 # Not a failure of the item: its step stands as reported.
                 log.error("transcoder.handover.undelivered", item_id=item_id, step=NEXT_STEP,
@@ -584,34 +615,22 @@ def run_worker(
                 rewind(consumer, msg)
                 continue
             except Unavailable as e:
-                if not waited_out(errored, place, e):
-                    log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)
-                    rewind(consumer, msg)
-                    stop.wait(CATALOG_PAUSE_SECONDS)
-                    continue
-                # Only a read failed: nothing was run, so nothing in the
-                # inbox is touched.
-                log.error("transcoder.catalog.given_up", item_id=item_id, reason=e.reason)
-                client.fail(item_id, f"catalog: {e.reason}")
-            except Exception as e:
-                # Anything that escapes _handle_item is a bug in this loop
-                # (the encode path already attributes its own errors to
-                # the step). Report a hard fail, then commit so we don't
-                # poison-loop on the same message forever.
-                log.exception(
-                    "transcoder.process_unexpected",
-                    item_id=item_id,
-                    error=str(e)[:300],
-                )
-                try:
-                    client.fail(item_id, f"worker bug: {e}"[:500])
-                except Exception:
-                    log.exception("transcoder.fail_report_failed", item_id=item_id)
+                log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
+            except Unrecorded as e:
+                log.error("transcoder.catalog.unrecorded", item_id=item_id, reason=e.reason)
+                # What is owed already stays: it may do more than the record.
+                owed.setdefault(place, e.again)
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
 
-            # Commit AFTER the item is fully processed (and the next event
-            # taken by the broker, inside _handle_item). Even on failure we
-            # commit to avoid a poison loop — the failed step row is the
-            # durable record for operator triage.
+            # Commit AFTER the item is fully processed: the next event taken
+            # by the broker, or what became of it by the catalog. A failed
+            # title is committed too, to avoid a poison loop — the failed
+            # step row is the durable record for operator triage.
             owed.pop(place, None)
             errored.pop(place, None)
             consumer.commit(message=msg)
@@ -644,7 +663,7 @@ def _handle_item(
 
     The offset commit lives in the caller so this stays free to raise;
     the caller commits regardless to avoid poison loops, except on
-    Undelivered and Unavailable."""
+    Undelivered, Unavailable and Unrecorded."""
     stop = stop or threading.Event()
     item = client.get_item(item_id)
     if item is None:
@@ -698,7 +717,15 @@ def _handle_item(
         log.warning("transcoder.item.inbox_refused", item_id=item.id, error=str(e))
         client.upsert_step(item.id, "failed", error=str(e)[:500])
         return
-    advanced = _process_one(item, client, inbox, settings)
+    try:
+        advanced = _process_one(item, client, inbox, settings)
+    except Unrecorded as e:
+        if e.failure:
+            raise
+        # The run succeeded: the event follows the record of its result.
+        raise e.followed_by(
+            partial(_emit_transcoded, producer, produce_topic, item, upstream_type, stop)
+        ) from e
     if advanced:
         _emit_transcoded(producer, produce_topic, item, upstream_type, stop)
 

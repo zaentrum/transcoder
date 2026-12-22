@@ -22,6 +22,9 @@ Per message, as the item loop does it (worker.run_worker):
      (katalog.Unavailable) -> log, leave uncommitted, wait, read the
      message again. One that keeps answering a plain 500 is waited on for
      worker.CATALOG_ERROR_SECONDS in all, then the extra's step is failed.
+     What became of an extra (done, not_applicable, failed) is sent until
+     the catalog takes it (katalog.Unrecorded), and the message stays
+     uncommitted until then; nothing else is redone for it.
   3. The guard on the extra's state. Past its transcode (`transcoded`,
      `packaging`, `ready`), nothing runs: a redelivered or duplicate
      trigger passes the chain on (catalog.extra.transcoded again, so a
@@ -49,6 +52,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +71,7 @@ from .kafka import (
     produce_event,
     rewind,
 )
-from .katalog import ClaimedExtra, KatalogClient, Unavailable
+from .katalog import ClaimedExtra, KatalogClient, Unavailable, Unrecorded
 from .worker import (
     CATALOG_PAUSE_SECONDS,
     EVENT_SOURCE,
@@ -143,7 +147,7 @@ def run_extras_worker(
     is set."""
     consumer = build_consumer(kafka_brokers, kafka_group_id, consume_topic, security_protocol)
     producer = build_producer(kafka_brokers, security_protocol)
-    # As in the item loop: the events of finished work still to be sent.
+    # As in the item loop: what a message is still owed, event or record.
     owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
     errored: dict[tuple[int, int, bytes], float] = {}
     try:
@@ -168,19 +172,41 @@ def run_extras_worker(
 
             place = (msg.partition(), msg.offset(), raw)
             try:
-                if place in owed:
+                try:
+                    if place in owed:
+                        owed[place]()
+                    else:
+                        _handle_extra(
+                            extra_id=extra_id,
+                            envelope=parse_envelope(raw),
+                            client=client,
+                            producer=producer,
+                            produce_topic=produce_topic,
+                            packages_root=packages_root,
+                            settings=settings,
+                            stop=stop,
+                        )
+                except Undelivered:
+                    raise
+                except (Unavailable, Unrecorded) as e:
+                    if not waited_out(errored, place, e):
+                        raise
+                    log.error("transcoder.extra.catalog.given_up", extra_id=extra_id,
+                              reason=e.reason)
+                    owed[place] = partial(client.upsert_extra_step, extra_id, "failed",
+                                          error=f"catalog: {e.reason}")
                     owed[place]()
-                else:
-                    _handle_extra(
+                except Exception as e:
+                    # A catalog that refused the read, or a bug in this loop:
+                    # the encode path reports its own errors on the step.
+                    log.exception(
+                        "transcoder.extra.process_unexpected",
                         extra_id=extra_id,
-                        envelope=parse_envelope(raw),
-                        client=client,
-                        producer=producer,
-                        produce_topic=produce_topic,
-                        packages_root=packages_root,
-                        settings=settings,
-                        stop=stop,
+                        error=str(e)[:300],
                     )
+                    owed[place] = partial(client.upsert_extra_step, extra_id, "failed",
+                                          error=f"worker bug: {e}"[:500])
+                    owed[place]()
             except Undelivered as e:
                 log.error("transcoder.extra.handover.undelivered", extra_id=extra_id,
                           step=NEXT_STEP, reason=e.reason, tries=e.tries)
@@ -188,27 +214,18 @@ def run_extras_worker(
                 rewind(consumer, msg)
                 continue
             except Unavailable as e:
-                if not waited_out(errored, place, e):
-                    log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
-                              reason=e.reason)
-                    rewind(consumer, msg)
-                    stop.wait(CATALOG_PAUSE_SECONDS)
-                    continue
-                log.error("transcoder.extra.catalog.given_up", extra_id=extra_id,
+                log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
                           reason=e.reason)
-                client.upsert_extra_step(extra_id, "failed", error=f"catalog: {e.reason}")
-            except Exception as e:
-                # A catalog that refused the read, or a bug in this loop:
-                # the encode path reports its own errors on the step.
-                log.exception(
-                    "transcoder.extra.process_unexpected",
-                    extra_id=extra_id,
-                    error=str(e)[:300],
-                )
-                try:
-                    client.upsert_extra_step(extra_id, "failed", error=f"worker bug: {e}"[:500])
-                except Exception:
-                    log.exception("transcoder.extra.fail_report_failed", extra_id=extra_id)
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
+            except Unrecorded as e:
+                log.error("transcoder.extra.catalog.unrecorded", extra_id=extra_id,
+                          reason=e.reason)
+                owed.setdefault(place, e.again)
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
 
             owed.pop(place, None)
             errored.pop(place, None)
@@ -236,7 +253,7 @@ def _handle_extra(
     on a terminal success, and for a redelivered trigger of an extra past
     its transcode; nothing for an extra that is gone or missing, for a
     failure, or for a retry of an extra the packager has taken. The caller
-    commits, except on Undelivered and Unavailable."""
+    commits, except on Undelivered, Unavailable and Unrecorded."""
     stop = stop or threading.Event()
     retry = is_retry(envelope)
     extra = client.get_extra(extra_id)
@@ -275,7 +292,16 @@ def _handle_extra(
         log.warning("transcoder.extra.inbox_refused", extra_id=extra.id, error=str(e))
         steps.upsert_step(extra.id, "failed", error=str(e)[:500])
         return
-    if _process_one(extra, steps, inbox, settings):
+    try:
+        advanced = _process_one(extra, steps, inbox, settings)
+    except Unrecorded as e:
+        if e.failure:
+            raise
+        # The run succeeded: the event follows the record of its result.
+        raise e.followed_by(
+            partial(_emit_transcoded, producer, produce_topic, extra, envelope, stop)
+        ) from e
+    if advanced:
         _emit_transcoded(producer, produce_topic, extra, envelope, stop)
 
 

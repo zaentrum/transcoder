@@ -190,6 +190,8 @@ class Catalog:
         # reported failed.
         self.errors: dict[str, int] = {}
         self.failed: list[str] = []
+        # What the next writes meet, one each; they record nothing.
+        self.write_answers: list[int | Exception] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -215,6 +217,8 @@ class Catalog:
             return httpx.Response(200, json={"parentId": ITEM, "kind": "trailer",
                                              "path": "/media/trailer.mov",
                                              "state": self.states.get(work_id, "queued")})
+        if self.write_answers:
+            return failing(self.write_answers.pop(0))
         if rest == ["fail"]:
             self.failed.append(work_id)
             return httpx.Response(200, json={})
@@ -245,14 +249,16 @@ class Loop:
         self.catalog = Catalog()
         self.encodes: list[str] = []
         self.on_encode: Callable[[], None] = lambda: None
+        # What a run reports, as _process_one would: done, or failed.
+        self.outcome = "done"
         self.clock = Clock()
         monkeypatch.setattr(kafka, "time", SimpleNamespace(monotonic=self.clock.monotonic))
 
         def encode(work, steps, _inbox, _settings) -> bool:
             self.encodes.append(work.id)
             self.on_encode()
-            steps.upsert_step(work.id, "done")
-            return True
+            steps.upsert_step(work.id, self.outcome)
+            return self.outcome != "failed"
 
         monkeypatch.setattr(self.module, "_process_one", encode)
 
@@ -334,9 +340,8 @@ def test_a_try_that_fails_is_made_again(loop: Loop, answer: object) -> None:
 def test_the_work_is_not_done_again_when_the_catalog_cannot_say_it_is_done(
     loop: Loop,
 ) -> None:
-    # The step write is lost and the catalog is gone by the time the message
-    # comes again: this process knows what it has made.
-    loop.catalog.loses_writes = True
+    # The catalog is gone by the time the message comes again: this process
+    # knows what it has made.
     broker = loop.broker(*[refused()] * ROUND)
     seek = broker.seek
 
@@ -614,6 +619,94 @@ def test_a_step_list_that_keeps_failing_fails_the_title_and_keeps_its_encode(
     assert loop.catalog.failed == [ITEM]
     assert broker.did("commit") == [("commit", 0)]
     assert made.read_bytes() == b"an earlier run's encode"
+
+
+# ------------------------------------------- what the catalog has not taken
+def guarded(broker: Broker) -> Broker:
+    """A wait without end stops the loop instead, and the test fails."""
+    broker.stop.on_wait = lambda waits: broker.stop.set() if waits > 60 else None
+    return broker
+
+
+@pytest.mark.parametrize("answer", [
+    500, 502, 401, 429, 400, httpx.ConnectError("refused"),
+], ids=["500", "502", "401", "429", "400", "refused"])
+def test_a_title_is_committed_only_once_its_failure_is_recorded(
+    loop: Loop, answer: int | Exception,
+) -> None:
+    loop.catalog.errors[loop.id] = 500
+    loop.catalog.write_answers = [answer] * (25 * tries(answer))
+    key = "itemId" if loop.kind == "item" else "extraId"
+    broker = guarded(Broker([loop.trigger(), {**loop.trigger(), key: OTHER}],
+                            Stop(loop.clock), []))
+    loop.run(broker)
+    # Ten waits for the reads, then one for every time the record was not
+    # taken, past five minutes: it is never given up.
+    assert broker.stop.waited == [30] * 35
+    assert loop.catalog.failed == [loop.id]
+    assert broker.did("taken", "commit") == [("commit", 0), ("taken", OTHER), ("commit", 1)]
+    assert loop.encodes == [OTHER]
+    # Nothing is read again for it meanwhile: eleven reads of the one title,
+    # and the other's record (and an item's step list).
+    assert loop.catalog.reads == 11 + (2 if loop.kind == "item" else 1)
+
+
+def test_a_failed_run_whose_record_is_not_taken_is_not_run_again(loop: Loop) -> None:
+    loop.outcome = "failed"
+    loop.catalog.write_answers = [500] * 15
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert broker.stop.waited == [30] * 15
+    assert loop.encodes == [loop.id]
+    assert loop.catalog.failed == [loop.id]
+    assert broker.did("taken", "commit") == [("commit", 0)]
+
+
+def test_a_refused_reads_failure_is_recorded_before_the_commit(loop: Loop) -> None:
+    loop.catalog.errors[loop.id] = 400
+    loop.catalog.write_answers = [503] * 3
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert broker.stop.waited == [30] * 3
+    assert loop.catalog.failed == [loop.id]
+    assert broker.did("commit") == [("commit", 0)]
+
+
+def test_a_failure_of_a_title_the_catalog_does_not_know_is_done_with(loop: Loop) -> None:
+    loop.outcome = "failed"
+    loop.catalog.write_answers = [404]
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert broker.stop.waited == []
+    assert broker.did("commit") == [("commit", 0)]
+
+
+@pytest.mark.parametrize("answer", [
+    502, 401, 403, 408, 429, httpx.ConnectError("refused"),
+], ids=["502", "401", "403", "408", "429", "refused"])
+def test_a_result_the_catalog_has_not_taken_is_sent_again_and_nothing_else(
+    loop: Loop, answer: int | Exception,
+) -> None:
+    loop.catalog.write_answers = [answer] * (25 * tries(answer))
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert broker.stop.waited == [30] * 25
+    assert loop.encodes == [loop.id]
+    assert loop.catalog.writes == ["done"]
+    assert loop.catalog.failed == []
+    # Handed on only once the result is stored.
+    assert broker.did("taken", "commit") == [("taken", loop.id), ("commit", 0)]
+
+
+def test_a_result_answered_500_for_five_minutes_fails_the_title(loop: Loop) -> None:
+    loop.catalog.write_answers = [500] * 11
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert broker.stop.waited == [30] * 10
+    assert loop.encodes == [loop.id]
+    assert "done" not in loop.catalog.writes
+    assert loop.catalog.failed == [loop.id]
+    assert broker.did("taken", "commit") == [("commit", 0)]
 
 
 def test_the_producer_reports_on_every_message_within_a_try(

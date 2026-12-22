@@ -63,20 +63,33 @@ stays uncommitted. The process waits up to 15 s for both consumers to end.
 
 The catalog is asked before anything is done: the item's or extra's
 record, and an item's step list. When it cannot answer — not reached, no
-answer in time, a 5xx, any error of the token endpoint (a 4xx too), or a
-step list that cannot be read — nothing is known about the work: the worker
-logs one line (`transcoder.catalog.unavailable`, for an extra
-`transcoder.extra.catalog.unavailable`, with the reason), leaves the
-message uncommitted, waits 30 s and reads it again. A 4xx of the catalog
-is no outage and does not wait.
+answer in time, a 5xx, a 401, 403, 408 or 429, any error of the token
+endpoint (a 4xx too), or a step list that cannot be read — nothing is known
+about the work: the worker logs one line (`transcoder.catalog.unavailable`,
+for an extra `transcoder.extra.catalog.unavailable`, with the reason),
+leaves the message uncommitted, waits 30 s and reads it again. The
+catalog's other 4xx are no outage and do not wait.
 
-No answer, a 502, 503 or 504 and a token that cannot be had are waited out,
-however long. A plain 500 (or a step list that cannot be read) may be one
-title's own fault: its message is waited on for 5 minutes in all, then the
-title fails (`transcoder.catalog.given_up`, for an extra
-`transcoder.extra.catalog.given_up`), the message is committed and the next
-one goes on. Nothing is run or removed for it: what an earlier run left in
-the inbox stays there.
+What became of a title — `done`, `not_applicable` or `failed` — is sent
+until the catalog takes it. Until then the message stays uncommitted and
+comes again every 30 s (`transcoder.catalog.unrecorded`,
+`transcoder.extra.catalog.unrecorded`), and only that write is sent: nothing
+is read, probed or encoded. The `transcoded` event follows the record of a
+result. A 404 (for an extra's step also a 409) says there is nothing to
+record it on. A result the catalog refuses (another 4xx) is logged and the
+chain goes on; a failure is sent until it is taken. Only the `in_progress`
+write is best-effort. A worker restarted while a result is still unrecorded
+finds the step unfinished and runs the title again.
+
+Outages are waited out, however long. A plain 500 to a read or to a result
+(or a step list that cannot be read) may be one title's own fault: its
+message is waited on for 5 minutes in all, then the title fails
+(`transcoder.catalog.given_up`, for an extra
+`transcoder.extra.catalog.given_up`), and the message is committed once the
+catalog has that failure. Nothing is removed for it: an encode, an earlier
+run's or this one's, stays in the inbox. An item's such failure is recorded
+on its `scan` step, the transcode step left as it is; an extra's on its
+transcode step.
 
 ## Redelivered and retried events
 
