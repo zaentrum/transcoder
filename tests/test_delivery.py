@@ -24,8 +24,12 @@ from confluent_kafka import KafkaError, KafkaException, TopicPartition
 from structlog.testing import capture_logs
 
 from transcoder import extras, kafka, worker
-from transcoder.ffmpeg import EncodeSettings
+from transcoder.decision import Fields, FieldsVerification
+from transcoder.ffmpeg import EncodeSettings, RungResult
 from transcoder.katalog import KatalogClient
+
+# The run itself, which the loops' tests put a recorder in the place of.
+PROCESS_ONE = worker._process_one
 
 ITEM = "7a1c0de0-0000-4000-8000-000000000001"
 EXTRA = "1b5c2a8e-0000-4000-8000-0000000000e1"
@@ -707,6 +711,57 @@ def test_a_result_answered_500_for_five_minutes_fails_the_title(loop: Loop) -> N
     assert "done" not in loop.catalog.writes
     assert loop.catalog.failed == [loop.id]
     assert broker.did("taken", "commit") == [("commit", 0)]
+
+
+WHOLE = Fields(found="progressive", by="pictures", mark="tb", order="tff", order_by="mark",
+               frames=1000, progressive=1000)
+
+
+@pytest.mark.parametrize(("codec", "fields", "stands", "runs", "result", "done"), [
+    # Copied woven, with a record of it (fields in both orders, no mark).
+    ("hevc", Fields(found="fields", by="pictures", frames=1000, tff=400, bff=600), True, 0,
+     "not_applicable", "fields-left"),
+    # Encoded and read through; and made again, as its whole title said.
+    ("mpeg2video", WHOLE, True, 1, "done", "progressive"),
+    ("mpeg2video", WHOLE, False, 2, "done", "field-matched"),
+], ids=["copy", "encode", "made-again"])
+def test_the_record_of_a_source_in_fields_is_sent_again_and_nothing_else(
+    loop: Loop, monkeypatch: pytest.MonkeyPatch, codec: str, fields: Fields, stands: bool,
+    runs: int, result: str, done: str,
+) -> None:
+    # The run itself, not the recorder: a result the catalog has not taken is
+    # no failed encode, and leaves its handoff where it is.
+    monkeypatch.setattr(loop.module, "_process_one", PROCESS_ONE)
+    monkeypatch.setattr(worker, "os", SimpleNamespace(path=SimpleNamespace(exists=bool)))
+    monkeypatch.setattr(worker, "ffprobe", lambda _p: {
+        "video": {"codec_name": codec, "width": 720, "height": 576, "pix_fmt": "yuv420p",
+                  "avg_frame_rate": "25/1", "profile": "Main", "field_order": fields.mark},
+        "video_index": 0, "audio": [], "subtitles": [], "duration_ms": 60_000})
+    monkeypatch.setattr(worker, "examine_fields", lambda *_a, **_k: fields)
+    monkeypatch.setattr(worker, "read_verification", lambda *_a: FieldsVerification(
+        ok=stands, why="" if stands else "fields in the title", frames=1500))
+    encodes: list[str] = []
+
+    def encode(_args, outputs, *, log_label, cpu_fallback=None):
+        encodes.append(log_label)
+        for out in outputs:
+            out.final.parent.mkdir(parents=True, exist_ok=True)
+            out.final.write_bytes(b"\0" * 1000)
+        return [RungResult(rung=out.rung, path=out.final, size_bytes=1000, width=out.rung.width,
+                           height=out.rung.height, decoder="cpu") for out in outputs], 0.1
+
+    monkeypatch.setattr(worker, "run_encode", encode)
+    # The heartbeat, then a catalog that is away twice.
+    loop.catalog.write_answers = [503] * 3
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert broker.stop.waited == [30, 30]
+    assert encodes == [loop.id] * runs
+    assert loop.catalog.writes == [result] and loop.catalog.failed == []
+    [record] = loop.tmp_path.rglob("renditions.json")
+    assert json.loads(record.read_text())["scan"]["done"] == done
+    assert len(list(record.parent.glob("*.mkv"))) == min(runs, 1)
+    assert broker.did("taken", "commit") == [("taken", loop.id), ("commit", 0)]
 
 
 def test_the_producer_reports_on_every_message_within_a_try(

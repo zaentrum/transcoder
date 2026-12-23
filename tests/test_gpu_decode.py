@@ -24,6 +24,7 @@ from transcoder.decision import (
     CPU_ENCODERS,
     NVENC_ENCODERS,
     Encoders,
+    Fields,
     SourceInfo,
     parse_ladder,
     plan_renditions,
@@ -38,6 +39,17 @@ from transcoder.ffmpeg import (
     cuda_decode_blocker,
 )
 from transcoder.katalog import ClaimedItem
+
+
+@pytest.fixture(autouse=True)
+def _stand_ins_have_no_pictures_to_examine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker runs here over stand-in files with no pictures: their
+    examination for fields (tests/test_fields.py) is the probe's mark alone,
+    as for a source the examination does not read."""
+    from transcoder.decision import fields_by_mark
+
+    monkeypatch.setattr(worker, "examine_fields", lambda _path, probe, mark=None: fields_by_mark(
+        mark or (probe.get("video") or {}).get("field_order") or ""))
 
 SRC = Path("/media/movie.mkv")
 INBOX = Path("/packages/_inbox/item")
@@ -129,6 +141,10 @@ def _graph(args: list[str]) -> str:
     return args[args.index("-filter_complex") + 1]
 
 
+def _graphs(args: list[str]) -> list[str]:
+    return [args[i + 1] for i, a in enumerate(args) if a == "-filter_complex"]
+
+
 def test_a_4k_main10_encode_decodes_on_the_gpu() -> None:
     """The case it is for: a 4K HEVC Main 10 source over its cap, one
     source-size NVENC encode. NVDEC hands its p010 frames on in GPU memory
@@ -199,6 +215,41 @@ def test_the_cuda_command_is_the_cpu_command_but_for_the_decode(probe: dict, lad
     plan = _plan(probe, ladder)
     encoded = [r for r in plan.rungs if r.mode == "encode"]
     assert fed == (1 if any(not ff._down_on_the_cpu(r, plan.source) for r in encoded) else 0)
+
+
+@pytest.mark.parametrize(("probe", "mark", "down", "chain"), [
+    (_probe("h264", 1920, 1080, profile="High", field_order="progressive"), "progressive",
+     "format=nv12,format=yuv420p", "null"),
+    (_probe("hevc", 1920, 800, "yuv420p10le", "Main 10", field_order="progressive",
+            bit_rate="40000000"), "progressive", "format=p010le,format=yuv420p10le", "null"),
+    # Not marked: marked progressive, in GPU memory as it is.
+    (_probe("h264", 1920, 1080, profile="High"), "", "format=nv12,format=yuv420p",
+     "setfield=prog"),
+])
+def test_whole_frames_are_read_through_on_the_gpus_decode(tmp_path: Path, probe: dict, mark: str,
+                                                           down: str, chain: str) -> None:
+    whole = Fields(found="progressive", by="pictures", mark=mark, frames=1000, progressive=1000)
+    settings = EncodeSettings(decoder="cuda")
+    plan = plan_renditions(probe, list(settings.ladder), settings.encoders, fields=whole)
+    assert plan.needs_verification and cuda_decode_blocker(plan, settings) is None
+    cpu, cuda = (build_encode_command(SRC, INBOX, plan, settings, probe_subtitles=SUBS,
+                                      video_index=0, decoder=d, verify_dir=tmp_path)[0]
+                 for d in ("cpu", "cuda"))
+    (g_cpu, *read_cpu), (g_cuda, *read_cuda) = _graphs(cpu), _graphs(cuda)
+    # The frames for the encode stay in GPU memory, and nothing else is in its
+    # graph: idet, on one thread, would hold it up.
+    assert g_cpu.startswith(f"[0:0]{chain}[fout];[fout]format=")
+    assert g_cuda == f"[0:0]{chain}[fout];[fout]format=cuda[ov0]"
+    # A copy of each comes down for idet. The readings are the CPU path's, to
+    # the letter, and go to the same files: the middle, and the whole frame
+    # with what is black.
+    assert read_cuda == [g.replace("[0:0]", f"[0:0]hwdownload,{down},") for g in read_cpu]
+    labels = ["[vck_raw]", "[vck_full]"]
+    assert [g[g.rindex("["):] for g in read_cpu] == labels
+    assert ["blackframe" in g for g in read_cpu] == [False, True]
+    for args in (cpu, cuda):
+        assert [args[i + 1] for i, a in enumerate(args) if a == "-map"][-2:] == labels
+    assert cpu[-16:] == cuda[-16:]
 
 
 def test_a_uhd_hdr10_ladder_scales_on_the_gpu_and_tone_maps_on_the_cpu() -> None:
@@ -895,6 +946,23 @@ def test_the_worker_decodes_on_the_gpu_with_the_cpu_run_in_reserve(encodes, tmp_
     assert " decode=cuda " in steps.steps[-1][1]["details"]
     [done] = [e for e in logs if e["event"] == "transcoder.item.done"]
     assert done["decode"] == "cuda"
+
+
+def test_the_worker_reads_whole_frames_through_on_the_gpus_decode(encodes, monkeypatch,
+                                                                  tmp_path) -> None:
+    # Found whole by its sample: read through in the encode, on the GPU's
+    # decode as on the CPU's in reserve.
+    encodes.probe = _probe("h264", 1920, 1080, profile="High", field_order="progressive")
+    monkeypatch.setattr(worker, "examine_fields", lambda *_a, **_k: Fields(
+        found="progressive", by="pictures", mark="progressive", frames=1000, progressive=1000))
+    steps = Steps()
+    assert worker._process_one(_item(encodes.path), steps, tmp_path / "inbox",
+                               EncodeSettings(decoder="cuda"))
+    [(args, fallback)] = encodes.calls
+    assert args[6:6 + len(CUDA_DECODE_ARGS)] == CUDA_DECODE_ARGS
+    for command in (args, fallback):
+        assert command.count("[vck_raw]") == command.count("[vck_full]") == 1
+    assert " decode=cuda " in steps.steps[-1][1]["details"]
 
 
 def test_the_worker_says_the_cuda_run_failed(encodes, tmp_path) -> None:

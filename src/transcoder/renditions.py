@@ -42,8 +42,136 @@ packager keeps it (`-copyts`) and puts the ORIGINAL on it too (`-copyts
 encoded rungs and the audio all carry identical timestamps for identical
 frames regardless of which ffmpeg version the packager runs.
 
+`scan` is what the package's video is made of as far as fields go, for
+the package's record (ADR-0015: the master is progressive; no word lets an
+original go, the deletion gate keeps one marked as fields or found to hold
+them):
+
+    "scan": {"found": "fields", "judgedBy": "pictures", "fieldOrder": "tb",
+             "done": "deinterlaced-frame", "frameRate": "25/1",
+             "order": "tff", "orderBy": "mark", "orderSeen": true,
+             "filter": "bwdif=mode=send_frame:parity=tff:deint=all",
+             "idet": {"frames": 1000, "tff": 980, "bff": 0, "progressive": 0,
+                      "undetermined": 20, "repeatedTop": 0, "repeatedBottom": 0,
+                      "matchedCombed": 560, "matchedDetermined": 1000,
+                      "matchedRun": 14, "cadenceBlocks": 0, "otherBlocks": 200,
+                      "blindBlocks": 0,
+                      "windows": {"film": 0, "video": 5, "whole": 0, "unsure": 0,
+                                  "detail": 0}},
+             "verified": null}
+
+  * `found` (decision.FIELDS_FOUND): "fields" (video), "film", "telecine",
+    "mixed", "progressive", "unexamined", "unknown" (the pictures could not
+    tell) or "field-pictures" (HEVC coded as field pictures), as `judgedBy`
+    says:
+    "pictures" (idet over a sample, decision.judge_fields), "mark" (the
+    source's field order alone), "bitstream" (its parameter sets) or
+    "failed" (nothing read); `fieldOrder` is that mark (null for none).
+    "progressive" only where the whole title was read through and nothing
+    was found (a title it found fields in is made again, found "mixed"; a
+    3:2 film with parts decimate would thin, "film"); whole frames on a
+    partial basis (the sample alone, a copy or a read-through that did not
+    reach the end, a source not examined) are "unexamined"
+    (decision.FOUND_UNEXAMINED); a source left as it is with fields in one
+    order too few to make it over is "mixed".
+  * `done`, what was done (decision.SCAN_DONE): "inverse-telecine" (a film
+    at its own frames), "progressive" (whole frames, as found),
+    "deinterlaced-field" (video at the field rate, in the order idet saw),
+    "deinterlaced-frame" (video at the frame rate: every second moment
+    dropped), "field-matched" (film and video mixed, or a film not
+    decimated or not sure), "fields-kept" (HEVC field pictures),
+    "fields-left" (fields too few to make a source marked progressive over,
+    left as they are; or fields whose order nothing names), "unexamined"
+    (nothing told, or nothing read: the safe chain, or nothing where no
+    order is named) or "none" (marked progressive, nothing found).
+    inverse-telecine, progressive and deinterlaced-field
+    (decision.SCAN_RELEASES) say the package lost nothing to its fields:
+    each stands only where the whole title, read through as it was encoded,
+    bears it out; elsewhere the title is made again with the safe chain,
+    and `done` says that chain's word.
+  * `order`: the field order the filters took ("tff" or "bff"), `orderBy`
+    what named it ("pictures" or "mark"), `orderSeen` whether idet saw it
+    so. `order` and `orderBy` are null where nothing names an order: no
+    filter that takes one ran.
+  * `frameRate`: the package's video frame rate: the encoded rungs' (a
+    deinterlace's output rate, 50/1 at the field rate of a 25-frame
+    source, 25/1 at its frame rate), a copy's the source's.
+    `filter`: the filters its pictures took, null for none (an inverse
+    telecine's graph also carries the closed captions around decimate:
+    ffmpeg.CARRY_CAPTIONS_GRAPH; `sidedata=mode=delete:type=A53_CC` at
+    its end where they are left out: ffmpeg.captions_at_field_rate).
+    `idet`: the counts judge_fields read of the sample (as the frames are,
+    after fieldmatch in `order`, the 3:2 blocks, the windows: 5 of 200 frames
+    at most, 1000 in all), whole numbers, each counted, so a 0 is a count;
+    null when no examination read a frame, and `matchedCombed`,
+    `matchedDetermined`, `matchedRun` null where a window was not read after
+    fieldmatch.
+  * `verified`: what the read-through of the whole title found, null where
+    none ran. `ok`: whether `sampleDone` stands; `why`: the reason it does
+    not; `sampleDone`, `sampleFound`: the sample's `done` and `found`. `ok`
+    false beside a `done`: the title was made again with the chain `done`
+    names (its `verified` is the first encode's, which refused it), or left
+    as it was made (not read to the end, or found "mixed" or "unexamined"
+    without another chain).
+
+    Read are two streams, frame by frame, by idet in the encode's own run (a
+    copy: in a run of its own): the source's video as decoded, and the output,
+    which is the frames the `filter` chain hands to the encoder, before they
+    are scaled and encoded; for "progressive", "none" and a copy the output is
+    the source. The encoded file is not decoded, its packets are counted. Of
+    each frame the middle is read (FIELDS_CROP), for "progressive" and "none"
+    the whole frame too. "Combed" is a frame idet calls TFF or BFF, unless its
+    own lines show it whole (ffmpeg.whole_by_own_lines). A chunk is
+    FIELDS_WINDOW_FRAMES (200) source frames in a row, the last one shorter.
+    decision.verify_title judges the counts, by the limits named here;
+    nothing after the transcoder needs to judge them again:
+
+      * `frames`: source frames read.
+      * `chunksInFields`: chunks in which at least 5 % of the frames idet
+        determines, and 10, are combed, in the source or after fieldmatch; one
+        refuses "progressive" and "none".
+      * `otherOrder`: chunks in fields whose combed source frames are to 80 %
+        or more of the order opposite to `order`; one refuses
+        "deinterlaced-field".
+      * `offCadence`: 5-frame blocks of the source off the 3:2 cadence; one
+        refuses "inverse-telecine" where it decimates.
+      * `repeats`: source frames that repeat a field of the frame before; over
+        0.5 % of `frames` refuse "inverse-telecine" at the source's rate.
+      * `matchedUnsure`: chunks in fields that fieldmatch does not put back
+        into whole frames (over 5 % of the determined still combed, or 5 in a
+        row, or combed in both orders); one refuses "inverse-telecine". For
+        any other word fieldmatch is not read: then `chunksInFields` again.
+      * `combedOut`: combed frames of the output; over 0.2 % of those idet
+        determines, and over 2, refuse every word.
+      * `combedOutRun`: the most combed frames of the output in a row; 2
+        refuse every word.
+      * `droppedDistinct`: frames decimate dropped that were no near-duplicate
+        of the one before; one refuses "inverse-telecine".
+      * `uncertainCycles`: 5-frame cycles in which decimate's drop is no clear
+        duplicate; one refuses "inverse-telecine".
+      * `seen`: source frames combed in runs of 2 or more in one order,
+        counted in the middle and again in the whole frame (there also every
+        frame of a chunk in fields); one makes "progressive" and "none"
+        `found` "mixed", nothing made again. 0 for any other word, and where
+        another limit had refused already.
+      * `blindRun`: the most source frames in a row that idet leaves
+        undetermined in the whole frame and that are not black (at least 98 %
+        of the pixels under a luma of 32: ffmpeg.FULL_FRAME_CHECK); 50 make
+        "progressive" and "none" `found` "unexamined", nothing made again.
+        0 as for `seen`.
+      * `complete`: whether every picture was read (as many source frames as
+        the stream has packets, but for 2 leading pictures shown before the
+        first keyframe; as many output frames as the encoded file has; no
+        decoder error, ffmpeg.DECODE_ERRORS); false: `ok` false, and the
+        counts are of the frames read, or 0 where the read stopped short.
+
 No renditions.json at all (the default single rendition when the source
-needs no work) means: package the original source, exactly as before.
+needs no work) means: package the original source, exactly as before. A
+copy has one, every rung a copy (`"file": null`), wherever `done` is not
+"none", so that its `scan` reaches the package's record: whole frames
+marked as fields ("progressive"), HEVC field pictures ("fields-kept"),
+fields left as they are ("fields-left") and a source nothing could be told
+of ("unexamined").
 """
 
 from __future__ import annotations
@@ -55,10 +183,59 @@ from pathlib import Path
 from typing import Any
 
 from .decision import Encoders, Plan
-from .ffmpeg import RungResult
+from .ffmpeg import RungResult, fields_chain
 
 CONTRACT_VERSION = 1
 RENDITIONS_FILE = "renditions.json"
+
+
+def scan_record(plan: Plan) -> dict[str, Any]:
+    """The contract's `scan` (module doc): what the package's video is made
+    of as far as fields go, and what said so."""
+    f = plan.fields
+    encoded = any(r.mode == "encode" for r in plan.rungs)
+    idet = None
+    if f.frames:
+        matched = ((f.matched_combed, f.matched_determined, f.matched_run) if f.matched_read
+                   else (None, None, None))
+        idet = {"frames": f.frames, "tff": f.tff, "bff": f.bff, "progressive": f.progressive,
+                "undetermined": f.undetermined, "repeatedTop": f.repeated_top,
+                "repeatedBottom": f.repeated_bottom,
+                "matchedCombed": matched[0], "matchedDetermined": matched[1],
+                "matchedRun": matched[2], "cadenceBlocks": f.cadence_blocks,
+                "otherBlocks": f.other_blocks, "blindBlocks": f.blind_blocks,
+                "windows": {"film": f.film_windows, "video": f.video_windows,
+                            "whole": f.whole_windows, "unsure": f.unsure_windows,
+                            "detail": f.detail_windows}}
+    return {
+        "found": plan.found_word,
+        "judgedBy": f.by,
+        "fieldOrder": f.mark or None,
+        "done": plan.scan_done,
+        "order": f.order if f.order_named else None,
+        "orderBy": f.order_by if f.order_named else None,
+        "orderSeen": f.order_seen,
+        "frameRate": plan.frame_rate if encoded else plan.source.frame_rate,
+        "filter": fields_chain(plan) if encoded else None,
+        "idet": idet,
+        "verified": _verified(plan),
+    }
+
+
+def _verified(plan: Plan) -> dict[str, Any] | None:
+    """The whole title's read-through (Plan.verification), null where the
+    sample's word needed none."""
+    v = plan.verification
+    if v is None:
+        return None
+    return {"ok": v.ok, "why": v.why or None, "sampleDone": v.sample_done or plan.sample_done,
+            "sampleFound": v.sample_found or plan.fields.found.replace("_", "-"),
+            "frames": v.frames, "chunksInFields": v.chunks_in_fields,
+            "otherOrder": v.other_order, "offCadence": v.off_cadence, "repeats": v.repeats,
+            "matchedUnsure": v.matched_unsure, "combedOut": v.combed_out,
+            "combedOutRun": v.combed_out_run, "droppedDistinct": v.dropped_distinct,
+            "uncertainCycles": v.uncertain_cycles, "seen": v.seen, "blindRun": v.blind_run,
+            "complete": v.complete and not v.undecoded}
 
 
 def build_contract(
@@ -131,6 +308,7 @@ def build_contract(
             **(made_from or {}),
         },
         "video": video,
+        "scan": scan_record(plan),
     }
 
 
