@@ -182,13 +182,14 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
     """Remove every file in the item's inbox dir (stale handoff from a
     prior run — e.g. a prepared.mkv from before the source was replaced,
     or a v2.mkv from a longer ladder), and the encodes' folders in it that a
-    crash left (FIRST_DIR, AGAIN_DIR). Best-effort."""
+    crash left (FIRST_DIR, AGAIN_DIR). Best-effort.
+
+    TOP_FILE goes first, and the rest only once it is gone: a packager takes
+    it alone for a handoff, so a kill in between must not leave it there
+    without its contract."""
     if not inbox.exists():
         return
-    if inbox.name not in (FIRST_DIR, AGAIN_DIR):
-        for folder in (FIRST_DIR, AGAIN_DIR):
-            _drop_inbox(inbox / folder, item_id)
-    for child in inbox.iterdir():
+    for child in sorted(inbox.iterdir(), key=lambda c: c.name != TOP_FILE):
         try:
             if child.is_file():
                 child.unlink()
@@ -199,6 +200,11 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
                 file=str(child),
                 error=str(e),
             )
+            if child.name == TOP_FILE:
+                return
+    if inbox.name not in (FIRST_DIR, AGAIN_DIR):
+        for folder in (FIRST_DIR, AGAIN_DIR):
+            _drop_inbox(inbox / folder, item_id)
 
 
 def _drop_inbox(inbox: Path, item_id: str) -> None:

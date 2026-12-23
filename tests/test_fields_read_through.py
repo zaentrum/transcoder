@@ -12,7 +12,17 @@ from pathlib import Path
 
 import pytest
 from test_fields import SRC, _fake_ffmpeg, _printed
-from test_fields_guarantee import WORDS, _packets, _plan, _print, _probe, _telecine, _verified, _w
+from test_fields_guarantee import (
+    WORDS,
+    _packets,
+    _plan,
+    _print,
+    _print_rolls,
+    _probe,
+    _telecine,
+    _verified,
+    _w,
+)
 
 from transcoder import ffmpeg as ff
 from transcoder import worker
@@ -132,6 +142,51 @@ def test_titles_whose_own_lines_comb_are_no_video_by_their_sides(mark: str, side
     assert (f.left_combed, _plan(f, mark=mark).scan_done) == (True, "fields-left")
     # Sides that comb in half as many frames as the middle bear it out.
     assert judge_fields(mark, [_sided("t" * 100 + "u" * 100)] * 5, "25/1").doubtful_windows == 0
+
+
+@pytest.mark.parametrize("mark", ["progressive", ""])
+def test_titles_that_fill_the_width_are_no_video_where_their_frames_roll(mark: str) -> None:
+    # They comb in the middle and at the sides; each frame is the one before it
+    # moved.
+    combed = _sided("t" * 200)
+    rolls = replace(combed, rolled=(False,) + (True,) * 199)
+    for windows in ([rolls] * 5, [WHOLE] * 3 + [rolls] * 2):
+        f = judge_fields(mark, windows, "25/1")
+        plan = _plan(f, mark=mark)
+        assert (scan_record(plan)["found"], plan.scan_done, f.doubtful_windows) == (
+            "mixed", "fields-left", windows.count(rolls))
+    # Half of the frames that comb are enough, one less is not.
+    half = replace(_w("p" * 100 + "t" * 100), rolled=(False,) * 150 + (True,) * 50)
+    half = replace(half, own=half.single, side_own=half.single)
+    assert judge_fields(mark, [half] * 5, "25/1").doubtful_windows == 5
+    less = replace(half, rolled=(True,) * 100 + (False,) * 51 + (True,) * 49)
+    assert judge_fields(mark, [less] * 5, "25/1").doubtful_windows == 0
+    # A film's repeated fields do not outweigh it.
+    f = judge_fields(mark, [replace(rolls, repeated=PULLDOWN)] * 5, "25/1")
+    assert f.doubtful_windows == 5
+
+
+@pytest.mark.parametrize("mark", ["tb", "progressive", ""])
+def test_video_that_tilts_in_one_window_is_video(mark: str) -> None:
+    # By a line a field: each frame is the one before it moved by two. The mark
+    # or another window says what it is; alone it cannot be told from titles.
+    tilts = replace(_sided("t" * 200), rolled=(True,) * 200)
+    f = judge_fields(mark, [_sided("t" * 200)] * 4 + [tilts], "25/1")
+    assert (f.found, f.video_windows) == ("fields", 5)
+    f = judge_fields(mark, [tilts] * 5, "25/1")
+    assert f.video_windows == (5 if mark == "tb" else 0)
+
+
+@pytest.mark.parametrize("mark", ["progressive", ""])
+def test_a_film_window_says_what_one_whose_sides_stand_still_is(mark: str) -> None:
+    # A 3:2 film, in one window of which nothing moves at the sides: put back
+    # whole, that window too.
+    pulldown = replace(FILM, own=FILM.single, repeated=PULLDOWN, side_own=FILM.single)
+    still = replace(FILM, own=FILM.single, side_own=WHOLE.single)
+    f = judge_fields(mark, [pulldown] * 4 + [still], "30000/1001")
+    assert (f.found, f.film_windows, f.doubtful_windows) == ("film", 5, 0)
+    # By itself such a window proves nothing.
+    assert judge_fields(mark, [still] * 5, "30000/1001").doubtful_windows == 5
 
 
 @pytest.mark.parametrize("mark", ["tb", "progressive", ""])
@@ -430,6 +485,70 @@ def test_the_sides_are_read_by_their_own_lines(tmp_path: Path,
     assert (f.video_windows, f.doubtful_windows) == (0, 5)
 
 
+@pytest.mark.parametrize("way", ["u", "d"])
+def test_a_chunk_whose_frames_roll_is_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                           way: str) -> None:
+    # Titles at the end that fill the width: idet says video of them, in the
+    # middle and at the sides. Each is the one before it moved, up or down.
+    plan = _plan(judge_fields("tb", [WHOLE] * 5))
+    title = "p" * 1200 + "t" * 300
+    _print(tmp_path, title)
+    v = ff.read_verification(plan, tmp_path, None)
+    assert (v.remake, v.why) == (True, "fields in the title")
+    _print_rolls(tmp_path, "-" * 1200 + way * 300)
+    v = ff.read_verification(plan, tmp_path, None)
+    assert (v.ok, v.remake, v.why, v.found, v.chunks_in_fields) == (
+        False, False, "woven frames in the title", "mixed", 2)
+    # Only of the first of the two chunks they fill: the other is in fields.
+    _print_rolls(tmp_path, "-" * 1200 + way * 200 + "-" * 100)
+    assert ff.read_verification(plan, tmp_path, None).remake is True
+    # Not read to the end it is no proof of anything.
+    _print_rolls(tmp_path, "-" * 1200 + way * 200)
+    v = ff.read_verification(plan, tmp_path, None)
+    assert (v.ok, v.complete, v.why) == (False, False, "1400 frames read of 1500 (roll)")
+    (tmp_path / ff.VERIFY_FILES["down"]).unlink()
+    assert ff.read_verification(plan, tmp_path, None).why == "1 frames read of 1500 (roll)"
+
+    # The sample reads them the same way, and no more frames than it asked for.
+    combed = _fake_ffmpeg("tff", "tff", [])
+
+    def run(args, **kw):
+        done = combed(args, **kw)
+        if "-filter_complex" in args:
+            folder = Path(next(t for t in _printed(args) if t.endswith("/still.txt"))).parent
+            _print_rolls(folder, way * 202)
+        return done
+
+    monkeypatch.setattr(ff.subprocess, "run", run)
+    f = ff.examine_fields(SRC, _probe("mpeg2video", 720, 576, field_order=""))
+    assert (f.video_windows, f.doubtful_windows, f.frames) == (0, 5, 1000)
+
+
+def test_what_is_left_of_a_moved_frame_is_a_sixteenth_of_what_moves(tmp_path: Path) -> None:
+    def said(still: str, up: str, down: str) -> list[bool]:
+        for kind, value in zip(ff.ROLL_CUTS, (still, up, down), strict=True):
+            (tmp_path / ff.VERIFY_FILES[kind]).write_text(
+                f"frame:1 pts:1 pts_time:0.04\n{ff.ROLL_KEY}={value}\n")
+        return ff._rolled(tmp_path)
+
+    assert said("160.000000", "9.990000", "400.000000") == [False, True]
+    assert said("160.000000", "10.000000", "400.000000") == [False, False]
+    # A picture that stands still did not move.
+    assert said("0.000000", "0.000000", "0.000000") == [False, False]
+    # A print cut short inside a number, or a word: that frame was not read.
+    assert said("160.000000", "", "1.0") == said("160.0", "inf", "1.0") == [False]
+
+
+def test_the_order_of_a_part_in_fields_is_not_that_of_the_titles_that_roll() -> None:
+    plan = _plan(judge_fields("tb", [WHOLE] * 5))
+    title = "p" * 500 + "b" * 200 + "p" * 100 + "t" * 700
+    raw = [WORDS[c] for c in title]
+    for rolled, order in (([False] * 800 + [True] * 700, "bff"), ([], "")):
+        v = verify_title(plan, raw, ["neither"] * 1500, None, raw, full=raw, own=raw,
+                         side_own=raw, rolled=rolled)
+        assert (v.why, v.order) == ("fields in the title", order)
+
+
 def test_a_chunk_that_repeats_fields_as_a_film_does_is_made_again() -> None:
     # A film in 3:2 pulldown between the windows: few of its frames comb by
     # their own lines, never five in a row, and its sides stand still.
@@ -667,6 +786,67 @@ def test_a_title_made_again_takes_the_first_ones_place(tmp_path: Path,
     scan = run.contract["scan"]
     assert (scan["found"], scan["done"], scan["verified"]["sampleDone"]) == (
         "mixed", "deinterlaced-frame", "progressive")
+
+
+@pytest.mark.parametrize("codec", ["mpeg2video", "hevc"])
+def test_the_contract_of_a_title_made_again_is_the_second_plans(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str) -> None:
+    # What it says was done to the frames, and to every rung: an encode with the
+    # frames idet marks deinterlaced, whatever the first plan was.
+    contract = Run(tmp_path, monkeypatch, codec, [REFUSED]).contract
+    assert contract["scan"]["filter"] == MARKED
+    [v0] = contract["video"]
+    assert (v0["file"], v0["mode"], v0["encoder"]) == ("prepared.mkv", "encode", "libx265")
+
+
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("step", range(6))
+def test_a_kill_while_an_older_handoff_is_cleared_leaves_no_video_without_its_contract(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: int) -> None:
+    # The packager takes a prepared.mkv for a handoff, with or without one.
+    (tmp_path / worker.FIRST_DIR).mkdir()
+    older = ("a.mkv", "prepared.mkv", "renditions.json", "v1.mkv", "first/prepared.mkv")
+    for name in older:
+        (tmp_path / name).write_text("an older run's")
+    unlink, listed, left = Path.unlink, Path.iterdir, [step]
+
+    def unlink_(self: Path, **kw: bool) -> None:
+        if not left[0]:
+            raise Killed
+        left[0] -= 1
+        unlink(self, **kw)
+
+    # Whatever order the folder lists them in.
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter(
+        sorted(listed(self), reverse=True, key=lambda p: (p.name != "prepared.mkv", p.name))))
+    monkeypatch.setattr(Path, "unlink", unlink_)
+    if step < len(older):
+        with pytest.raises(Killed):
+            worker._clear_inbox_files(tmp_path, "i")
+    else:
+        worker._clear_inbox_files(tmp_path, "i")
+    there = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()}
+    assert len(there) == len(older) - step
+    assert "prepared.mkv" not in there if step else there == set(older)
+
+
+def test_an_older_first_rung_that_cannot_be_removed_keeps_its_contract(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    older = {"prepared.mkv", "renditions.json", "v1.mkv"}
+    for name in older:
+        (tmp_path / name).write_text("an older run's")
+    unlink, stays = Path.unlink, "prepared.mkv"
+    monkeypatch.setattr(Path, "unlink",
+                        lambda self: _full() if self.name == stays else unlink(self))
+    worker._clear_inbox_files(tmp_path, "i")
+    assert {p.name for p in tmp_path.iterdir()} == older
+    # Another file that cannot be removed holds nothing else up.
+    stays = "renditions.json"
+    worker._clear_inbox_files(tmp_path, "i")
+    assert [p.name for p in tmp_path.iterdir()] == ["renditions.json"]
 
 
 @pytest.mark.parametrize("codec", ["mpeg2video", "hevc"])
