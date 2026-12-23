@@ -85,7 +85,7 @@ from .katalog import (
     Unavailable,
     Unrecorded,
 )
-from .renditions import build_contract, write_contract
+from .renditions import RENDITIONS_FILE, build_contract, write_contract
 from .sourcefile import read_source_file
 
 log = structlog.get_logger(__name__)
@@ -124,10 +124,10 @@ CATALOG_ERROR_SECONDS = 300.0
 
 # Where a title is encoded, and where it is encoded a second time, inside its
 # inbox: a packager takes a prepared.mkv in the inbox for a whole handoff, also
-# without a contract, so none is there before the contract can be written
-# (_placed).
+# without a contract, so it comes there last, after the contract (_placed).
 FIRST_DIR = "first"
 AGAIN_DIR = "again"
+TOP_FILE = "prepared.mkv"
 
 
 def _inbox_dir(packages_root: Path, item_id: str) -> Path:
@@ -429,6 +429,17 @@ def _process_one(
         over=plan.cap.over,
     )
     cap_details = _cap_details(plan)
+
+    def contract(plan: Plan, results: list) -> dict:
+        return build_contract(
+            item.id, plan, results, settings.encoders,
+            duration_ms=int(probe.get("duration_ms") or 0),
+            source_start_time=float(probe.get("start_time") or 0.0),
+            source_bit_rate=_bit_rate(probe.get("bit_rate")),
+            # Fails the run where the file changed while it was encoded.
+            made_from=source_file.named_if_unchanged(),
+        )
+
     made: tuple[list, str | None] | None = None
     if plan.all_copy:
         # Nothing to encode (an HEVC source on the default ladder, or a
@@ -441,7 +452,7 @@ def _process_one(
             # is read through first, every frame of it, and made as an
             # encode where it holds fields.
             plan = _copy_read_through(item, plan, probe)
-            plan, made = _made_again(item, inbox, plan, settings, probe)
+            plan, made = _made_again(item, inbox, plan, settings, probe, contract)
     if plan.all_copy:
         if plan.scan_done != "none":
             # A copy that is, or may be, more than whole frames without a
@@ -451,13 +462,7 @@ def _process_one(
             # ("unexamined"). Its record must say so, so the contract goes
             # all the same, every rung a copy of the original.
             try:
-                write_contract(inbox, build_contract(
-                    item.id, plan, [], settings.encoders,
-                    duration_ms=int(probe.get("duration_ms") or 0),
-                    source_start_time=float(probe.get("start_time") or 0.0),
-                    source_bit_rate=_bit_rate(probe.get("bit_rate")),
-                    made_from=source_file.named_if_unchanged(),
-                ))
+                write_contract(inbox, contract(plan, []))
             except (TranscodeError, OSError) as e:
                 _drop_inbox(inbox, item.id)
                 log.exception("transcoder.handoff.failed", item_id=item.id, error=str(e)[:300])
@@ -491,21 +496,10 @@ def _process_one(
         if made is None:
             _clear_inbox_files(inbox, item.id)
             first, plan, because = _encode(item, inbox / FIRST_DIR, plan, settings, probe)
-            plan, made = _made_again(item, inbox, plan, settings, probe)
+            plan, made = _made_again(item, inbox, plan, settings, probe, contract)
             if made is None:
-                made = _placed(first, inbox), because
+                made = _placed(first, inbox, partial(contract, plan)), because
         results, cpu_because = made
-        write_contract(
-            inbox,
-            build_contract(
-                item.id, plan, results, settings.encoders,
-                duration_ms=int(probe.get("duration_ms") or 0),
-                source_start_time=float(probe.get("start_time") or 0.0),
-                source_bit_rate=_bit_rate(probe.get("bit_rate")),
-                # Fails the run where the file changed while it was encoded.
-                made_from=source_file.named_if_unchanged(),
-            ),
-        )
     except (TranscodeError, OSError) as e:
         # Drop the inbox dir entirely so the packager doesn't get half a
         # handoff. run_encode already nukes the .partials, but finished
@@ -611,7 +605,7 @@ def _remade(plan: Plan, probe: dict, item: ClaimedItem | ClaimedExtra,
 
 
 def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
-                settings: EncodeSettings, probe: dict,
+                settings: EncodeSettings, probe: dict, contract: Callable[[Plan, list], dict],
                 ) -> tuple[Plan, tuple[list, str | None] | None]:
     """A title whose whole said otherwise than the sample, made again, once,
     with the chain that is safe for what it holds: its plan, whose record says
@@ -620,16 +614,17 @@ def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     again (_remade).
 
     It is encoded in a folder of its own, as the first package was, and is put
-    into the inbox in its place once it is whole. Where that fails, the first
-    one (or the copy) stands, its word its own, and its record says why the
-    word is not borne out and that it could not be made again."""
+    into the inbox in its place, its `contract` with it, once it is whole.
+    Where that fails, the first one (or the copy) stands, its word its own, and
+    its record says why the word is not borne out and that it could not be
+    made again."""
     remade = _remade(plan, probe, item, settings)
     if remade is plan:
         return plan, None
     again = inbox / AGAIN_DIR
     try:
         results, remade, cpu_because = _encode(item, again, remade, settings, probe)
-        return remade, (_placed(results, inbox), cpu_because)
+        return remade, (_placed(results, inbox, partial(contract, remade)), cpu_because)
     except (TranscodeError, OSError) as e:
         _drop_inbox(again, item.id)
         log.exception("transcoder.encode.again_failed", item_id=item.id, error=str(e)[:300],
@@ -640,18 +635,26 @@ def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
             v, remake=False, why=f"{v.why}; made again for it, the encode failed")), None
 
 
-def _placed(results: list, inbox: Path) -> list:
-    """An encode's files put from their folder into the inbox, the first rung
-    last (an older packager takes its prepared.mkv alone for a handoff), and
-    the encodes' folders removed: what they hold is no part of it. Where one
-    cannot be moved, none is left there, and the OSError is raised."""
+def _placed(results: list, inbox: Path, contract: Callable[[list], dict]) -> list:
+    """An encode's files put from their folder into the inbox with their
+    `contract`, and the encodes' folders removed: what they hold is no part of
+    it. First the lower rungs, then the contract, TOP_FILE last: a packager
+    takes it alone for a handoff, so a kill in between leaves one that names a
+    file that is not there yet, which it refuses, and never a top rung without
+    its record. Where one cannot be moved or written, none is left there, and
+    the error is raised."""
     placed = [replace(r, path=inbox / r.path.name) for r in results]
     try:
-        for made, final in reversed(list(zip(results, placed, strict=True))):
-            made.path.replace(final.path)
-    except OSError:
-        for r in placed:
-            r.path.unlink(missing_ok=True)
+        for r in results:
+            if r.path.name != TOP_FILE:
+                r.path.replace(inbox / r.path.name)
+        write_contract(inbox, contract(placed))
+        for r in results:
+            if r.path.name == TOP_FILE:
+                r.path.replace(inbox / TOP_FILE)
+    except (TranscodeError, OSError):
+        for path in (*(r.path for r in placed), inbox / RENDITIONS_FILE):
+            path.unlink(missing_ok=True)
         raise
     for folder in (FIRST_DIR, AGAIN_DIR):
         _drop_inbox(inbox / folder, inbox.name)
@@ -673,7 +676,7 @@ def _not_read_through(plan: Plan) -> Plan:
     """`plan` with the read-through it needs and could not have."""
     return replace(plan, verification=FieldsVerification(
         ok=False, why="no room for the read-through", complete=False,
-        sample_done=plan.sample_done, sample_found=plan.fields.found.replace("_", "-")))
+        sample_done=plan.sample_done, sample_found=plan.sample_found))
 
 
 def _copy_read_through(item: ClaimedItem | ClaimedExtra, plan: Plan, probe: dict) -> Plan:
