@@ -132,10 +132,12 @@ be writable in the pod: mount the whole share once at `/var/lib/katalog`,
 as the platform chart does.
 
 An encode is written to a folder in the inbox, `first/`; one made again
-([The read-through](#the-read-through)) to `again/`. Its files are moved into
-the inbox once the title is settled, the folders removed, and the contract is
-written after them: until then the inbox holds no `prepared.mkv`, which a
-packager without the contract would take for a whole handoff.
+([The read-through](#the-read-through)) to `again/`. Once the title is settled
+the lower rungs are moved into the inbox, the contract is written beside them,
+and `prepared.mkv` is moved last, for a packager takes it alone for a whole
+handoff. So wherever a run is killed, no `prepared.mkv` lies there without its
+contract; a contract whose `prepared.mkv` is not there yet is refused, and the
+title, whose event was never sent, is made again.
 
 ## Rendition contract (transcoder → packager)
 
@@ -145,7 +147,7 @@ Per item, in its [inbox](#inbox):
 | --- | --- |
 | `prepared.mkv` | v0 when v0 is encoded: video + every audio track + every Matroska-copyable subtitle track, copied verbatim; an MP4's text captions (`mov_text`) as SubRip |
 | `v1.mkv`, `v2.mkv`, … | lower rungs, video only |
-| `renditions.json` | the manifest below, written **last** (atomic rename) |
+| `renditions.json` | the manifest below (atomic rename), written after the lower rungs and before `prepared.mkv`, which comes **last** |
 
 ```json
 {
@@ -593,7 +595,7 @@ says that it is left out; `null` stands only where it is named.
 | `verified` | object or null | the read-through | `null`: none ran |
 | `verified.ok` | boolean | `sampleDone` stands | – |
 | `verified.why` | string or null | why it does not | `null`: it does |
-| `verified.sampleDone`, `.sampleFound` | string | the sample's `done` and `found` | – |
+| `verified.sampleDone`, `.sampleFound` | string | `done` and `found` as the sample alone said them (`mixed` for fields it left as they are; `progressive` for whole frames, which `found` says only of a title read whole) | – |
 | `verified.complete` | boolean | every picture was read | – |
 | `verified.frames` | number | source frames read | left out: none was |
 | `verified.chunksInFields`, `.otherOrder`, `.offCadence`, `.repeats`, `.matchedUnsure`, `.combedOut`, `.combedOutRun` | number | | left out: too little was read to be judged |
@@ -620,14 +622,14 @@ was found. Every partial, missing or blind basis writes `unexamined`, or
 | Copy, marked progressive or not marked, whole frames by the sample | no `renditions.json`, so no scan | the sample; the package is the original's video bit for bit |
 | Copy of whole frames marked as fields, read through, nothing seen | `progressive` | every frame: the middle, the whole frame and every strip of it |
 | the same, a part of it surely in fields | `mixed`, made as an encode with the marked chain | the whole title |
-| the same, anything less seen: short woven runs, titles that roll, the finest detail, fields in the margins or in a strip | `mixed`, the copy as it is | the whole title, the whole frame |
+| the same, anything less seen: short woven runs, one woven frame at each cut, titles that roll, the finest detail, fields in the margins or in a strip | `mixed`, the copy as it is | the whole title, the whole frame |
 | the same, a stretch idet could not see, or not read to the end | `unexamined` | the whole title, or the sample |
 | Encode, whole frames by the sample (`progressive` or `none`), read through, nothing seen | `progressive` | every source and output frame: the middle, the whole frame and every strip of it |
 | the same, a part of it surely in fields | `mixed`, made again with the marked chain | the whole title |
-| the same, anything less seen: short woven runs, titles that roll, the finest detail, fields in the margins or in a strip | `mixed`, the package as made (woven as its source) | the whole title, the whole frame |
+| the same, anything less seen: short woven runs, one woven frame at each cut, titles that roll, the finest detail, fields in the margins or in a strip | `mixed`, the package as made (woven as its source) | the whole title, the whole frame |
 | the same, a stretch idet could not see, or not read to the end (an empty or short print among it) | `unexamined` | the whole title, or the sample |
 | Fields in one order too few to make it over, or in a strip of the picture alone, or titles that roll (`fields-left`), an encode read through | `mixed`, `verified.ok` false: the package as made; made again as above where a part of it is surely in fields | the sample, and the whole title |
-| Read through is off (`READ_THROUGH=off`): whole frames encoded | `unexamined` | the sample |
+| Read through is off (`READ_THROUGH=off`): whole frames encoded, or marked as fields and copied | `unexamined` | the sample |
 | Fields, or nothing to tell, where nothing names an order: left as it is, copied or encoded | the sample's finding (`film`, `fields`, `mixed`, `unknown`) | the sample |
 | Field-matched: film, film and video mixed, a film that can't be decimated | `film`, `mixed` | the sample (and the whole title, where it was made again) |
 | Decimated: a 3:2 film | `telecine` | the sample; the whole title read through for decimate's drops |
@@ -681,7 +683,7 @@ an output, 30 (a slow film's: 16 at most).
 | What of the picture | its middle: 10 % of the width off each side, 15 % of the height off the top and the bottom, the offsets in multiples of 4 lines | a broadcaster's logo in fields over a dark film frame is all idet sees of it: a made MPEG-2 film transfer reads 9 TFF frames of 157 determined uncropped and 0 cropped. A 2.39:1 film's letterbox bars in a 16:9 frame are 12.8 % of its height each. An offset of an odd line would make the top field the bottom one |
 | Strips | all of the height too, in ten strips of 15 % of it, one every 10 %, the whole width, each by itself, by one plain `idet`. One is in fields where `idet` calls 15 of its frames in a row one way, or 100 of 200 (video it calls whole now and then) | idet sums over all the lines it is given: a ticker in fields of 8 % of the height under a film that pans or shakes leaves both the middle and the whole frame reading whole, every frame, wherever it runs, also where it lies half in the margin. In its strip it combs for as long as it moves (89 frames in a row and more). Strips a tenth apart hold a ticker of 5 % whole. Chance falls both ways, so a run needs no second reading: a strip of whole frames combs in 8 frames in a row at the most (whole titles that roll by two lines a frame: 13), and in 86 of 200. A pattern of the finest detail can comb for longer (ffmpeg's `testsrc2` at 1080 lines: 25 in a row): found `mixed`, nothing done to it |
 | Each window | "whole" where fewer than 5 % of its determined frames (and 10) are combed, as they are and after fieldmatch (a short window, cut short by the end, whose few frames comb is blind); "detail" where they comb in both orders (under 80 % one way); "doubtful" where they comb by `idet`'s order alone (below); else "film" where fieldmatch leaves at most 5 % combed, never 5 in a row; "video" where every sign of it holds (below); "unsure" for anything else | a 3:2 film combs in 2 of 5 frames, whole frames in at most 1 %. Fields come in one order, fine detail misread as combing in both. Film after fieldmatch: at most about 2 % left combed, but 5 to 10 % of a small object's film and 6 to 23 % of an animation's on twos or threes (unsure, so mixed). Whole frames that comb only after fieldmatch are fields too dark to be seen as they are: unsure |
-| A doubtful window | one that combs, but fewer than 5 % of its determined frames (and 10) comb by their own lines too, however long `idet` calls one order; or that repeats no fields in a 3:2 film's places, and never combs 5 in a row by them or has under half of its frames determined. Not video and not film: without a mark of fields and with no window in fields beside it the source is left as it is, `fields-left`, found `mixed`; beside a mark or such a window it counts as unsure | end credits that roll by two lines a frame: `idet` calls one order in every frame, their own lines show 0 to 2 of 220 combed; titles that roll by half a line or a line: 151 of 220, never 3 in a row; in thin letters 20 to 80 of 200 are determined, up to 13 of them combed in a row. Video in fields: 28 in a row at the least on the made clips (a fade up from black), 600 where something moves throughout; a strobe's, 3 in a row, is doubtful |
+| A doubtful window | one that combs, but fewer than 5 % of its determined frames (and 10) comb by their own lines too, however long `idet` calls one order; or that repeats no fields in a 3:2 film's places, and never combs 5 in a row by them, or has under half of its frames determined, or whose strips at the sides (below) comb by their own lines, the same way, in fewer than half as many frames as the middle does. Not video and not film: without a mark of fields and with no window in fields beside it the source is left as it is, `fields-left`, found `mixed`; beside a mark or such a window it counts as unsure, and its sides are not asked | end credits that roll by two lines a frame: `idet` calls one order in every frame, their own lines show 0 to 2 of 220 combed; titles that roll by half a line or a line: 151 of 220, never 3 in a row; in thin letters 20 to 80 of 200 are determined, up to 13 of them combed in a row. In some sizes of plain fonts their own lines comb as well, up to 200 of 200: but titles stand in the middle, and the sides comb in 17 of 200 at the most, a video's in 200. Sides that show nothing prove no fields. Video in fields: 28 in a row at the least on the made clips (a fade up from black), 600 where something moves throughout; a strobe's, 3 in a row, is doubtful |
 | A video window | all of: at least 70 % of its frames combed; at least 70 % of the determined ones left so by fieldmatch; no 10 whole frames without a combed one between; no 3 repeated fields within 10 frames; the strips at its sides, 15 % of the middle's width each, combed in at least 60 % of their determined frames, where half of them are determined | deinterlacing rebuilds every frame from one field, so it is done only where nothing speaks for a film. Each figure is the worst window of the made videos found `fields`. Combed: 79 %, a 3:2 film crawling by 63 %. Left by fieldmatch: 70 %, a film shifted by a field 39 %. Whole in a row: 9. Repeats: 2 at cuts, a 3:2 part 4. Sides: 75 %, titles in fields over a 3:2 film 41 %, over whole frames 0 %. A slow video at a low bit rate falls short of them, loses nothing by it, and is `mixed` |
 | Progressive | every window whole, and no strip in fields. A strip in fields beside whole windows: found `mixed`, `fields-left`, nothing deinterlaced (the film under a ticker would lose half of its lines), and an encode is read through for what lies between the windows | one window that is not whole frames rules it out, whatever the rest's share: a 50i part filling one window is 19 % of the sample. Windows that comb in both orders, and no fields in one: `unknown`, whatever the mark, never called whole; with a strip in fields or a doubtful window beside them: `mixed` |
 | Made over, marked progressive or none | fields in one order in at least 20 % of the determined frames and 50 | the share chooses the processing: below it the source is left as it is, `fields-left`, found `mixed` |
@@ -711,9 +713,11 @@ for it, fields never: [GPU decoding](#gpu-decoding)):
   to the rungs as they are read, so one reading is both the source's and the
   output's);
 - where the sample is whole frames (`progressive`, `none`, `fields-left`),
-  `idet` on the whole of every source frame, the margins the middle leaves out
-  with it (a logo), and `blackframe` (98 % of its pixels black), and `idet` on
-  each strip of it (a ticker): what decides whether `progressive` can be found;
+  `idet` on the strips at the middle's sides, which with the middle say whether
+  a part is surely in fields; on the whole of every source frame, the margins
+  the middle leaves out with it (a logo), and `blackframe` (98 % of its pixels
+  black); and on each strip of it (a ticker): what decides whether
+  `progressive` can be found;
 - for a decimated film, `decimate=mixed=1` on the same frames as the encode's
   `decimate`, which drops a frame only in a cycle that holds a near-duplicate
   of the frame before it, and `scdet` for each frame's mean difference from
@@ -755,7 +759,8 @@ first keyframe on, but for those 16. The word stands when:
 | Word | The whole title must show |
 | --- | --- |
 | every word | every source frame read, every output frame read (the source's as many as the rate change makes them) |
-| every word but those of whole frames | no more combed output frames than 0.2 % of those determined (and 2), never 2 in a row |
+| every word | no more combed output frames than 0.2 % of those determined (and 2), however far apart (whole frames: else found `mixed`, nothing made again) |
+| every word but those of whole frames | never 2 of them in a row |
 | `progressive`, `none` | no 2 frames in a row combed one way anywhere, the middle or the whole frame; no chunk of 200 source frames in fields, the middle or the whole frame; no strip of it in fields (15 frames in a row combed one way, or 100 of 200); else found `mixed`. No 50 frames in a row, not black, that `idet` leaves undetermined; else found `unexamined` (woven flat colour reads undetermined, and a stretch idet cannot see is no evidence) |
 | `fields-left` beside whole frames | never: fields were seen. It is read through for what the sample did not see |
 | `deinterlaced-field` | every chunk in fields combing in the order taken; nowhere 5 frames in a row the other way (else made again at the frame rate); and found `fields` only without 10 whole frames in a row (each shown twice, made from one field) and without 3 repeated fields within 10 frames (a 3:2 part): else the package stands at the field rate, which keeps every moment, found `mixed` |
@@ -766,9 +771,11 @@ first keyframe on, but for those 16. The word stands when:
 A title of whole frames is made again only for a part of it that is surely in
 fields: a chunk of 200 frames in whose middle 5 % of the determined ones (and
 10) comb in one order, by the frames' own lines too, half of them determined and
-5 combed in a row at the least, or with fields repeated as in a 3:2 film.
-Everything less is written down and left as it is: a few frames in a row, the
-finest detail, titles that roll, a strip of the picture, a stretch idet cannot
+5 combed in a row at the least, and whose sides comb the same way, by their own
+lines, in half as many frames or more; or with fields repeated as in a 3:2
+film. Everything less is written down and left as it is: a few frames in a
+row, one woven frame at each cut, the finest detail, titles that roll,
+movement in the middle alone, a strip of the picture, a stretch idet cannot
 see. The package is then its source's frames, as woven as they were and as
 sharp.
 
@@ -831,13 +838,15 @@ whole title on the CPU, where the copy itself decodes nothing.
 
 `READ_THROUGH=off` spares all of it ([Configuration](#configuration)): each
 title is made once, by its sample alone, `verified` is null, no 3:2 film is
-decimated (it is field-matched, every frame kept), and no whole-frame encode
-is found `progressive`: `unexamined`, for what lies between the windows nobody
-read.
+decimated (it is field-matched, every frame kept), and no title of whole
+frames is found `progressive`: an encode, and a copy of a source marked as
+fields too, is `unexamined`, for what lies between the windows nobody read. The
+five windows of the sample ([The examination](#the-examination)) are read all
+the same.
 
 The readings are printed to the temporary folder (`/tmp`) and removed once
 they are judged. For a title of 200,000 frames (two hours and a quarter at
-25 a second), measured: 460 MB for whole frames, 16 files, and 420 MB for a
+25 a second), measured: 600 MB for whole frames, 19 files, and 420 MB for a
 3:2 film, 11 files. They are read line by line: the transcoder's own memory
 rises by about 40 MB while it judges them, in 2 seconds.
 
@@ -855,8 +864,10 @@ of text in fields over a film that moves (a ticker, say) was found
 - takes 10 to 20 % of the picture's width (a clock in a corner);
 
 and so were woven frames `idet` leaves undetermined for fewer than 50 frames
-in a row, and a slow video at so low a bit rate that the coding took its
-combing. A rule that lets an original go must not take `progressive` for proof
+in a row, a slow video at so low a bit rate that the coding took its combing,
+and single woven frames (at a film's cuts, say) where `idet` sees no more than
+2, or 0.2 %, of them: in a plain picture that moves alike throughout it saw 1
+of 60. A rule that lets an original go must not take `progressive` for proof
 against any of these.
 
 Known limits beside them, each said by its record or harmless to the picture:
@@ -869,7 +880,18 @@ Known limits beside them, each said by its record or harmless to the picture:
   blocks two lines tall that roll by two lines a frame are, but for a shift by
   a line, the pictures of titles in fields that roll by a line a field: taken
   for those, `fields` or `mixed`, and deinterlaced. No real font of the
-  measured ones is.
+  measured ones is, as credits in the middle of the picture. Text that fills
+  the width of it (a list on a screen, filmed whole) and rolls by two lines a
+  frame can be: its sides comb with it. The title is then made again and the
+  frames `idet` marks are softened, those of other rolling text in the title
+  with them (50 to 23 dB); its film loses 2 dB in the shot after it at most.
+- Video in fields without a mark of them, of which only the middle moves in
+  every window (someone sits and talks before a wall), or which stands between
+  black bars wider than the strips at the sides (measured: 25 % of the width
+  on each side; with 20 % and less it is found), stays woven: `mixed`,
+  `fields-left`, as titles in the middle look the same. With a mark it is
+  field-matched. A part like it between the windows of whole frames stays
+  woven too, whatever the mark.
 - A ticker in fields over whole frames stays woven (`mixed`), and so does text
   that rolls or a smaller picture in fields (measured up to half of the width
   and the height); one over a film in fields is not told apart from it. Titles
