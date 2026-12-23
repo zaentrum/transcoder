@@ -20,8 +20,11 @@ Each kind is made here with ffmpeg, never taken from a title:
     2 s of 25p, then 50i woven;
   * HEVC coded as field pictures: 50i split into its fields
     (separatefields), each a picture of its own (libx265 interlace=tff);
-  * end credits in a real font that roll in whole frames (credits.png, set for
-    these tests in Aileron, CC0), by themselves and after a film;
+  * end credits in a real font that roll in whole frames (credits.png and
+    credits2.png, set for these tests in Aileron, CC0), by themselves, after a
+    film and between its parts;
+  * video in fields between black bars, by itself and in a film, and a film
+    whose every cut falls between the two fields of a frame;
   * clips whose every moment is numbered in a code strip, and clips whose
     every picture's closed captions are numbered pair by pair
     (tests/fieldcode.py), read back frame by frame and pair by pair.
@@ -46,8 +49,14 @@ from pathlib import Path
 
 import pytest
 
-from transcoder.decision import CPU_ENCODERS, parse_ladder
-from transcoder.ffmpeg import FIELDMATCH_CHAIN, EncodeSettings, examine_fields, ffprobe
+from transcoder.decision import CPU_ENCODERS, _window_kind, parse_ladder
+from transcoder.ffmpeg import (
+    FIELDMATCH_CHAIN,
+    EncodeSettings,
+    _idet_window,
+    examine_fields,
+    ffprobe,
+)
 from transcoder.katalog import ClaimedItem
 from transcoder.worker import _inbox_dir, _process_one
 
@@ -470,6 +479,7 @@ def test_a_ticker_between_the_windows_of_two_minutes_is_found(tmp_path: Path) ->
 # End credits set in a font (Aileron, CC0), 720 pixels wide, in one tall picture
 # that rolls up by two lines a frame: idet says of every frame that it combs.
 CREDITS = Path(__file__).with_name("credits.png")
+CREDITS_THAT_COMB = Path(__file__).with_name("credits2.png")
 DEPTHS = pytest.mark.parametrize("fmt", ["yuv420p", "yuv420p10le"], ids=["8 bits", "10 bits"])
 
 
@@ -564,6 +574,97 @@ def test_a_part_in_fields_between_the_windows_is_made_again(tmp_path: Path, fmt:
     # What idet's marks at 1.25 miss of it is left.
     assert was >= 150 and now <= was / 5, (was, now)
     assert _psnr(_luma(src, 500, 8)[:352 * 230], _luma(package, 500, 8)[:352 * 230]) > 45
+
+
+def _own_lines_comb(path: Path, start: float | None = None) -> str:
+    """What a window of a video would be, were its sides not asked: its frames'
+    own lines comb as a video's do."""
+    w, _why = _idet_window(path, "0:v:0", start)
+    return _window_kind(w.single, w.matched["bff"], w.repeated, w.side, w.own)
+
+
+def test_credits_whose_own_lines_comb_are_no_video(tmp_path: Path) -> None:
+    # Set a little smaller, and further apart: by the frames' own lines they
+    # comb too, up to 8 in a row. The strips at the sides say what they are.
+    src = tmp_path / "credits.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-loop", "1", "-framerate", "25", "-i",
+                    str(CREDITS_THAT_COMB), "-vf", "crop=720:576:0:2*n,setfield=prog",
+                    "-frames:v", "200", *_lossless("yuv420p"), str(src)], check=True,
+                   stdin=subprocess.DEVNULL)
+    assert _own_lines_comb(src) == "video"
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"], scan["filter"], scan["verified"]["sampleFound"]
+                   ) == ("mixed", "fields-left", None, "mixed"), scan
+    assert _psnr(_luma(src, 100, 4), _luma(inbox / "prepared.mkv", 100, 4)) > 45
+
+
+def test_credits_whose_own_lines_comb_between_the_windows_are_left(tmp_path: Path) -> None:
+    # 104 s of a film, its windows from 260, 780 and so on: credits in 570 to
+    # 770, which fill most of the fourth chunk.
+    src = _make(tmp_path / "film.mkv", [picture(1420, 576, "25", 104),
+                                        f"movie=filename={CREDITS_THAT_COMB},loop=loop=199:size=1"],
+                "[0]crop=720:576:x=mod(n*3\\,700):y=0,format=yuv420p,setsar=1,split[a][b];"
+                "[a]trim=end_frame=570,setpts=PTS-STARTPTS[head];"
+                "[b]trim=start_frame=770,setpts=PTS-STARTPTS[tail];"
+                "[1]setpts=N/25/TB,fps=25,crop=720:576:0:2*n,format=yuv420p,setsar=1[roll];"
+                "[head][roll][tail]concat=n=3:v=1,setfield=prog", _lossless("yuv420p"),
+                complex_graph=True, seconds=104)
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"], scan["filter"]) == ("mixed", "none", None), scan
+    v = scan["verified"]
+    assert (v["ok"], v["why"], v["sampleFound"]) == (
+        False, "woven frames in the title", "progressive"), v
+    assert v["chunksInFields"] >= 1
+    assert _psnr(_luma(src, 700, 4), _luma(inbox / "prepared.mkv", 700, 4)) > 45
+
+
+# A picture of 4:3 between black bars, an eighth of the width each.
+PILLARS = "crop=540:576:x=mod(n*{step}\\,700):y=0,pad=720:576:90:0:black"
+
+
+@pytest.mark.parametrize(("field", "mark"), [("prog", "progressive"), ("tff", "tb")])
+def test_video_between_black_bars_is_found(tmp_path: Path, field: str, mark: str) -> None:
+    src = _make(tmp_path / "pillars.mkv", [picture(1240, 576, "50", 8)],
+                PILLARS.format(step=3) + f",tinterlace=mode=interleave_top,setfield={field}",
+                _lossless("yuv420p"), seconds=8)
+    f = examine_fields(src, ffprobe(src))
+    assert (f.found, f.video_windows, f.mark) == ("fields", 5, mark), f
+
+
+def test_a_part_in_fields_between_black_bars_is_made_again(tmp_path: Path) -> None:
+    # 80 s of a film, 6 s of video in fields between two of its windows.
+    src = _make(
+        tmp_path / "part.mkv", [picture(1240, 576, "25", 80), picture(1240, 576, "50", 6)],
+        f"[0]{PILLARS.format(step=3)},split[a][b];"
+        "[a]trim=end_frame=420,setpts=PTS-STARTPTS[head];"
+        "[b]trim=start_frame=570,setpts=PTS-STARTPTS[tail];"
+        f"[1]{PILLARS.format(step=3)},tinterlace=mode=interleave_top,"
+        "setpts=N/25/TB,fps=25[part];[head][part][tail]concat=n=3:v=1,setfield=prog",
+        _lossless("yuv420p"), complex_graph=True, seconds=80)
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"], scan["verified"]["why"]) == (
+        "mixed", "deinterlaced-frame", "fields in the title"), scan
+
+
+def test_a_film_cut_between_two_fields_is_not_called_whole(tmp_path: Path) -> None:
+    # A cut every second, and its frame holds a field of either shot: 40 woven
+    # frames, no two in a row.
+    src = _make(tmp_path / "cuts.mkv", [picture(1056, 288, "25", 40)],
+                "[0]crop=352:288:x=mod(n*3+211*floor((n+12)/25)\\,700):y=0,split[a][b];"
+                "[b]trim=start_frame=1,setpts=PTS-STARTPTS[next];"
+                "[a][next]blend=all_expr='if(eq(mod(N\\,25)\\,12)*mod(Y\\,2)\\,B\\,A)',"
+                "setfield=prog", _lossless("yuv420p"), complex_graph=True, seconds=40)
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    v = scan["verified"]
+    assert ok and (scan["found"], scan["done"], scan["filter"]) == ("mixed", "none", None), scan
+    assert (v["ok"], v["why"], v["sampleFound"]) == (
+        False, "woven frames in the title", "progressive"), v
+    assert v["combedOut"] >= 20 and v["seen"] == 0
+    assert _psnr(_luma(src, 500, 8), _luma(inbox / "prepared.mkv", 500, 8)) > 45
 
 
 # ------------------------------------------------- whether all of it was read

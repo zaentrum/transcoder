@@ -81,6 +81,13 @@ def test_a_strip_in_fields_beside_the_finest_detail_is_mixed() -> None:
 
 # ------------------------------------------------ whole frames that comb by chance
 ROLL = replace(VIDEO, own=WHOLE.single)     # titles that roll: whole by their own lines
+PULLDOWN = ("neither", "neither", "top", "neither", "bottom") * 40
+
+
+def _sided(side: str) -> FieldsWindow:
+    """A window that combs, by its frames' own lines too, its sides read as
+    `side` by theirs."""
+    return replace(VIDEO, own=VIDEO.single, side_own=tuple(WORDS[c] for c in side))
 
 
 @pytest.mark.parametrize("mark", ["progressive", ""])
@@ -92,20 +99,50 @@ def test_titles_that_roll_are_no_video(mark: str) -> None:
         rec = scan_record(_plan(f, mark=mark))
         assert (rec["found"], rec["done"], f.video_windows) == ("mixed", "fields-left", 0)
         assert rec["filter"] in (None, "setfield=prog")
-    # Thin letters: idet determines few of the frames, and those comb.
+    # Thin letters: idet determines few of the frames, and those comb. (The
+    # sides comb too in all that follows: they are not what tells.)
     thin = _w(("u" * 15 + "t" * 10) * 8)
-    thin = replace(thin, own=thin.single)
+    thin = replace(thin, own=thin.single, side_own=thin.single)
     f = judge_fields(mark, [thin] * 5, "25/1")
     assert (f.found, _plan(f, mark=mark).scan_done) == ("progressive", "fields-left")
     # Titles by half lines: every second frame combs, or a few in a row.
-    half = replace(VIDEO, own=_w("tttp" * 50).single)
+    half = replace(VIDEO, own=_w("tttp" * 50).single, side_own=VIDEO.single)
     assert judge_fields(mark, [half] * 5, "25/1").doubtful_windows == 5
     # As few in a film that stands still: its fields repeat as a 3:2 film's.
-    pulldown = replace(thin, repeated=("neither", "neither", "top", "neither", "bottom") * 40)
+    pulldown = replace(thin, repeated=PULLDOWN)
     assert judge_fields(mark, [pulldown] * 5, "25/1").found == "mixed"
-    # Its lines comb too: video, made over.
-    video = replace(VIDEO, own=VIDEO.single)
+    # Its lines comb too, and its sides': video, made over.
+    video = _sided("t" * 200)
     assert judge_fields(mark, [video] * 5, "25/1").found == "fields"
+
+
+@pytest.mark.parametrize("mark", ["progressive", ""])
+@pytest.mark.parametrize("sides", [
+    "u" * 200,                          # nothing to be seen there
+    "u" * 100 + "p" * 100,              # a picture that stands still
+    "u" * 100 + "p" * 82 + "t" * 18,    # the longest of the titles' lines
+    "b" * 200])                         # and combing the other way
+def test_titles_whose_own_lines_comb_are_no_video_by_their_sides(mark: str, sides: str) -> None:
+    f = judge_fields(mark, [_sided(sides)] * 5, "25/1")
+    plan = _plan(f, mark=mark)
+    rec = scan_record(plan)
+    assert (rec["found"], rec["done"], f.doubtful_windows) == ("mixed", "fields-left", 5)
+    # So are windows of a film beside them.
+    f = judge_fields(mark, [WHOLE] * 3 + [_sided(sides)] * 2, "25/1")
+    assert (f.left_combed, _plan(f, mark=mark).scan_done) == (True, "fields-left")
+    # Sides that comb in half as many frames as the middle bear it out.
+    assert judge_fields(mark, [_sided("t" * 100 + "u" * 100)] * 5, "25/1").doubtful_windows == 0
+
+
+@pytest.mark.parametrize("mark", ["tb", "progressive", ""])
+def test_video_whose_sides_stand_still_in_one_window_is_video(mark: str) -> None:
+    # The other windows, or the mark, say what it is: someone sits and talks.
+    f = judge_fields(mark, [_sided("t" * 200)] * 4 + [_sided("u" * 200)], "25/1")
+    assert (f.found, f.video_windows, _plan(f, mark=mark).scan_done) == (
+        "fields", 5, "deinterlaced-frame")
+    # The mark alone says it too.
+    f = judge_fields(mark, [_sided("u" * 200)] * 5, "25/1")
+    assert f.video_windows == (5 if mark == "tb" else 0)
 
 
 def test_titles_that_roll_in_a_source_marked_as_fields_are_not_deinterlaced_whole() -> None:
@@ -289,12 +326,15 @@ def test_a_count_that_was_not_made_is_left_out(tmp_path: Path,
     assert (v["why"], v["seen"]) == ("fields in the title", 320)
 
 
-def _mixed(plan: Plan, *readings: str) -> Plan:
+def _mixed(plan: Plan, *readings: str, side: str | None = None,
+           repeated: tuple[str, ...] = ()) -> Plan:
     """The plan with the verdict of a title read as `readings`: its frames,
-    those by their own lines alone, and a strip."""
+    those by their own lines alone, and a strip; its sides as its frames, or
+    as `side`."""
     raw, own, strip = ([WORDS[c] for c in r] for r in readings)
     return replace(plan, verification=verify_title(
-        plan, raw, ["neither"] * len(raw), None, raw, full=raw, strips=[strip], own=own))
+        plan, raw, list(repeated) or ["neither"] * len(raw), None, raw, full=raw, strips=[strip],
+        own=own, side_own=raw if side is None else [WORDS[c] for c in side]))
 
 
 def test_a_part_in_fields_is_made_again_whatever_the_sample_saw_in_a_strip() -> None:
@@ -310,8 +350,9 @@ def test_a_part_in_fields_is_made_again_whatever_the_sample_saw_in_a_strip() -> 
                             EncodeSettings(encoders=CPU_ENCODERS))
     rec = scan_record(remade)
     # Only the frames idet marks: fieldmatch marks every frame under a ticker.
-    assert (rec["found"], rec["done"], rec["filter"], rec["verified"]["sampleDone"]) == (
-        "mixed", "deinterlaced-frame", MARKED, "fields-left")
+    assert (rec["found"], rec["done"], rec["filter"], rec["verified"]["sampleDone"],
+            rec["verified"]["sampleFound"]) == (
+        "mixed", "deinterlaced-frame", MARKED, "fields-left", "mixed")
     # The ticker alone: left, said, and never borne out.
     for strip in ("t" * 1500, "p" * 1500):
         v = _mixed(plan, "p" * 1500, "p" * 1500, strip)
@@ -336,6 +377,91 @@ def test_what_is_doubtful_in_the_title_is_said_and_not_made_again() -> None:
     remade = worker._remade(v, _probe("mpeg2video", 720, 576, field_order="tb"), _item(SRC),
                             EncodeSettings(encoders=CPU_ENCODERS))
     assert (remade.scan_done, remade.fields.order) == ("deinterlaced-frame", "bff")
+
+
+def test_a_chunk_is_made_again_only_where_its_sides_comb() -> None:
+    plan = _plan(judge_fields("tb", [WHOLE] * 5))
+    whole, rolls = "p" * 1500, "p" * 1200 + "t" * 300
+    # Titles at the end whose frames' own lines comb: their sides do not.
+    for side in ("p" * 1200 + "u" * 300, "p" * 1200 + ("t" * 18 + "p" * 182) + "p" * 100, whole):
+        v = _mixed(plan, rolls, rolls, whole, side=side)
+        assert (v.remade_done, v.found_word, v.verification.why, v.verification.chunks_in_fields
+                ) == (None, "mixed", "woven frames in the title", 2), side
+    # One chunk of the two is enough.
+    v = _mixed(plan, rolls, rolls, whole, side="p" * 1200 + "t" * 200 + "u" * 100)
+    assert (v.remade_done, v.verification.why) == ("deinterlaced-frame", "fields in the title")
+
+
+def test_the_sides_are_read_by_their_own_lines(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    # idet calls one order at the sides in frame after frame, by chance: the
+    # frames' own lines there show them whole.
+    plan = _plan(judge_fields("tb", [WHOLE] * 5))
+    title = "p" * 1200 + "t" * 300
+    _print(tmp_path, title)
+    assert ff.read_verification(plan, tmp_path, None).remake is True
+    for suffix in (ff.IDET_OWN_SUFFIX, ff.IDET_FLIPPED_SUFFIX):
+        (tmp_path / (ff.VERIFY_FILES["side"] + suffix)).write_text(
+            (tmp_path / (ff.VERIFY_FILES["side"] + suffix)).read_text().replace(
+                "=tff", "=progressive"))
+    v = ff.read_verification(plan, tmp_path, None)
+    assert (v.remake, v.why, v.chunks_in_fields) == (False, "woven frames in the title", 2)
+    # Sides not read to the end are no proof of anything.
+    _print(tmp_path, title[:1400], ["side"])
+    v = ff.read_verification(plan, tmp_path, None)
+    assert (v.ok, v.complete, v.why) == (False, False, "1400 frames read of 1500 (side)")
+
+    # The sample reads them the same way.
+    combed = _fake_ffmpeg("tff", "tff", [])
+
+    def run(args, **kw):
+        done = combed(args, **kw)
+        for target in _printed(args):
+            if "/side.txt." in target:
+                Path(target).write_text(
+                    Path(target).read_text().replace("=undetermined", "=progressive"))
+        return done
+
+    probe = _probe("mpeg2video", 720, 576, field_order="")
+    monkeypatch.setattr(ff.subprocess, "run", combed)
+    assert ff.examine_fields(SRC, probe).video_windows == 5
+    monkeypatch.setattr(ff.subprocess, "run", run)
+    f = ff.examine_fields(SRC, probe)
+    assert (f.video_windows, f.doubtful_windows) == (0, 5)
+
+
+def test_a_chunk_that_repeats_fields_as_a_film_does_is_made_again() -> None:
+    # A film in 3:2 pulldown between the windows: few of its frames comb by
+    # their own lines, never five in a row, and its sides stand still.
+    plan = _plan(judge_fields("tb", [WHOLE] * 5))
+    title, still = "p" * 600 + "ptttt" * 40 + "p" * 700, "p" * 1500
+    own = "p" * 600 + "ptptt" * 40 + "p" * 700
+    neither = ("neither",)
+    repeated = neither * 600 + PULLDOWN + neither * 700
+    v = _mixed(plan, title, own, still, side=still, repeated=repeated)
+    assert (v.remade_done, v.verification.why) == ("deinterlaced-frame", "fields in the title")
+    assert _mixed(plan, title, own, still, side=still).remade_done is None
+
+
+def test_single_woven_frames_all_over_a_title_are_said() -> None:
+    # A film cut between two fields: one woven frame at each cut, no two of
+    # them in a row. More of them than the output of any other chain may hold.
+    plan = _plan(judge_fields("tb", [WHOLE] * 5))
+    whole = "p" * 1500
+    for every, order, found, ok in ((25, "t", "mixed", False), (100, "t", "mixed", False),
+                                    (300, "t", "mixed", False), (500, "t", "progressive", True)):
+        title = ("p" * (every - 1) + order) * (1500 // every) + "p" * (1500 % every)
+        v = _mixed(plan, title, title, whole)
+        assert (v.found_word, v.verification.ok, v.remade_done, v.verification.seen) == (
+            found, ok, None, 0), every
+        assert v.verification.combed_out == 1500 // every
+    # In both orders in turn.
+    title = ("p" * 24 + "t" + "p" * 24 + "b") * 30
+    assert _mixed(plan, title, title, whole).found_word == "mixed"
+    # Of a long title a share: 16 of 10,000 are what idet misreads.
+    for count, ok in ((16, True), (24, False)):
+        title = ("p" * 399 + "t") * count + "p" * (10_000 - 400 * count)
+        assert _mixed(plan, title, title, "p" * 10_000).verification.ok is ok
 
 
 def test_the_read_through_can_be_switched_off() -> None:
@@ -472,17 +598,23 @@ class Run:
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str,
                  verdicts: list[FieldsVerification], fails: tuple[int, ...] = (),
-                 ladder: str = "", read_through: bool = True) -> None:
+                 ladder: str = "", read_through: bool = True, older: tuple[str, ...] = ()) -> None:
         self.source = tmp_path / "clip.mkv"
         self.source.write_bytes(b"source")
         self.inbox, self.steps = tmp_path / "inbox", Steps()
+        for name in older:
+            self.inbox.mkdir(exist_ok=True)
+            (self.inbox / name).write_text("an older run's")
         self.encodes: list[Path] = []
+        self.besides: list[list[str]] = []
         verdicts = list(verdicts)
 
         def encode(args, outputs, **_kw):
             self.encodes.append(outputs[0].final)
-            # What the inbox holds while it is made.
-            self.beside = sorted(self.files)
+            # What the inbox holds while each is made.
+            self.beside = sorted(str(p.relative_to(self.inbox)) for p in self.inbox.rglob("*")
+                                 if p.is_file())
+            self.besides.append(self.beside)
             for out in outputs:
                 out.final.parent.mkdir(parents=True, exist_ok=True)
                 out.final.write_text(f"encode {len(self.encodes)}")
@@ -535,6 +667,18 @@ def test_a_title_made_again_takes_the_first_ones_place(tmp_path: Path,
     scan = run.contract["scan"]
     assert (scan["found"], scan["done"], scan["verified"]["sampleDone"]) == (
         "mixed", "deinterlaced-frame", "progressive")
+
+
+@pytest.mark.parametrize("codec", ["mpeg2video", "hevc"])
+def test_an_older_handoff_is_gone_before_the_first_encode(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str) -> None:
+    # A kill while it is made leaves nothing of the older run, whose source may
+    # have been another file.
+    older = ("prepared.mkv", "v2.mkv", "renditions.json")
+    run = Run(tmp_path, monkeypatch, codec, [REFUSED], older=older)
+    assert run.ok and run.besides == (
+        [[], ["first/prepared.mkv"]] if codec == "mpeg2video" else [[]])
+    assert sorted(p.name for p in run.inbox.iterdir()) == ["prepared.mkv", "renditions.json"]
 
 
 @pytest.mark.parametrize(("codec", "fails", "step", "files"), [
@@ -605,29 +749,52 @@ def test_a_package_that_cannot_be_moved_is_no_half_handoff(
         "fields in the title; made again for it, the encode failed")
 
 
+LADDER = ["prepared.mkv", "v1.mkv", "v2.mkv"]
+
+
 @pytest.mark.parametrize(("fails", "tried"), [
-    ("v1.mkv", ["v2.mkv", "v1.mkv"]), ("prepared.mkv", ["v2.mkv", "v1.mkv", "prepared.mkv"])])
-def test_a_ladder_is_moved_with_its_first_rung_last_or_not_at_all(
+    ("v2.mkv", ["v1.mkv", "v2.mkv"]),
+    ("the contract", ["v1.mkv", "v2.mkv", "the contract"]),
+    ("prepared.mkv", ["v1.mkv", "v2.mkv", "the contract", "prepared.mkv"]),
+    ("", ["v1.mkv", "v2.mkv", "the contract", "prepared.mkv"])])
+def test_the_first_rung_is_moved_last_after_the_contract_or_nothing_is(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str, tried: list[str]) -> None:
     made = tmp_path / worker.AGAIN_DIR
     made.mkdir()
     rungs = _plan(judge_fields("tb", [WHOLE] * 5)).rungs
     results = []
-    for name in ("prepared.mkv", "v1.mkv", "v2.mkv"):
+    for name in LADDER:
         (made / name).write_text("made")
         results.append(ff.RungResult(rung=rungs[0], path=made / name, size_bytes=4, width=720,
                                      height=576, decoder="cpu"))
     move, seen = Path.replace, []
 
+    def step(name: str) -> None:
+        # A kill here leaves no first rung without the contract beside it.
+        assert not (tmp_path / "prepared.mkv").exists()
+        assert (tmp_path / "renditions.json").exists() is (name == "prepared.mkv")
+        seen.append(name)
+        if name == fails:
+            raise (TranscodeError("the source changed") if name == "the contract"
+                   else OSError(errno.ENOSPC, "No space left on device"))
+
     def replace_(self: Path, target: Path) -> Path:
-        seen.append(self.name)
-        if self.name == fails:
-            raise OSError(errno.ENOSPC, "No space left on device")
+        step(self.name)
         return move(self, target)
 
+    def contract(placed: list) -> dict:
+        assert [r.path for r in placed] == [tmp_path / name for name in LADDER]
+        step("the contract")
+        return {"version": 1}
+
     monkeypatch.setattr(Path, "replace", replace_)
-    with pytest.raises(OSError):
-        worker._placed(results, tmp_path)
+    if not fails:
+        worker._placed(results, tmp_path, contract)
+        assert seen == tried
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*LADDER, "renditions.json"])
+        return
+    with pytest.raises((OSError, TranscodeError)):
+        worker._placed(results, tmp_path, contract)
     assert seen == tried
     assert [p.name for p in tmp_path.iterdir()] == [worker.AGAIN_DIR]
 

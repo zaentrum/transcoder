@@ -9,8 +9,9 @@ and `{PACKAGES_ROOT}/_inbox/{itemId}/` on the legacy one:
                      captions as SubRip (legacy name, so an older packager
                      still finds it)
     v1.mkv, v2.mkv   lower rungs, video only
-    renditions.json  this manifest, written LAST (atomic rename) — its
-                     presence means every file it lists is complete
+    renditions.json  this manifest (atomic rename), written after the lower
+                     rungs and before prepared.mkv, which comes LAST: with
+                     every file it lists there, the handoff is complete
 
 A rung with `"file": null` is a stream copy of the item's original
 source; the packager reads `item.path` for it. A copy with a file of its
@@ -116,24 +117,26 @@ them):
     after fieldmatch. The strips over the picture's height are read too, and
     have no count here.
   * `verified`: what the read-through of the whole title found, null where
-    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands; `why`: the reason it does
-    not; `sampleDone`, `sampleFound`: the sample's `done` and `found`. `ok`
-    false beside a `done`: the title was made again with the chain `done`
-    names (its `verified` is the first encode's, which refused it), or left
-    as it was made (not read to the end, or found "mixed" or "unexamined"
-    without another chain, or the second encode failed).
+    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands;
+    `why`: the reason it does not; `sampleDone`, `sampleFound`: `done` and
+    `found` as the sample alone said them ("mixed" for fields it left as they
+    are, "progressive" for whole frames, which `found` says only of a title
+    read whole). `ok` false beside a `done`: the title was made again with the
+    chain `done` names (its `verified` is the first encode's, which refused
+    it), or left as it was made (not read to the end, or found "mixed" or
+    "unexamined" without another chain, or the second encode failed).
 
     Read are two streams, frame by frame, by idet in the encode's own run (a
     copy: in a run of its own): the source's video as decoded, and the output,
     which is the frames the `filter` chain hands to the encoder, before they
-    are scaled and encoded; for a sample of whole frames ("progressive",
-    "none", and "fields-left" beside a `sampleFound` "progressive") and a copy
-    the output is the source. The encoded file is not decoded, its packets are
-    counted. Of each frame the middle is read (FIELDS_CROP), for a sample of
-    whole frames the whole frame and the strips over its height
-    (FIELDS_STRIPS) too, each by itself. "Combed" is a frame idet calls TFF or BFF, unless its
-    own lines show it whole (ffmpeg.whole_by_own_lines; of a strip they are
-    not asked). A chunk is
+    are scaled and encoded; for a sample of whole frames (`sampleDone`
+    "progressive", "none" or "fields-left") and a copy the output is the
+    source. The encoded file is not decoded, its packets are counted. Of each
+    frame the middle is read (FIELDS_CROP), for a sample of whole frames the
+    strips at its sides (FIELDS_SIDES), the whole frame and the strips over its
+    height (FIELDS_STRIPS) too, each by itself. "Combed" is a frame idet calls
+    TFF or BFF, unless its own lines show it whole (ffmpeg.whole_by_own_lines;
+    of a strip over the height they are not asked). A chunk is
     FIELDS_WINDOW_FRAMES (200) source frames in a row, the last one shorter.
     decision.verify_title judges the counts, by the limits named here;
     nothing after the transcoder needs to judge them again. A count that was
@@ -144,7 +147,8 @@ them):
         determines, and 10, are combed, in the source or after fieldmatch; one
         refuses a sample of whole frames: found "mixed", and made again where
         the combing is sure (the frames' own lines comb in 5 in a row or
-        more, or fields repeat as in a 3:2 film: decision.OWN_FIELDS_RUN).
+        more, and the strips at the sides with them, or fields repeat as in a
+        3:2 film: decision.OWN_FIELDS_RUN).
       * `otherOrder`: chunks in fields whose combed source frames are to 80 %
         or more of the order opposite to `order`; one refuses
         "deinterlaced-field".
@@ -157,10 +161,10 @@ them):
         row, or combed in both orders); one refuses "inverse-telecine". For
         any other word fieldmatch is not read: then `chunksInFields` again.
       * `combedOut`: combed frames of the output; over 0.2 % of those idet
-        determines, and over 2, refuse every word but a sample's of whole
-        frames, which `seen` judges.
+        determines, and over 2, refuse every word (a sample of whole frames:
+        found "mixed", nothing made again).
       * `combedOutRun`: the most combed frames of the output in a row; 2
-        refuse the same words.
+        refuse every word but a sample's of whole frames, which `seen` judges.
       * `droppedDistinct`: frames decimate dropped that were no near-duplicate
         of the one before; one refuses "inverse-telecine". 0 where nothing is
         decimated, as the next is.
@@ -257,7 +261,7 @@ def _verified(plan: Plan) -> dict[str, Any] | None:
               "combedOutRun": v.combed_out_run, "droppedDistinct": v.dropped_distinct,
               "uncertainCycles": v.uncertain_cycles, "seen": v.seen, "blindRun": v.blind_run}
     return {"ok": v.ok, "why": v.why or None, "sampleDone": v.sample_done or plan.sample_done,
-            "sampleFound": v.sample_found or plan.fields.found.replace("_", "-"),
+            "sampleFound": v.sample_found or plan.sample_found,
             **{name: count for name, count in counts.items() if count is not None},
             "complete": v.complete and not v.undecoded}
 

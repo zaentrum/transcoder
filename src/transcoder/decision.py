@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -247,12 +248,19 @@ STRIP_FIELDS_SHARE = 0.5
 # Titles that roll by whole or half lines a frame comb as video does, by one
 # order from first to last or by their own lines too, there in every second
 # frame; thin letters leave idet undetermined in most of them and comb in the
-# rest. A window that combs is in fields only where this share of its frames is
-# determined, and their own lines comb this many frames in a row one way
-# (FieldsWindow.own), or where it repeats fields as a 3:2 pulldown does; else it
-# is doubtful, and nothing is made over for it.
+# rest. And letters of some sizes comb by their own lines in every frame, as
+# video does (198 of 200): but they stand in the middle, and the strips at its
+# sides comb with them in few frames or none, by their own lines (17 of 200 at
+# the most), where video fills the picture (200 of 200). A window that combs is
+# in fields only where this share of its frames is determined, their own lines
+# comb this many frames in a row one way (FieldsWindow.own), and its sides comb
+# the same way, by theirs (FieldsWindow.side_own), in this share as many frames
+# as it does; or where it repeats fields as a 3:2 pulldown does. Else it is
+# doubtful, and nothing is made over for it: sides that show nothing (black
+# bars wider than they are) prove no fields.
 OWN_MIN_DETERMINED = 0.5
 OWN_FIELDS_RUN = 5
+SIDE_MIN_OF_MIDDLE = 0.5
 FIELDS_MAX_HEIGHT = 1088
 FIELDMATCH_MAX_BITS = 8
 FIELDS_MIN_DETERMINED = 50
@@ -1250,6 +1258,8 @@ class FieldsWindow:
     # `single` with every frame whole that its own lines show whole, however
     # long idet calls it and its neighbours one order (None: not read).
     own: tuple[str, ...] | None = None
+    # The same of `side`.
+    side_own: tuple[str, ...] = ()
 
 
 def _blocks(single: tuple[str, ...], repeated: tuple[str, ...]) -> tuple[int, int, int]:
@@ -1402,7 +1412,8 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
                  full: list[str] | None = None, black: list[bool] | None = None,
                  mafd: list[float] | None = None,
                  strips: Sequence[list[str]] = (),
-                 own: list[str] | None = None) -> FieldsVerification:
+                 own: list[str] | None = None,
+                 side_own: Sequence[str] = ()) -> FieldsVerification:
     """Whether the whole title bears out the sample's word (plan.sample_done),
     from idet's verdicts of every frame: as the frames are (`raw`,
     `repeated`), after fieldmatch (`matched`, for a film's chain) and of the
@@ -1414,10 +1425,12 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
     frame and of the strips over its height.
 
       * whole frames by the sample (Plan.says_whole: progressive, none,
-        fields-left): nothing seen anywhere, no chunk in fields, no stretch
-        idet could not see. Made again only for a chunk in fields by its
-        frames' own lines too (`own`: FieldsWindow.own); anything less is
-        said and left as it is;
+        fields-left): nothing seen anywhere, no chunk in fields, no more
+        combed frames than VERIFY_MAX_COMBED_OUT, however far apart (a film
+        cut between two fields), no stretch idet could not see. Made again
+        only for a chunk in fields by its frames' own lines too, and by those
+        of the strips at its sides (`own`, `side_own`: FieldsWindow); anything
+        less is said and left as it is;
       * deinterlaced-field: every chunk in fields combs in the order taken,
         and nowhere VERIFY_MAX_FIELDS_RUN frames in a row in the other, nor
         film among it (_film_in_video: shown twice, each of its frames made
@@ -1434,7 +1447,7 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
         holds no combed frames beyond VERIFY_MAX_COMBED_OUT of them, never
         VERIFY_MAX_COMBED_RUN in a row."""
     word, f = plan.sample_done, plan.fields
-    said = dict(sample_done=word, sample_found=f.found.replace("_", "-"))
+    said = dict(sample_done=word, sample_found=plan.sample_found)
     if not raw:
         return FieldsVerification(ok=False, why="the title was not read", complete=False,
                                   **said)
@@ -1442,13 +1455,14 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
     chunks = [tuple(raw[i:i + size]) for i in range(0, len(raw), size)]
     m_chunks = ([tuple(matched[i:i + size]) for i in range(0, len(matched), size)]
                 if matched is not None else [() for _ in chunks])
-    # Of whole frames, the chunks their own lines show in fields too.
+    # Of whole frames, the chunks their own lines and sides show in fields too.
     whole, sure = plan.says_whole, 0
     in_fields = other = unsure = 0
     for n, c in enumerate(chunks):
         at = slice(n * size, (n + 1) * size)
         kind = _window_kind(c, m_chunks[n] if n < len(m_chunks) else (), tuple(repeated[at]),
-                            own=tuple(own[at]) if whole and own else None)
+                            own=tuple(own[at]) if whole and own else None,
+                            side_own=tuple(side_own[at]))
         if kind in ("whole", "blind"):
             continue
         in_fields += 1
@@ -1464,6 +1478,8 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
     repeats = sum(v in ("top", "bottom") for v in repeated)
     combed_out = sum(v in COMBED for v in out) if out else 0
     run_out = _longest_run(tuple(out)) if out else 0
+    out_det = sum(v != "undetermined" for v in out) if out else 0
+    too_many_combed = combed_out > max(VERIFY_MAX_COMBED_FRAMES, VERIFY_MAX_COMBED_OUT * out_det)
     decimated = plan.made_progressive == "inverse_telecine"
     # Nothing is dropped of a title that is not decimated: none, counted.
     distinct = (0 if not decimated else max(0, kept - len(out))
@@ -1485,22 +1501,20 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
         facts.update(seen=seen, blind_run=blind)
         # The output is the source: made again only for a part of it in
         # fields. Everything less, or less sure, is said: a run of a few
-        # frames, titles that roll, a part of the picture (a ticker), a
-        # stretch idet could not see. The package stands as made, woven as
-        # the source was: no worse than weaving, and no whole frame touched.
+        # frames, one woven frame at each cut, titles that roll, a part of the
+        # picture (a ticker), a stretch idet could not see. The package stands
+        # as made, woven as the source was: no worse than weaving, and no
+        # whole frame touched.
         if sure:
             return FieldsVerification(ok=False, why="fields in the title", found="mixed", **facts)
-        if seen or in_fields or f.left_combed:
+        if seen or in_fields or f.left_combed or too_many_combed:
             return FieldsVerification(ok=False, why="woven frames in the title", remake=False,
                                       found="mixed", **facts)
         if blind >= VERIFY_BLIND_RUN:
             return FieldsVerification(ok=False, why="a stretch idet could not see",
                                       remake=False, found=FOUND_UNEXAMINED, **facts)
         return FieldsVerification(ok=True, **facts)
-    out_det = sum(v != "undetermined" for v in out) if out else 0
-    if out is not None and (combed_out > max(VERIFY_MAX_COMBED_FRAMES,
-                                             VERIFY_MAX_COMBED_OUT * out_det)
-                            or run_out >= VERIFY_MAX_COMBED_RUN):
+    if out is not None and (too_many_combed or run_out >= VERIFY_MAX_COMBED_RUN):
         # Deinterlaced throughout already: the field-matched chain, which
         # leaves whole what it takes for whole, would leave more.
         return FieldsVerification(ok=False, why="the output is combed",
@@ -1641,10 +1655,17 @@ def judge_fields(mark: str, windows: list[FieldsWindow], frame_rate: str = "") -
         a, b, c = _blocks(w.single, w.repeated)
         on, off, blind = on + a, off + b, blind + c
     marked_fields = mark in INTERLACED_FIELD_ORDERS
-    kinds = {"film": 0, "video": 0, "whole": 0, "unsure": 0, "detail": 0, "doubtful": 0}
-    for w, m in zip(windows, matched, strict=True):
-        if (kind := _window_kind(w.single, m, w.repeated, w.side, w.own)) != "blind":
-            kinds[kind] += 1
+
+    def judged(by_sides: bool) -> Counter[str]:
+        return Counter(_window_kind(w.single, m, w.repeated, w.side, w.own,
+                                    w.side_own if by_sides else None)
+                       for w, m in zip(windows, matched, strict=True))
+
+    kinds = judged(True)
+    if marked_fields or kinds["film"] or kinds["video"]:
+        # Its mark, or another window, says fields: a window whose sides stand
+        # still is one of them.
+        kinds = judged(False)
     facts = dict(mark=mark, order=order, order_by=order_by, order_seen=seen == order,
                  frames=frames, tff=tff, bff=bff, progressive=prog, undetermined=und,
                  repeated_top=repeated.count("top"), repeated_bottom=repeated.count("bottom"),
@@ -1740,14 +1761,16 @@ def _sides_seen(side: Sequence[str]) -> bool:
 
 def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
                  repeated: tuple[str, ...] = (), side: tuple[str, ...] = (),
-                 own: tuple[str, ...] | None = None) -> str:
+                 own: tuple[str, ...] | None = None,
+                 side_own: tuple[str, ...] | None = None) -> str:
     """One window (or one chunk of a whole title) of idet's verdicts as the
     frames are, after fieldmatch, its repeated fields and the strips at its
     sides (FieldsWindow): "blind" (too few determined), "whole" (fewer combed
     frames than FIELDS_MIN_SHARE of the determined and FIELDS_MIN_FRAMES, and
     after fieldmatch too), "detail" (combed in both orders), "doubtful" (one
-    order throughout, and yet each frame's own lines, `own`, show it whole:
-    titles rolling over a still are that, and a slow video coded low), "film"
+    order throughout, and yet each frame's own lines, `own`, show it whole, or,
+    where they are asked, those of the strips at its sides, `side_own`, do not
+    comb with it: titles that roll are that, and a slow video coded low), "film"
     (fieldmatch leaves at most FILM_MAX_RESIDUE combed, never
     FILM_MAX_RESIDUE_RUN in a row), "video" (every sign of it at once:
     VIDEO_MIN_COMBED of all its frames combed, VIDEO_MIN_RESIDUE left so by
@@ -1770,12 +1793,15 @@ def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
         return "whole" if w_either <= FIELDS_MIN_SHARE * w_det or w_either < 2 else "blind"
     if max(w_tff, w_bff) < FIELDS_MIN_ORDER_SHARE * w_either:
         return "detail"
-    if own is not None and (
-            sum(v in COMBED for v in own) < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det)
-            or not (_repeats_fields(repeated)
-                    or (w_det >= OWN_MIN_DETERMINED * len(single)
-                        and max(_longest_run_of(own, o) for o in COMBED) >= OWN_FIELDS_RUN))):
-        return "doubtful"
+    if own is not None:
+        by_sides = side_own is None or (
+            side_own.count("tff" if w_tff > w_bff else "bff") >= SIDE_MIN_OF_MIDDLE * w_either)
+        sure = _repeats_fields(repeated) or (
+            w_det >= OWN_MIN_DETERMINED * len(single) and by_sides
+            and max(_longest_run_of(own, o) for o in COMBED) >= OWN_FIELDS_RUN)
+        own_combed = sum(v in COMBED for v in own)
+        if not sure or own_combed < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det):
+            return "doubtful"
     if not matched:
         return "unsure"
     residue = m_combed / m_det
@@ -1995,7 +2021,12 @@ class Plan:
             return v.found
         if f.found == "progressive" and (v is None or not (v.ok and v.frames and v.complete)):
             return FOUND_UNEXAMINED
-        return f.found.replace("_", "-")
+        return self.sample_found
+
+    @property
+    def sample_found(self) -> str:
+        """found_word as the sample alone says it."""
+        return "mixed" if self.fields.left_combed else self.fields.found.replace("_", "-")
 
     @property
     def sample_done(self) -> str:

@@ -395,7 +395,7 @@ def test_a_copys_read_through_counts_the_video_not_the_audio(tmp_path):
                            fields=judge_fields("tb", [WHOLE] * 5))
     line = ("lavfi.idet.single.current_frame=progressive\n"
             "lavfi.idet.repeated.current_frame=neither\n")
-    for kind in ("raw", "full", *ff.FIELDS_STRIPS):
+    for kind in ("raw", "side", "full", *ff.FIELDS_STRIPS):
         for suffix in ("", IDET_OWN_SUFFIX, IDET_FLIPPED_SUFFIX):
             (tmp_path / (VERIFY_FILES[kind] + suffix)).write_text(f"frame:0\n{line}" * 500)
     v = read_verification(plan, tmp_path, None)
@@ -404,7 +404,7 @@ def test_a_copys_read_through_counts_the_video_not_the_audio(tmp_path):
     assert read_verification(plan, tmp_path, None).why == "440 of 500 frames read through"
 
 
-def _print(tmp_path, single, kinds=("raw", "full", *ff.FIELDS_STRIPS)):
+def _print(tmp_path, single, kinds=("raw", "side", "full", *ff.FIELDS_STRIPS)):
     """The files idet's readings `kinds` leave where it read every frame of
     each as `single`."""
     repeated = "lavfi.idet.repeated.current_frame=neither\n"

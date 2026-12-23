@@ -35,8 +35,8 @@ Responsibilities:
 The atomic-rename pattern matters: every output is written to
 `<name>.partial` first and `os.replace`d into place only after ffmpeg
 exits 0. The packager's worker treats the existence of `prepared.mkv`
-(and of `renditions.json`, written last by the worker) as proof of a
-complete handoff.
+as proof of a complete handoff: the worker puts it into the inbox last,
+after the lower rungs and `renditions.json`.
 """
 
 from __future__ import annotations
@@ -1638,20 +1638,19 @@ def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
     result = subprocess.run(args, capture_output=True, text=True, errors="replace",
                             timeout=FIELDS_WINDOW_TIMEOUT, stdin=subprocess.DEVNULL)
 
-    def said(kind: str, order_run: int = ORDER_RUN) -> tuple[str, ...]:
-        return tuple(_idet_lines(files[kind], order_run, frames)[0])
-
     single, repeated, own = map(tuple, _source_lines(files["raw"], frames))
+    side, _, side_own = map(tuple, _source_lines(files["side"], frames))
     why = None
     if result.returncode != 0:
         why = f"exit {result.returncode}: {(result.stderr or '').strip()[-300:]}"
     elif not single:
         why = "no frame read"
     return FieldsWindow(single, repeated,
-                        {o: said(o, ORDER_RUN_MADE) for o in ("tff", "bff")},
-                        failed=result.returncode != 0, side=said("side"),
+                        {o: tuple(_idet_lines(files[o], ORDER_RUN_MADE, frames)[0])
+                         for o in ("tff", "bff")},
+                        failed=result.returncode != 0, side=side,
                         strips=tuple(tuple(_idet_print(files[k])[0][:frames])
-                                     for k in FIELDS_STRIPS), own=own), why
+                                     for k in FIELDS_STRIPS), own=own, side_own=side_own), why
 
 
 # HEVC coded as field pictures, as its parameter sets say it (the VUI's
@@ -1702,7 +1701,7 @@ def hevc_field_pictures(path: Path, vin: str) -> bool | None:
 
 # The files the whole-title verification's idet branches print to, in the
 # directory a run names (build_encode_command's `verify_dir`, verify_copy).
-VERIFY_FILES = {"raw": "raw.txt", "matched": "matched.txt", "out": "out.txt",
+VERIFY_FILES = {"raw": "raw.txt", "side": "side.txt", "matched": "matched.txt", "out": "out.txt",
                 "kept": "kept.txt", "full": "full.txt", "mafd": "mafd.txt",
                 **{k: f"{k}.txt" for k in FIELDS_STRIPS}}
 # The whole frame, read through for what is found (decision.verify_title): the
@@ -1761,9 +1760,10 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
     -filter_complex each: idet runs on one thread, and so does a filter graph,
     but graphs run beside each other. In the encode's own graph they would be
     what a quick encoder waits for. "raw" is the middle of the picture
-    (FIELDS_CROP); of `whole` frames all of it is read too, "full" the frame
-    in one (FULL_FRAME_CHECK) and the strips over its height (_strips_graph).
-    Each ends in an output label [vck_<kind>].
+    (FIELDS_CROP); of `whole` frames the strips at its sides are read with it
+    ("side": FIELDS_SIDES), and all of the picture, "full" the frame in one
+    (FULL_FRAME_CHECK) and the strips over its height (_strips_graph). Each
+    ends in an output label [vck_<kind>].
 
     `cuda`: the frames are NVDEC's, in GPU memory. A copy of each comes down
     for idet, in the planar layout the CPU's decoders give."""
@@ -1771,10 +1771,16 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
     if cuda:
         fmt = CUDA_FRAME_FORMATS[plan.source.bit_depth]
         down = f"hwdownload,format={fmt},format={PLANAR_FORMATS[fmt]},"
-    graphs = [f"[{vin}]{down}{crop},{idet_reading(verify_dir / VERIFY_FILES[kind])}[vck_{kind}]"
-              for kind, crop in (("raw", FIELDS_CROP), ("full", FULL_FRAME_CHECK))
-              if whole or kind == "raw"]
-    return graphs + ([_strips_graph(f"[{vin}]{down}", verify_dir, "[vck_{}]")] if whole else [])
+
+    def reading(kind: str) -> str:
+        return f"{idet_reading(verify_dir / VERIFY_FILES[kind])}[vck_{kind}]"
+
+    if not whole:
+        return [f"[{vin}]{down}{FIELDS_CROP},{reading('raw')}"]
+    return [f"[{vin}]{down}{FIELDS_CROP},split=2[mid][side];[mid]{reading('raw')};"
+            f"[side]{FIELDS_SIDES},{reading('side')}",
+            f"[{vin}]{down}{FULL_FRAME_CHECK},{reading('full')}",
+            _strips_graph(f"[{vin}]{down}", verify_dir, "[vck_{}]")]
 
 
 def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
@@ -1995,7 +2001,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     write is short, so it counts. `failed`: what the run said of a picture its
     decoder could not read whole (decode_error), "" for nothing: the word does
     not stand then, whatever the frames that were read say."""
-    said = dict(sample_done=plan.sample_done, sample_found=plan.fields.found.replace("_", "-"))
+    said = dict(sample_done=plan.sample_done, sample_found=plan.sample_found)
     raw, repeated, own = _source_lines(verify_dir / VERIFY_FILES["raw"])
     if not raw:
         return FieldsVerification(ok=False, why="the title was not read through", complete=False,
@@ -2018,11 +2024,14 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
                                       why=f"{len(raw)} of {expected} frames read through",
                                       **said)
     full = black = mafd = strips = None
+    side: list[str] = []
     if plan.says_whole:
         # Whole frames are said of all of the picture (_source_readings).
         full, black = _full_lines(verify_dir / VERIFY_FILES["full"])
+        side = _source_lines(verify_dir / VERIFY_FILES["side"])[2]
         strips = [_idet_print(verify_dir / VERIFY_FILES[k])[0] for k in FIELDS_STRIPS]
-        for name, read in zip(("whole", *FIELDS_STRIPS), (full, *strips), strict=True):
+        for name, read in zip(("whole", "side", *FIELDS_STRIPS), (full, side, *strips),
+                              strict=True):
             if len(read) != len(raw):
                 return FieldsVerification(ok=False, frames=len(raw), complete=False,
                                           why=f"{len(read)} frames read of {len(raw)} ({name})",
@@ -2048,7 +2057,8 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
             kept = _count_printed(verify_dir / VERIFY_FILES["kept"])
         if (verify_dir / VERIFY_FILES["mafd"]).exists():
             mafd = _mafd_lines(verify_dir / VERIFY_FILES["mafd"])
-    v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips or (), own)
+    v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips or (), own,
+                     side)
     if not failed:
         return v
     if v.ok:
@@ -2118,12 +2128,12 @@ def verify_copy(path: Path, video_index: int | None, verify_dir: Path,
     except TranscodeError as e:
         return FieldsVerification(ok=False, why=str(e)[:300], complete=False,
                                   sample_done=plan.sample_done,
-                                  sample_found=plan.fields.found.replace("_", "-"))
+                                  sample_found=plan.sample_found)
     if stalled or result.returncode != 0:
         why = "stood still" if stalled else f"exit {result.returncode}"
         return FieldsVerification(ok=False, why=f"the read-through {why}", complete=False,
                                   sample_done=plan.sample_done,
-                                  sample_found=plan.fields.found.replace("_", "-"))
+                                  sample_found=plan.sample_found)
     return read_verification(plan, verify_dir, None, path, video_index,
                              decode_error(result.stderr))
 
