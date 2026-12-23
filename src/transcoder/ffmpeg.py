@@ -77,6 +77,8 @@ from .decision import (
     INTERLACED_FIELD_ORDERS,
     NO_VULKAN,
     NVENC_ENCODERS,
+    ROLL_LINES,
+    ROLL_MAX_LEFT,
     Caps,
     Encoders,
     Fields,
@@ -1458,6 +1460,19 @@ FIELDS_STRIPS = {
     **{f"strip{at:02d}": f"crop=w=iw:h={_STRIP}:x=0:y=trunc(ih*{at / 100:g}/4)*4,copy"
        for at in range(0, _LAST_STRIP, round(100 * FIELDS_STRIP_STEP))},
     f"strip{_LAST_STRIP}": f"crop=w=iw:h={_STRIP}:x=0:y=trunc(ih/4)*4-{_STRIP},copy"}
+# Each frame beside the one before it, of that middle: the two as they are, and
+# one of them moved by ROLL_LINES up or down, by the line each is cut from (of
+# the frame, of the one before it). Whole lines of the picture's own size:
+# nothing is made anew, so titles that roll by as many leave nothing (_rolled).
+ROLL_CUTS = {"still": (0, 0), "up": (0, ROLL_LINES), "down": (ROLL_LINES, 0)}
+# What psnr reads them in: any picture of brightness and colour as it is (2 lines
+# are whole ones of 4:2:0's colour too), another (RGB, grey) made one. Not grey:
+# ffmpeg stretches the brightness for it.
+ROLL_FORMATS = "|".join(f"yuv{c}p{deep}" for deep in ("", "10le", "12le")
+                        for c in ("420", "422", "444"))
+# The mean square of what is between the two, as psnr reads it.
+ROLL_KEY = "lavfi.psnr.mse.y"
+_ROLL_SAID = re.compile(rf"^{re.escape(ROLL_KEY)}=(\d+(?:\.\d+)?)\s*$")
 _IDET_KEY = re.compile(r"^lavfi\.idet\.(single|repeated)\.current_frame=(\w+)\s*$")
 
 
@@ -1569,6 +1584,35 @@ def _strips_graph(source: str, folder: Path, label: str) -> str:
                 f"{label.format(k)}" for k, crop in FIELDS_STRIPS.items()))
 
 
+def _roll_graph(source: str, folder: Path, label: str) -> str:
+    """What _rolled reads of `source` (as _strips_graph has it), the middle of
+    the picture: each frame beside the one before it (ROLL_CUTS), at the depth
+    it has (ROLL_FORMATS). The frames are numbered, those before by one more, so a
+    pair is two that follow each other however the source spaces them."""
+    n = len(ROLL_CUTS)
+    return (f"{source}format={ROLL_FORMATS},settb=1/25,split=2[rnow][rwas];"
+            f"[rnow]setpts=N,split={n}{''.join(f'[n{k}]' for k in ROLL_CUTS)};"
+            f"[rwas]setpts=N+1,split={n}{''.join(f'[w{k}]' for k in ROLL_CUTS)}" + "".join(
+                f";[n{k}]crop=iw:ih-{ROLL_LINES}:0:{now}[c{k}]"
+                f";[w{k}]crop=iw:ih-{ROLL_LINES}:0:{was}[b{k}]"
+                f";[c{k}][b{k}]psnr=shortest=1,"
+                f"metadata=mode=print:key={ROLL_KEY}:file={folder / VERIFY_FILES[k]}"
+                f"{label.format(k)}" for k, (now, was) in ROLL_CUTS.items()))
+
+
+def _rolled(folder: Path) -> list[bool]:
+    """Whether each frame is the one before it moved by ROLL_LINES
+    (decision.ROLL_MAX_LEFT), from _roll_graph's prints; the first, which has
+    none before it, is not."""
+    def left(kind: str) -> list[float]:
+        said = map(_ROLL_SAID.match, _print_lines(folder / VERIFY_FILES[kind]))
+        return [float(m.group(1)) for m in said if m]
+
+    rolled = [min(up, down) < ROLL_MAX_LEFT * still for still, up, down in
+              zip(*map(left, ROLL_CUTS), strict=False)]
+    return [False, *rolled]
+
+
 def _idet_print(path: Path) -> tuple[list[str], list[str]]:
     """The single-frame and repeated-field verdicts in a metadata print."""
     single: list[str] = []
@@ -1600,7 +1644,8 @@ def _idet_window(path: Path, vin: str, start: float | None,
     seconds (None: the file's start; read from the keyframe before it, as
     input seeking does), of the middle of the picture (FIELDS_CROP): as they
     are, after fieldmatch in either field order, and of the strips at its
-    sides (FIELDS_SIDES); and of the strips over all of it
+    sides (FIELDS_SIDES); whether each is the one before it moved (_rolled);
+    and what idet says of the strips over all of the picture
     (FIELDS_STRIPS), in one decode on the CPU. And why the read stopped
     short (None when ffmpeg exited 0 and read a frame). A run that timed out,
     could not start (no room for its prints) or exited non-zero is a failed
@@ -1620,13 +1665,14 @@ def _idet_window(path: Path, vin: str, start: float | None,
 def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
                  frames: int) -> tuple[FieldsWindow, str | None]:
     """_idet_window, its prints in `tmp`."""
-    kinds = ("raw", "tff", "bff", "side", *FIELDS_STRIPS)
+    kinds = ("raw", "tff", "bff", "side", *ROLL_CUTS, *FIELDS_STRIPS)
     files = {k: tmp / f"{k}.txt" for k in kinds}
-    graph = (f"[{vin}]{FIELDS_CROP},split=4[raw][tff][bff][side];"
+    graph = (f"[{vin}]{FIELDS_CROP},split=5[raw][tff][bff][side][roll];"
              f"[raw]{idet_reading(files['raw'])}[oraw];"
              + "".join(f"[{o}]{FIELDMATCH_FILTER.format(order=o)},"
                        f"{idet_reading(files[o])}[o{o}];" for o in ("tff", "bff"))
-             + f"[side]{FIELDS_SIDES},{idet_reading(files['side'])}[oside]")
+             + f"[side]{FIELDS_SIDES},{idet_reading(files['side'])}[oside];"
+             + _roll_graph("[roll]", tmp, "[o{}]"))
     args = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
     if start:
         args += ["-ss", f"{start:.3f}"]
@@ -1650,7 +1696,8 @@ def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
                          for o in ("tff", "bff")},
                         failed=result.returncode != 0, side=side,
                         strips=tuple(tuple(_idet_print(files[k])[0][:frames])
-                                     for k in FIELDS_STRIPS), own=own, side_own=side_own), why
+                                     for k in FIELDS_STRIPS), own=own, side_own=side_own,
+                        rolled=tuple(_rolled(tmp))), why
 
 
 # HEVC coded as field pictures, as its parameter sets say it (the VUI's
@@ -1703,7 +1750,7 @@ def hevc_field_pictures(path: Path, vin: str) -> bool | None:
 # directory a run names (build_encode_command's `verify_dir`, verify_copy).
 VERIFY_FILES = {"raw": "raw.txt", "side": "side.txt", "matched": "matched.txt", "out": "out.txt",
                 "kept": "kept.txt", "full": "full.txt", "mafd": "mafd.txt",
-                **{k: f"{k}.txt" for k in FIELDS_STRIPS}}
+                **{k: f"{k}.txt" for k in (*ROLL_CUTS, *FIELDS_STRIPS)}}
 # The whole frame, read through for what is found (decision.verify_title): the
 # margins FIELDS_CROP leaves out, and which frames are black (blackframe), which
 # hide nothing. It shows a small thing in fields only where little else moves:
@@ -1761,7 +1808,8 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
     but graphs run beside each other. In the encode's own graph they would be
     what a quick encoder waits for. "raw" is the middle of the picture
     (FIELDS_CROP); of `whole` frames the strips at its sides are read with it
-    ("side": FIELDS_SIDES), and all of the picture, "full" the frame in one
+    ("side": FIELDS_SIDES), the middle of each beside that of the one before
+    it (_roll_graph), and all of the picture, "full" the frame in one
     (FULL_FRAME_CHECK) and the strips over its height (_strips_graph). Each
     ends in an output label [vck_<kind>].
 
@@ -1779,6 +1827,7 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
         return [f"[{vin}]{down}{FIELDS_CROP},{reading('raw')}"]
     return [f"[{vin}]{down}{FIELDS_CROP},split=2[mid][side];[mid]{reading('raw')};"
             f"[side]{FIELDS_SIDES},{reading('side')}",
+            _roll_graph(f"[{vin}]{down}{FIELDS_CROP},", verify_dir, "[vck_{}]"),
             f"[{vin}]{down}{FULL_FRAME_CHECK},{reading('full')}",
             _strips_graph(f"[{vin}]{down}", verify_dir, "[vck_{}]")]
 
@@ -2025,13 +2074,15 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
                                       **said)
     full = black = mafd = strips = None
     side: list[str] = []
+    rolled: list[bool] = []
     if plan.says_whole:
         # Whole frames are said of all of the picture (_source_readings).
         full, black = _full_lines(verify_dir / VERIFY_FILES["full"])
         side = _source_lines(verify_dir / VERIFY_FILES["side"])[2]
         strips = [_idet_print(verify_dir / VERIFY_FILES[k])[0] for k in FIELDS_STRIPS]
-        for name, read in zip(("whole", "side", *FIELDS_STRIPS), (full, side, *strips),
-                              strict=True):
+        rolled = _rolled(verify_dir)
+        for name, read in zip(("whole", "side", "roll", *FIELDS_STRIPS),
+                              (full, side, rolled, *strips), strict=True):
             if len(read) != len(raw):
                 return FieldsVerification(ok=False, frames=len(raw), complete=False,
                                           why=f"{len(read)} frames read of {len(raw)} ({name})",
@@ -2058,7 +2109,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
         if (verify_dir / VERIFY_FILES["mafd"]).exists():
             mafd = _mafd_lines(verify_dir / VERIFY_FILES["mafd"])
     v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips or (), own,
-                     side)
+                     side, rolled)
     if not failed:
         return v
     if v.ok:

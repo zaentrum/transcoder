@@ -381,27 +381,15 @@ def test_a_remade_titles_record_keeps_what_the_sample_said(tmp_path):
 
 def test_a_copys_read_through_counts_the_video_not_the_audio(tmp_path):
     # Audio 2 s past a 20 s picture at 25: the copy's 500 frames are all of it.
-    from transcoder.ffmpeg import (
-        IDET_FLIPPED_SUFFIX,
-        IDET_OWN_SUFFIX,
-        VERIFY_FILES,
-        read_verification,
-    )
-
     probe = _probe("h264", 720, 576, field_order="tb")
     probe["duration_ms"] = 22_000
     probe["video"]["tags"] = {"DURATION": "00:00:20.000000000"}
     plan = plan_renditions(probe, parse_ladder(""), CPU_ENCODERS,
                            fields=judge_fields("tb", [WHOLE] * 5))
-    line = ("lavfi.idet.single.current_frame=progressive\n"
-            "lavfi.idet.repeated.current_frame=neither\n")
-    for kind in ("raw", "side", "full", *ff.FIELDS_STRIPS):
-        for suffix in ("", IDET_OWN_SUFFIX, IDET_FLIPPED_SUFFIX):
-            (tmp_path / (VERIFY_FILES[kind] + suffix)).write_text(f"frame:0\n{line}" * 500)
-    v = read_verification(plan, tmp_path, None)
+    v = _read(tmp_path, plan, "p" * 500)
     assert v.ok, v.why
-    (tmp_path / VERIFY_FILES["raw"]).write_text(line * 440)
-    assert read_verification(plan, tmp_path, None).why == "440 of 500 frames read through"
+    _print(tmp_path, "p" * 440, ["raw"])
+    assert ff.read_verification(plan, tmp_path, None).why == "440 of 500 frames read through"
 
 
 def _print(tmp_path, single, kinds=("raw", "side", "full", *ff.FIELDS_STRIPS)):
@@ -414,6 +402,19 @@ def _print(tmp_path, single, kinds=("raw", "side", "full", *ff.FIELDS_STRIPS)):
     for kind in kinds:
         for suffix in ("", ff.IDET_OWN_SUFFIX, ff.IDET_FLIPPED_SUFFIX):
             (tmp_path / (ff.VERIFY_FILES[kind] + suffix)).write_text(text)
+    if "raw" in kinds:
+        _print_rolls(tmp_path, "-" * len(single))
+
+
+def _print_rolls(tmp_path, moved):
+    """The files that say what is left between each frame and the one before
+    it, which the first has none of: "u" or "d" one that moved up or down by
+    ff.ROLL_LINES, "-" another."""
+    for kind, letter in (("still", ""), ("up", "u"), ("down", "d")):
+        (tmp_path / ff.VERIFY_FILES[kind]).write_text("".join(
+            f"frame:{n} pts:{n} pts_time:{n / 25}\n"
+            f"{ff.ROLL_KEY}={'2.000000' if c == letter else '100.000000'}\n"
+            for n, c in enumerate(moved) if n))
 
 
 def _read(tmp_path, plan, single, **kw):

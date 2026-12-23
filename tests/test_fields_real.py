@@ -22,7 +22,8 @@ Each kind is made here with ffmpeg, never taken from a title:
     (separatefields), each a picture of its own (libx265 interlace=tff);
   * end credits in a real font that roll in whole frames (credits.png and
     credits2.png, set for these tests in Aileron, CC0), by themselves, after a
-    film and between its parts;
+    film and between its parts, and set in columns that fill the width;
+  * video in fields that tilts;
   * video in fields between black bars, by itself and in a film, and a film
     whose every cut falls between the two fields of a frame;
   * clips whose every moment is numbered in a code strip, and clips whose
@@ -618,6 +619,81 @@ def test_credits_whose_own_lines_comb_between_the_windows_are_left(tmp_path: Pat
         False, "woven frames in the title", "progressive"), v
     assert v["chunksInFields"] >= 1
     assert _psnr(_luma(src, 700, 4), _luma(inbox / "prepared.mkv", 700, 4)) > 45
+
+
+# Names of the same credits set in four columns, which fill the width.
+WIDE = "crop=180:ih:360:0,split=4[c0][c1][c2][c3];[c0][c1][c2][c3]hstack=4"
+
+
+def _fields_but_for_the_roll(path: Path, start: float | None = None) -> int:
+    """The frames of a window that are each the one before it moved; without
+    them it would be video, by its middle and its sides."""
+    w, _why = _idet_window(path, "0:v:0", start)
+    assert _window_kind(w.single, w.matched["bff"], w.repeated, w.side, w.own,
+                        w.side_own) in ("video", "unsure")
+    return sum(w.rolled)
+
+
+@DEPTHS
+@pytest.mark.parametrize("vcodec", [None, ["-crf", "30"]], ids=["lossless", "coded low"])
+@pytest.mark.parametrize("roll", ["2*n", "400-2*n"], ids=["up", "down"])
+def test_credits_that_fill_the_width_are_no_video(tmp_path: Path, fmt: str,
+                                                  vcodec: list[str] | None, roll: str) -> None:
+    src = tmp_path / "credits.mkv"
+    coded = ["-c:v", "libx264", "-pix_fmt", fmt, *vcodec] if vcodec else _lossless(fmt)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-loop", "1", "-framerate", "25", "-i",
+                    str(CREDITS_THAT_COMB), "-vf", f"{WIDE},crop=720:576:0:{roll},setfield=prog",
+                    "-frames:v", "200", *coded, str(src)], check=True, stdin=subprocess.DEVNULL)
+    assert _fields_but_for_the_roll(src) == 199
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"], scan["filter"]) == (
+        "mixed", "fields-left", None), scan
+    if vcodec and fmt == "yuv420p":
+        # H.264 in 8 bits stays the file it is: nothing is made of it.
+        assert scan["verified"] is None and not (inbox / "prepared.mkv").exists(), scan
+        return
+    assert scan["verified"]["ok"] is False, scan
+    # The noise of a low bit rate is hard to code again. Softened, the letters
+    # would be 25 dB and less from their source.
+    near = _psnr(_luma(src, 100, 4), _luma(inbox / "prepared.mkv", 100, 4))
+    assert near > (38 if vcodec else 45)
+
+
+def test_credits_that_fill_the_width_at_the_end_leave_the_film_as_it_is(tmp_path: Path) -> None:
+    # 164 s of a film, then 8 s of them, after the last window and from the
+    # middle of a chunk of the read-through on.
+    src = _make(tmp_path / "film.mkv", [picture(1420, 576, "25", 164),
+                                        f"movie=filename={CREDITS_THAT_COMB},loop=loop=199:size=1"],
+                "[0]crop=720:576:x=mod(n*3\\,700):y=0,format=yuv420p,setsar=1[film];"
+                f"[1]setpts=N/25/TB,fps=25,{WIDE},crop=720:576:0:2*n,format=yuv420p,setsar=1[end];"
+                "[film][end]concat=n=2:v=1,setfield=prog", _lossless("yuv420p"),
+                complex_graph=True, seconds=172)
+    assert _fields_but_for_the_roll(src, 164.0) == 199
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"], scan["filter"]) == ("mixed", "none", None), scan
+    v = scan["verified"]
+    assert (v["ok"], v["complete"], v["why"], v["sampleFound"]) == (
+        False, True, "woven frames in the title", "progressive"), v
+    assert _psnr(_luma(src, 4200, 4), _luma(inbox / "prepared.mkv", 4200, 4)) > 45
+
+
+@pytest.mark.parametrize(("tilt", "found", "done"), [
+    # A line a field cannot be told from titles that roll: left woven, and said.
+    # By a line and a half fields of two frames match now and then.
+    ("n", "mixed", "fields-left"),
+    ("1.5*n", "mixed", "field-matched"), ("2*n", "fields", "deinterlaced-frame")])
+def test_video_that_tilts_is_found_but_at_a_line_a_field(tmp_path: Path, tilt: str, found: str,
+                                                         done: str) -> None:
+    src = _make(tmp_path / "tilt.mkv", [picture(720, 1400, "50", 8) + ",trim=end_frame=1,"
+                                        "scale=720:5600,loop=loop=399:size=1,setpts=N/50/TB"],
+                f"crop=720:2304:0:4*{tilt},scale=720:576,"
+                "tinterlace=mode=interleave_top,setfield=prog", _lossless("yuv420p"), seconds=8)
+    f = examine_fields(src, ffprobe(src))
+    ok, _client, inbox = _run(tmp_path, src)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"]) == (found, done), (f, scan)
 
 
 # A picture of 4:3 between black bars, an eighth of the width each.

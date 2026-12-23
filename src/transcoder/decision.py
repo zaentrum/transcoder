@@ -64,7 +64,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from itertools import groupby
+from itertools import groupby, zip_longest
 from typing import Any
 
 import structlog
@@ -257,10 +257,23 @@ STRIP_FIELDS_SHARE = 0.5
 # the same way, by theirs (FieldsWindow.side_own), in this share as many frames
 # as it does; or where it repeats fields as a 3:2 pulldown does. Else it is
 # doubtful, and nothing is made over for it: sides that show nothing (black
-# bars wider than they are) prove no fields.
+# bars wider than they are) prove no fields. Titles that fill the width comb at
+# the sides too, those that roll exactly ROLL_LINES a frame: there each frame is
+# the one before it moved by as many lines, as no frame woven of two moments is.
+# Where that holds in ROLL_MIN_SHARE of the frames that comb
+# (FieldsWindow.rolled), the window is doubtful as well. (Video in fields that
+# tilts by exactly a line a field cannot be told from them: left woven.)
 OWN_MIN_DETERMINED = 0.5
 OWN_FIELDS_RUN = 5
 SIDE_MIN_OF_MIDDLE = 0.5
+ROLL_LINES = 2
+ROLL_MIN_SHARE = 0.5
+# A frame is the one before it moved where the mean square of what is left between
+# the two is less than this share of what it is between them as they are (a
+# quarter, squared): titles 0.04 at the most, coded low or under grain of 8 levels
+# (of 14: 0.10); video in fields 0.08 at the least, tilting by a line and a
+# quarter a field.
+ROLL_MAX_LEFT = 0.0625
 FIELDS_MAX_HEIGHT = 1088
 FIELDMATCH_MAX_BITS = 8
 FIELDS_MIN_DETERMINED = 50
@@ -1260,6 +1273,8 @@ class FieldsWindow:
     own: tuple[str, ...] | None = None
     # The same of `side`.
     side_own: tuple[str, ...] = ()
+    # Whether each frame is the one before it moved by ROLL_LINES.
+    rolled: tuple[bool, ...] = ()
 
 
 def _blocks(single: tuple[str, ...], repeated: tuple[str, ...]) -> tuple[int, int, int]:
@@ -1413,7 +1428,8 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
                  mafd: list[float] | None = None,
                  strips: Sequence[list[str]] = (),
                  own: list[str] | None = None,
-                 side_own: Sequence[str] = ()) -> FieldsVerification:
+                 side_own: Sequence[str] = (),
+                 rolled: Sequence[bool] = ()) -> FieldsVerification:
     """Whether the whole title bears out the sample's word (plan.sample_done),
     from idet's verdicts of every frame: as the frames are (`raw`,
     `repeated`), after fieldmatch (`matched`, for a film's chain) and of the
@@ -1429,8 +1445,9 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
         combed frames than VERIFY_MAX_COMBED_OUT, however far apart (a film
         cut between two fields), no stretch idet could not see. Made again
         only for a chunk in fields by its frames' own lines too, and by those
-        of the strips at its sides (`own`, `side_own`: FieldsWindow); anything
-        less is said and left as it is;
+        of the strips at its sides, whose frames do not roll (`own`,
+        `side_own`, `rolled`: FieldsWindow); anything less is said and left as
+        it is;
       * deinterlaced-field: every chunk in fields combs in the order taken,
         and nowhere VERIFY_MAX_FIELDS_RUN frames in a row in the other, nor
         film among it (_film_in_video: shown twice, each of its frames made
@@ -1462,7 +1479,7 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
         at = slice(n * size, (n + 1) * size)
         kind = _window_kind(c, m_chunks[n] if n < len(m_chunks) else (), tuple(repeated[at]),
                             own=tuple(own[at]) if whole and own else None,
-                            side_own=tuple(side_own[at]))
+                            side_own=tuple(side_own[at]), rolled=rolled[at])
         if kind in ("whole", "blind"):
             continue
         in_fields += 1
@@ -1486,7 +1503,8 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
                 if kept is not None and out else None)
     uncertain = 0 if not decimated else _uncertain_cycles(mafd) if mafd is not None else None
     # Titles that roll name an order by chance: not theirs.
-    named = own if whole and own else raw
+    named = ([o for o, r in zip_longest(own, rolled[:len(own)]) if not r] if whole and own
+             else raw)
     facts = dict(frames=len(raw), chunks_in_fields=in_fields, other_order=other,
                  off_cadence=off, repeats=repeats, matched_unsure=unsure,
                  combed_out=combed_out if out is not None else None,
@@ -1656,15 +1674,15 @@ def judge_fields(mark: str, windows: list[FieldsWindow], frame_rate: str = "") -
         on, off, blind = on + a, off + b, blind + c
     marked_fields = mark in INTERLACED_FIELD_ORDERS
 
-    def judged(by_sides: bool) -> Counter[str]:
+    def judged(alone: bool) -> Counter[str]:
         return Counter(_window_kind(w.single, m, w.repeated, w.side, w.own,
-                                    w.side_own if by_sides else None)
+                                    w.side_own if alone else None, w.rolled if alone else ())
                        for w, m in zip(windows, matched, strict=True))
 
     kinds = judged(True)
     if marked_fields or kinds["film"] or kinds["video"]:
         # Its mark, or another window, says fields: a window whose sides stand
-        # still is one of them.
+        # still, or that tilts, is one of them.
         kinds = judged(False)
     facts = dict(mark=mark, order=order, order_by=order_by, order_seen=seen == order,
                  frames=frames, tff=tff, bff=bff, progressive=prog, undetermined=und,
@@ -1762,7 +1780,8 @@ def _sides_seen(side: Sequence[str]) -> bool:
 def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
                  repeated: tuple[str, ...] = (), side: tuple[str, ...] = (),
                  own: tuple[str, ...] | None = None,
-                 side_own: tuple[str, ...] | None = None) -> str:
+                 side_own: tuple[str, ...] | None = None,
+                 rolled: Sequence[bool] = ()) -> str:
     """One window (or one chunk of a whole title) of idet's verdicts as the
     frames are, after fieldmatch, its repeated fields and the strips at its
     sides (FieldsWindow): "blind" (too few determined), "whole" (fewer combed
@@ -1770,7 +1789,8 @@ def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
     after fieldmatch too), "detail" (combed in both orders), "doubtful" (one
     order throughout, and yet each frame's own lines, `own`, show it whole, or,
     where they are asked, those of the strips at its sides, `side_own`, do not
-    comb with it: titles that roll are that, and a slow video coded low), "film"
+    comb with it, or its frames are each the one before moved, `rolled`: titles
+    that roll are that, and a slow video coded low), "film"
     (fieldmatch leaves at most FILM_MAX_RESIDUE combed, never
     FILM_MAX_RESIDUE_RUN in a row), "video" (every sign of it at once:
     VIDEO_MIN_COMBED of all its frames combed, VIDEO_MIN_RESIDUE left so by
@@ -1800,7 +1820,9 @@ def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
             w_det >= OWN_MIN_DETERMINED * len(single) and by_sides
             and max(_longest_run_of(own, o) for o in COMBED) >= OWN_FIELDS_RUN)
         own_combed = sum(v in COMBED for v in own)
-        if not sure or own_combed < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det):
+        rolls = sum(r for v, r in zip(single, rolled, strict=False) if v in COMBED)
+        if (not sure or rolls >= ROLL_MIN_SHARE * w_either
+                or own_combed < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det)):
             return "doubtful"
     if not matched:
         return "unsure"

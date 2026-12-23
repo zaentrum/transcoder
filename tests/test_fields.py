@@ -913,7 +913,7 @@ def test_the_examination_reads_five_windows_of_the_middle_of_the_picture(
         assert graph.startswith(
             "[0:3]crop=w=trunc(iw*0.8/4)*4:h=trunc(ih*0.7/4)*4:x=trunc(iw*0.1/4)*4"
             # `copy`: idet reads one line size (ffmpeg.FIELDS_CROP).
-            ":y=trunc(ih*0.15/4)*4,copy,split=4[raw][tff][bff][side];[raw]idet,")
+            ":y=trunc(ih*0.15/4)*4,copy,split=5[raw][tff][bff][side][roll];[raw]idet,")
         # As the field-matched chain has it, or what it leaves is another's.
         for order in ("tff", "bff"):
             matched = ff.FIELDMATCH_CHAIN.format(order=order).partition(",")[0]
@@ -925,7 +925,16 @@ def test_the_examination_reads_five_windows_of_the_middle_of_the_picture(
         # Each read by the frame's own lines too, as it is and upside down.
         assert graph.count(",idet=intl_thres=1000000,metadata=mode=print:key=") == 8
         assert graph.count(",vflip,idet=intl_thres=1000000,") == 4
-        assert a.count("-frames:v") == 14 and "-hwaccel" not in a
+        # Each beside the one before it, as they are and moved by 2 lines.
+        # The picture's own size and depth: nothing scaled.
+        [formats] = re.findall(r"\[roll\]format=([^,]+),settb=1/25,split=2\[rnow\]\[rwas\];", graph)
+        assert {"yuv420p", "yuv420p10le"} <= set(formats.split("|"))
+        assert "[rnow]setpts=N,split=3" in graph and "[rwas]setpts=N+1,split=3" in graph
+        for kind, now, was in (("still", 0, 0), ("up", 0, 2), ("down", 2, 0)):
+            assert (f"[n{kind}]crop=iw:ih-2:0:{now}[c{kind}];"
+                    f"[w{kind}]crop=iw:ih-2:0:{was}[b{kind}];"
+                    f"[c{kind}][b{kind}]psnr=shortest=1,") in graph
+        assert a.count("-frames:v") == 17 and "-hwaccel" not in a
 
 
 def test_the_strips_cover_the_height_of_the_picture_and_share_it() -> None:
