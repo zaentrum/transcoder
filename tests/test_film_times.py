@@ -354,10 +354,11 @@ def test_the_sound_is_listed_only_where_a_clock_may_jump(tmp_path: Path, ext: st
     assert asked == ([True] if ext == "ts" else [])
 
 
-def _lines(monkeypatch: pytest.MonkeyPatch, video: list[float], sound: list[float]) -> None:
-    """ffprobe says these decoding times, of the video and of one sound stream."""
+def _lines(monkeypatch: pytest.MonkeyPatch, video: list[float], *sounds: list[float]) -> None:
+    """ffprobe says these decoding times, of the video and of sound streams."""
     rows = [f"packet|codec_type={kind}|stream_index={n}|pts_time={t}|dts_time={t}|flags=K__"
-            for n, (kind, times) in enumerate((("video", video), ("audio", sound)))
+            for n, (kind, times) in enumerate(
+                [("video", video), *(("audio", sound) for sound in sounds)])
             for t in times]
     said = SimpleNamespace(stdout="\n".join(rows), stderr="", returncode=0)
     monkeypatch.setattr(ff.subprocess, "run", lambda *a, **k: said)
@@ -381,6 +382,84 @@ def test_how_far_the_sounds_clock_is_set_back(monkeypatch: pytest.MonkeyPatch,
     listed = ff.source_packets(Path("x"), 0, sound=True)
     assert listed is not None and listed.count == 500
     assert listed.sound_back == pytest.approx(back, abs=0.001)
+
+
+@pytest.mark.parametrize("first", [0, 1], ids=["the first", "the second"])
+def test_of_the_sound_streams_the_one_set_back_furthest_counts(
+        monkeypatch: pytest.MonkeyPatch, first: int) -> None:
+    sounds = [_clock((10, -3)), _clock()]
+    _lines(monkeypatch, _clock(), sounds[first], sounds[1 - first])
+    listed = ff.source_packets(Path("x"), 0, sound=True)
+    assert listed is not None and listed.sound_back == pytest.approx(3.0, abs=0.001)
+
+
+def _again(monkeypatch: pytest.MonkeyPatch, second: str,
+           inbox: Path) -> list[list[str]]:
+    """A telecined title whose sound's clock steps back, its ffmpeg runs made
+    up: the first ends well, the next as `second` says, with half an output
+    written. For each run, the files the inbox held when it started."""
+    probe = {**_probe("mpeg2video", 720, 480, "30000/1001", field_order="tb"),
+             "container": "mpegts"}
+    monkeypatch.setattr(worker, "ffprobe", lambda _path: probe)
+    monkeypatch.setattr(worker, "examine_fields", lambda *_a, **_k: TELECINE)
+    monkeypatch.setattr(worker, "read_source_file",
+                        lambda _path: SimpleNamespace(named_if_unchanged=lambda: {}))
+    monkeypatch.setattr(worker, "source_packets",
+                        lambda *_a, **_k: ff.SourcePackets(1, sound_back=3.0))
+    monkeypatch.setattr(worker, "check_of", lambda *_a: lambda _outputs, _stderr: None)
+    monkeypatch.setattr(worker, "read_verification",
+                        lambda *_a: ff.FieldsVerification(ok=True, frames=1439))
+    held: list[list[str]] = []
+
+    def watched(args: list[str], outputs: list) -> tuple:
+        held.append(sorted(p.name for p in inbox.rglob("*") if p.is_file()))
+        assert len(held) <= 2, "a third run"
+        for out in outputs:
+            out.partial.write_bytes(b"half")
+        code, said = 0, ""
+        if len(held) == 2 and second == "stopped":
+            raise KeyboardInterrupt  # nothing of the run's own code goes on
+        if len(held) == 2 and second == "disk full":
+            code, said = 228, f"{outputs[0].partial}: No space left on device"
+        return subprocess.CompletedProcess(args, code, "", said), False
+
+    monkeypatch.setattr(ff, "_watched", watched)
+    return held
+
+
+@pytest.mark.parametrize("second", ["ends well", "disk full"])
+def test_a_title_is_encoded_again_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                       second: str) -> None:
+    (src := tmp_path / "clip.ts").write_bytes(b"\0" * 4096)
+    held = _again(monkeypatch, second, tmp_path / "packages" / "_inbox")
+    ok, client, inbox = _run(tmp_path, src)
+    status, said = client.steps[-1]
+    assert held == [[], []], "the first run's files are gone before the second"
+    if second == "ends well":
+        assert ok and status == "done", client.steps
+        assert (inbox / "prepared.mkv").exists() and not list(inbox.rglob("*.partial"))
+    else:
+        assert not ok and status == "failed" and "228" in str(said), client.steps
+        assert not inbox.exists()
+
+
+def test_a_stop_in_the_second_encode_leaves_nothing_the_next_run_keeps(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A stop raises nothing in the encode's thread: the pod ends with the run
+    # under way. What it wrote is no handoff, and the title's next delivery
+    # removes it before it runs anything.
+    (src := tmp_path / "clip.ts").write_bytes(b"\0" * 4096)
+    packages = tmp_path / "packages" / "_inbox"
+    held = _again(monkeypatch, "stopped", packages)
+    with pytest.raises(KeyboardInterrupt):
+        _run(tmp_path, src)
+    left = [p.name for p in packages.rglob("*") if p.is_file()]
+    assert len(held) == 2 and left and all(n.endswith(".partial") for n in left), left
+    # A rung the next delivery's ladder no longer has: no run of its own writes over it.
+    next(packages.rglob("*.partial")).with_name("v9.mkv.partial").write_bytes(b"half")
+    held = _again(monkeypatch, "disk full", packages)
+    ok, client, inbox = _run(tmp_path, src)
+    assert held == [[], []] and not ok and not inbox.exists(), (held, client.steps)
 
 
 @pytest.mark.parametrize(("listed", "why"), [
