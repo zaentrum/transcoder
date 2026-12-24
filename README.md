@@ -324,13 +324,24 @@ Per item, in its [inbox](#inbox):
 - **A start cut off without converting** (an MP4 whose edit list starts
   inside a group of pictures) leaves what came before the cut in the file, at
   times before its start, marked as not to be shown. An encode drops those
-  pictures, and the sound and subtitles beside them begin at the file's start,
-  to the packet: nothing from before the cut is in the inbox, and every rung
-  and track starts together. A caption the cut falls into is left out with
-  the rest (ffmpeg 7.1 reads it as ending at the start). It is told by the
-  packets of the file's first three seconds: a hidden subtitle, hidden sound
-  beside hidden pictures, or more of it in one track than an encoder's priming
-  (three packets). Fewer, with every picture shown, is priming and stays. A
+  pictures, and the sound and subtitles beside them begin at the file's start:
+  nothing from before the cut is in the inbox, and every rung's pictures start
+  together. A sound track begins with its first packet at or after the start,
+  so it can be silent for less than one packet of its codec first: 96 ms for
+  FLAC, 85 ms ALAC, 43 ms HE-AAC, 32 ms AC-3 and E-AC-3, 21 ms AAC and PCM,
+  20 ms Opus, 11 ms DTS and 1 ms TrueHD, as long as the packets of the made
+  clips were. A caption the cut falls into is left out with the rest (ffmpeg
+  7.1 reads it as ending at the start).
+  A sound track with nothing at or after the start (it ended before the cut)
+  is not carried, and the log says which (`transcoder.item.sound_left_out`).
+  Where that would leave no sound, none is taken out: the track comes out
+  empty, the log says so (`transcoder.item.no_sound_from_the_start`), the
+  proof counts its packets as missing and the packager fails the title.
+  A cut is told by the packets of the file's first three seconds: a hidden
+  subtitle, hidden sound beside hidden pictures, or more hidden sound in one
+  track than its encoder primes with (none for FLAC, ALAC, PCM, DTS and
+  TrueHD; two packets for HE-AAC; for Opus what the stream says it skips;
+  else three). That much, with every picture shown, is priming and stays. A
   rung that copies the picture itself (a Dolby Vision 7 base layer) keeps what
   the picture holds, and its sound with it.
 - **Compatibility**: no `renditions.json` and no `prepared.mkv` means
@@ -1007,7 +1018,7 @@ handed over as made, `verified.ok` false and `why` the reason,
 | --- | --- |
 | Do the source's own clocks agree? Where a track's clock steps (0.05 s or more from the end of the packet before) or the picture's is set back, the two are held against each other over 2 s of sound on either side, at the same places of the file. They may move against each other by 0.15 s in all, however long the steps | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
 | Was every sound packet moved in time as the picture beside it was? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s` |
-| Is every packet of every track there? | `sound track … has … packets, the source's …` |
+| Is every packet of every track there? Of a cut MP4, every packet from its start on: what it hides before is [left out](#rendition-contract-transcoder--packager) and not asked for | `sound track … has … packets, the source's …` |
 | Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s before … s, which a reader of the file closes` |
 
 A clock that steps alone leaves no way to know where the sound belongs: sound

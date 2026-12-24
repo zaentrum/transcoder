@@ -4,10 +4,10 @@ Per item the transcoder leaves, in its inbox — the worker record's
 `library.inboxDir` on the v2 library layout, `<work root>/inbox/{itemId}/`,
 and `{PACKAGES_ROOT}/_inbox/{itemId}/` on the legacy one:
 
-    prepared.mkv     v0 when v0 is encoded: video + every audio track +
-                     every Matroska-copyable subtitle track, MP4's text
-                     captions as SubRip (legacy name, so an older packager
-                     still finds it)
+    prepared.mkv     v0 when v0 is encoded: video + every audio track (but
+                     one that ended before a cut file's start) + every
+                     Matroska-copyable subtitle track, MP4's text captions as
+                     SubRip (legacy name, so an older packager still finds it)
     v1.mkv, v2.mkv   lower rungs, video only
     renditions.json  this manifest (atomic rename), written after the lower
                      rungs and before prepared.mkv, which comes LAST: with
