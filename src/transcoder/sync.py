@@ -30,10 +30,10 @@ STEP_SECONDS = 0.05
 # each other there. Its median: a packet or a second of them lies in the file
 # ahead of the other stream's.
 BESIDE_SECONDS = 2.0
-# How far the two clocks may move against each other at a step, seconds, or as
-# a share of it: how far ahead of the sound a picture is written varies.
+# How far the two clocks may move against each other at the steps, seconds: how
+# far ahead of the sound a picture is written varies. However long the step: a
+# proof too few keeps an original, one too many can cost it.
 AGREE_SECONDS = 0.15
-AGREE_SHARE = 0.25
 # How far a sound may lie from where its picture has it, seconds, and in frames
 # of the source.
 APART_SECONDS = 0.1
@@ -71,11 +71,10 @@ class Sound:
         step = 0.0 if self._last is None else at - self._end
         if self._last is not None and at < self._last - TS_BACK_SECONDS:
             self.part += 1
-        stepped = abs(step) > STEP_SECONDS
-        if stepped:
+        if abs(step) > STEP_SECONDS:
             self.steps.append((len(self.at), step))
         laid = self.part * PART_SECONDS + at
-        if stepped or not self.at or laid - self.at[-1] >= KEEP_SECONDS:
+        if not self.at or laid - self.at[-1] >= KEEP_SECONDS:
             self.index.append(self.count - 1)
             self.at.append(laid)
             self.beside.append(0.0 if picture is None else at - picture)
@@ -111,7 +110,7 @@ def _disagree(sound: Sound, name: str, start: float) -> str | None:
         before = bisect.bisect_left(played, played[first] - BESIDE_SECONDS)
         after = bisect.bisect_right(played, played[last] + BESIDE_SECONDS)
         moved += median(sound.beside[last:after]) - median(sound.beside[before:first])
-        if abs(moved) > max(AGREE_SECONDS, AGREE_SHARE * max(abs(s) for _i, s in steps)):
+        if abs(moved) > AGREE_SECONDS:
             return (f"the source's clocks contradict each other at "
                     f"{clock_time(sound.at[first]) - start:.2f} s: {name} moves "
                     f"{abs(moved):.2f} s against the picture")

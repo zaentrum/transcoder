@@ -993,7 +993,7 @@ handed over as made, `verified.ok` false and `why` the reason,
 
 | What is asked | `verified.why` |
 | --- | --- |
-| Do the source's own clocks agree? Where a track's clock steps (0.05 s or more from the end of the packet before) or the picture's is set back, the two are held against each other over 2 s of sound on either side, at the same places of the file. They may move against each other by 0.15 s, or a quarter of the step where that is more | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
+| Do the source's own clocks agree? Where a track's clock steps (0.05 s or more from the end of the packet before) or the picture's is set back, the two are held against each other over 2 s of sound on either side, at the same places of the file. They may move against each other by 0.15 s in all, however long the steps | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
 | Was every sound packet moved in time as the picture beside it was? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s` |
 | Is every packet of every track there? | `sound track … has … packets, the source's …` |
 | Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s before … s, which a reader of the file closes` |
