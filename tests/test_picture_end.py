@@ -4,6 +4,7 @@ it is, so the two would be apart (lengths.check_of)."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -142,9 +143,11 @@ def test_a_picture_lost_is_refused_where_a_sound_ends_early(
     # A jump both make is in both ends.
     (JUMPED, [(75.0, 15.0)], 48.0, True),
     # The picture's clock alone jumped: its end says nothing.
-    (JUMPED, [(60.0, 0.0)], 48.0, False)],
+    (JUMPED, [(60.0, 0.0)], 48.0, False),
+    # 0.5 s more than the original's, which is within what an end may differ by.
+    ([n / 25 for n in range(1501)], [(48.5, 0.0)], 48.0, False)],
     ids=["ends early", "about in step", "the original's too", "two streams", "both clocks",
-         "picture's clock"])
+         "picture's clock", "a little more than the original's"])
 def test_a_picture_that_ends_after_its_sound_where_the_originals_does_not_is_apart(
         monkeypatch: pytest.MonkeyPatch, picture: list, sound: list, made: float,
         apart: bool) -> None:
@@ -171,6 +174,98 @@ def test_where_the_sounds_clocks_end(monkeypatch: pytest.MonkeyPatch, container:
     got = title.sound_ends
     assert [(round(a, 2), round(j, 2)) for a, j in got] == [
         (round(a, 2), round(j, 2)) for a, j in ends]
+
+
+def _recorded(monkeypatch: pytest.MonkeyPatch, picture: list[float], sound: list[float],
+              container: str = "mpegts", shown: list[float] | None = None) -> lengths._Source:
+    """A title of whose picture and one sound stream ffprobe says these
+    decoding times, as they come in the file (`shown`: the picture's
+    presentation times, where they are others)."""
+    def rows(_path: Path, args: list[str], *_a: object) -> SimpleNamespace:
+        heard = args[args.index("-select_streams") + 1] == "a"
+        decoded = sound if heard else picture
+        return SimpleNamespace(stderr="", stdout="\n".join(
+            f"packet|stream_index={int(heard)}|pts_time={1.4 + p}|dts_time={1.4 + d}|flags=K__"
+            for p, d in zip(decoded if heard or shown is None else shown, decoded, strict=True)))
+
+    monkeypatch.setattr(lengths, "_ffprobe", rows)
+    return lengths._Source(Path("x"), {"container": container, "start_time": "1.400000",
+                                       "duration_ms": 75_000, "video": {}, "audio": [{}]})
+
+
+# 10 s of packets, one every 0.04 s; a clock that starts over after them.
+PART = [n / 25 for n in range(250)]
+
+
+@pytest.mark.parametrize(("container", "sound", "heard", "apart"), [
+    # Joined, the second's sound 3 s shorter than its picture: the original's too.
+    ("mpegts", PART + PART[:175], 17.2, False),
+    ("mpeg", PART + PART[:175], 17.2, False),
+    # More than the original's is missing.
+    ("mpegts", PART + PART[:175], 12.0, True),
+    # ffmpeg corrects no clock of Matroska's: its times are taken as they are.
+    ("matroska,webm", PART, 10.0, True)],
+    ids=["recordings joined", "files joined", "more lost", "Matroska"])
+def test_a_clock_that_starts_over_is_read_in_the_files_order(
+        monkeypatch: pytest.MonkeyPatch, container: str, sound: list, heard: float,
+        apart: bool) -> None:
+    title = _recorded(monkeypatch, PART + PART, sound, container)
+    why = title.after(20.0, heard, "v0")
+    assert (why is not None) is apart, why
+
+
+def test_a_picture_lost_after_a_clock_started_over_is_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The latest of the times is the first part's end, 10 s of the title's 20.
+    why = _recorded(monkeypatch, PART + PART, PART + PART).apart([0.0, 18.0], "v0")
+    assert why is not None and "the original's at 20.0 s" in why, why
+
+
+def test_a_clock_that_is_not_set_back_ends_at_its_latest_picture(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The last packet of the file is decoded 0.08 s before the last picture shows.
+    shown = [n / 25 for n in range(1500)]
+    title = _recorded(monkeypatch, [t - 0.08 for t in shown], shown, shown=shown)
+    assert title.apart([0.0, 58.9], "v0") is not None
+
+
+def test_pictures_out_of_order_are_no_clock_set_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Groups of four as they are decoded: the last shown first, then the three
+    # before it, 0.12 s back.
+    decoded = [n / 25 for n in range(1500)]
+    shown = [(n - n % 4 + (3, 0, 1, 2)[n % 4]) / 25 for n in range(1500)]
+    title = _recorded(monkeypatch, decoded, decoded, shown=shown)
+    assert title.after(60.0, 48.0, "v0") is not None
+
+
+@pytest.mark.parametrize(("by", "sound", "lost"), [
+    # Taken for a clock set back 25 s, it would excuse a sound 12 s short.
+    (-25, 60, False),
+    # Taken for one set back 5 s, it would have the picture end at 65.
+    (5, 75, True)], ids=["a time far behind", "a time ahead"])
+def test_one_wrong_time_is_not_the_clocks(monkeypatch: pytest.MonkeyPatch, by: int, sound: int,
+                                          lost: bool) -> None:
+    picture = [n / 25 for n in range(1500)]
+    picture[750] += by
+    title = _recorded(monkeypatch, picture, [n / 25 for n in range(sound * 25)])
+    if lost:
+        assert title.apart([0.0, 60.0], "v0") is None
+    else:
+        assert title.after(60.0, 48.0, "v0") is not None
+
+
+def test_times_far_apart_from_each_other_are_all_the_clocks() -> None:
+    # A packet every 2 s, started over: none of them is a wrong one.
+    end, back, _jumped = lengths._clock([0.0, 2.0, 4.0, 6.0] * 2)
+    assert (end, back) == (14.0, 8.0)
+
+
+def test_an_outputs_sound_ends_where_its_last_stream_does(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    said = json.dumps({"streams": [{"tags": {"DURATION": f"00:00:{s}.000000000"}}
+                                   for s in ("08", "20", "12")]})
+    monkeypatch.setattr(lengths, "_ffprobe",
+                        lambda *_a, **_k: SimpleNamespace(stdout=said, returncode=0))
+    assert lengths._made_sound_end(tmp_path / "v0.mkv", tmp_path) == 20.0
 
 
 @pytest.mark.parametrize(("sound", "asked"), [([{}], ["v0"]), ([], [])], ids=["sound", "none"])
