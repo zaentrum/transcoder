@@ -44,7 +44,7 @@ def _second(seconds: float, at: float = 0) -> tuple[str, ...]:
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize(("pid", "seconds"), [(SOUND, 8), (SOUND, -3), (PICTURE, -3)],
+@pytest.mark.parametrize(("pid", "seconds"), [(SOUND, 5), (SOUND, -3), (PICTURE, -3)],
                          ids=["sound on", "sound back", "picture back"])
 def test_one_clock_that_steps_alone_is_no_proof(tmp_path: Path, pid: int, seconds: float) -> None:
     src = _stepped(_film(tmp_path / "clip.ts", seconds=20), pid, 10, seconds)
@@ -207,10 +207,13 @@ UNTOLD = "can't be told whether sound is missing there or lies apart"
     (60, _swing(0), [(1.5, 0.3)]), (60, _swing(0), [(58, 0.3)]),
     # Each too short to be told, and all of them not.
     (60, _swing(0), [(20 + 4 * n, 0.06) for n in range(3)]),
-    # Behind the last picture in the file.
-    (60, _swing(0), [(59.6, 0.3)]), (60, _swing(0.2), [(30, 6)])],
+    # Behind the last picture in the file, and near it, where the rest is written out.
+    (60, _swing(0), [(59.6, 0.3)]), (60, lambda t: 0.7 - max(0, t - 58) * 0.4, [(58.2, 0.25)]),
+    # In a clip too short to say how the lead varies over 5 s.
+    (15, _swing(0), [(6, 5)]), (60, _swing(0.2), [(30, 6)])],
     ids=["one", "one of another place", "ten in ten minutes", "close together", "at the start",
-         "near the end", "a little, three times", "at the end", "6 s"])
+         "near the end", "a little, three times", "at the end", "close to the end",
+         "in a short clip", "6 s"])
 def test_sound_that_is_missing_keeps_the_proof(
         monkeypatch: pytest.MonkeyPatch, seconds: float, lead: Callable, lost: list) -> None:
     assert _copied(_file(monkeypatch, seconds, lead, lost=lost)) is None
@@ -267,7 +270,8 @@ def test_small_steps_are_judged_where_they_began(monkeypatch: pytest.MonkeyPatch
     (0.5, 0.05, 0.1, 0.5, "lost"), (0.5, 0.45, 0.1, 0.5, "moved"), (-0.5, -0.5, 0.1, -0.5, "moved"),
     # It could be hidden, and so could the shortest of several taken as one.
     (0.25, 0.05, 0.1, 0.25, None), (0.9, 0.05, 0.1, 0.2, None), (0.9, 0.05, 0.1, -0.2, None),
-    (0.5, 0.2, 0.1, 0.5, None), (0.5, 1.5, 0.1, 0.5, "unlike"),
+    (0.5, 0.19, 0.1, 0.5, "lost"), (0.31, 0.15, 0.1, 0.31, "lost"), (0.31, 0.17, 0.1, 0.31, None),
+    (0.5, 0.21, 0.1, 0.5, None), (0.5, 1.5, 0.1, 0.5, "unlike"),
     (0.14, 0.14, 0.03, 0.14, None)])
 def test_what_a_step_is_as_the_lead_moves_with_it(by: float, moved: float, varies: float,
                                                   least: float, told: str | None) -> None:
@@ -305,6 +309,23 @@ def test_where_both_clocks_start_over_each_part_has_its_own_pictures(
     said = _copied(_file(monkeypatch, 60, _swing(0), steps=[(40, -20), (50, 0.5)],
                          picture=[(40, -20)]))
     assert said is not None and "contradict each other at 49.98 s" in said, said
+
+
+def test_many_recordings_joined_add_up_to_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each 2 s long, its sound 0.016 s longer: whole packets of it.
+    cells = {"steps": [(2.016 * n, -2.016) for n in range(1, 30)],
+             "picture": [(2.0 * n, -2.0) for n in range(1, 30)]}
+    assert _copied(_file(monkeypatch, 58, _swing(0), **cells)) is None
+
+
+def test_the_way_times_are_written_is_no_step() -> None:
+    # Eight packets of 21.33 ms at once, in whole milliseconds: the ninth seems late.
+    sound = sync.Sound()
+    for n in range(4000):
+        first = n // 8 * 8
+        sound.add(math.floor(first * 21.3333) / 1000 + (n - first) * 0.021 + (first % 3) * 0.002,
+                  0.021, n * 0.0213333)
+    assert (sound.steps, _why(sound)) == ([], None)
 
 
 def test_a_recording_joined_has_a_lead_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:

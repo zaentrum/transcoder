@@ -1034,10 +1034,11 @@ other by a length that varies. So how much it varies between two places where
 nothing steps is measured in the file itself (nearly the most of 200 places,
 0.03 s at the least), over windows of 0.5 to 8 s; the window that varies least
 decides. Sound is missing, and the proof is kept, where the step is at least
-three times that and the lead moved by one and a half times it at the most.
-What could be either is no proof. Ahead of the first picture in the file and
-behind the last there is nothing beside the sound: there it is missing where
-the two streams begin and end alike, to 0.08 s.
+three times that, and the lead moved by twice it at the most and stays one and
+a half times it short of the step. What could be either is no proof. Ahead of
+the first picture in the file and behind the last there is nothing beside the
+sound, and close to them the lead is another than in between: within 2 s of
+them sound is missing where the two streams begin and end alike, to 0.08 s.
 
 Sound that is missing stays a gap of the same length. A track that starts late
 or ends early keeps the proof too, as does a file whose sound never steps,
@@ -1048,7 +1049,10 @@ What this does not see:
 - a Matroska or MP4 file remuxed from a recording whose clocks had stepped: its
   writer has sorted both streams by those times, which say that the sound
   belongs there, and it is taken at its word;
-- clocks that drift apart without a step, and steps of 0.003 s or less;
+- clocks that drift apart without a step, and steps of 0.01 s or less: the
+  lengths of packets in whole milliseconds make such;
+- where recordings are joined, up to 0.05 s at each join;
+- a step in the first or last 2 s of a track that ends as if there were none;
 - a clock set back at a gap in the sound by as much as is missing there, to
   0.05 s: the two leave no step;
 - a real step beside a longer loss of sound that is smaller than what the lead

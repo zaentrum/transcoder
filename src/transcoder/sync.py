@@ -33,8 +33,11 @@ KEEP_SECONDS = 0.02
 # A sound packet this far from the end of the one before it, seconds: its clock
 # stepped, or sound is missing. Smaller ones are added up until they come to it.
 STEP_SECONDS = 0.05
-# Closer than this it is the rounding of the times.
+# Closer than this two times are the same.
 ROUNDING_SECONDS = 0.003
+# A step up to this is how the times and lengths of packets are written: some
+# files say whole milliseconds and eight packets at once.
+WRITTEN_SECONDS = 0.01
 # How far the clocks may have moved against each other in all, seconds, with
 # nothing to say that sound is missing instead.
 AGREE_SECONDS = 0.15
@@ -54,8 +57,11 @@ TOLD = 3.0
 # earlier in the file than the other's, seconds of sound.
 JOIN_SECONDS = 3.0
 # The two streams of a recording end together where the ends lie as far from
-# each other as the beginnings, but for this, seconds.
+# each other as the beginnings, but for this, seconds. It is asked this near the
+# first picture in the file and the last, seconds of sound: there a file writes
+# its streams otherwise than in between, or the one alone.
 TOGETHER_SECONDS = 0.08
+EDGE_SECONDS = 2.0
 # How far a sound may lie from where its picture has it, seconds, and in frames
 # of the source.
 APART_SECONDS = 0.1
@@ -125,7 +131,7 @@ class Sound:
                 self.steps.append(Step(len(self.at), step))
             else:
                 # The same again is how this stream writes its times.
-                if abs(step - self._off) > ROUNDING_SECONDS and abs(step) > ROUNDING_SECONDS:
+                if abs(step - self._off) > ROUNDING_SECONDS and abs(step) > WRITTEN_SECONDS:
                     self._stepped_a_little(step)
                 self._off = step
                 self._usual = at - self._last
@@ -288,11 +294,11 @@ class _Lead:
         return self.spreads[key]
 
     def edge(self, move: _Moved) -> bool:
-        """Whether `move` lies ahead of the first picture in the file or behind
-        the last, or next to them."""
+        """Whether all of `move` lies ahead of the first picture in the file or
+        behind the last, or near them."""
         lo, hi = min(self.lo, len(self.x) - 1), min(self.hi, len(self.x) - 1)
-        return (self.x[move.first - 1] - self.x[lo] < LEAST_WINDOW
-                or self.x[hi] - self.x[move.last] < LEAST_WINDOW)
+        return (self.x[move.last] - self.x[lo] < EDGE_SECONDS
+                or self.x[hi] - self.x[move.first - 1] < EDGE_SECONDS)
 
     def at(self, move: _Moved, since: int, until: int) -> tuple[float, float] | None:
         """(how far the lead moved over `move`, how much it varies of itself)
@@ -314,11 +320,10 @@ class _Lead:
             for line in (False, True):
                 moved = self._moved(left, right, line)
                 varies = self._varies(before, after, gap, line)
+                if varies is None and not line:
+                    varies = self._spread(min(before, after))
                 if moved is not None and varies is not None and (best is None or varies < best[1]):
                     best = moved, varies
-            if best is None and (spread := self._spread(min(before, after))) is not None:
-                moved = self._moved(left, right, False)
-                best = None if moved is None else (moved, spread)
         return best and (best[0], max(best[1], STEADY_SECONDS))
 
 
@@ -329,7 +334,9 @@ def _told(by: float, found: tuple[float, float] | None, least: float) -> str | N
     if found is None:
         return None
     moved, varies = found
-    if abs(moved) <= TOLD / 2 * varies and min(abs(by), abs(least)) >= TOLD * varies:
+    least = min(abs(by), abs(least))
+    # As near to nothing as the lead comes, and as far from the step.
+    if least >= TOLD * varies and abs(moved) <= min(2 * varies, least - TOLD / 2 * varies):
         return "lost"
     if abs(moved) <= max(AGREE_SECONDS, TOLD * varies):
         return None
@@ -360,10 +367,10 @@ def _disagree(sound: Sound, name: str, start: float, pictures: Sequence[float] =
     def judged(first: int, last: int, by: float) -> tuple[str | None, tuple[float, float] | None]:
         """The moves `first` to `last` as one of `by` seconds (_told)."""
         move = _Moved(moves[first].first, moves[last].last, by)
+        if ends and by > 2 * TOGETHER_SECONDS and lead.edge(move):
+            return "lost", None
         found = lead.at(move, moves[first - 1].last if first else 0,
                         moves[last + 1].first if last + 1 < len(moves) else len(sound.at))
-        if found is None and ends and by >= TOLD * TOGETHER_SECONDS and lead.edge(move):
-            return "lost", None
         # Of several, the shortest of note must not be able to hide among them.
         least = min((m.by for m in moves[first:last + 1] if abs(m.by) > AGREE_SECONDS),
                     default=by, key=abs)
@@ -378,6 +385,9 @@ def _disagree(sound: Sound, name: str, start: float, pictures: Sequence[float] =
     all_in, since, n = 0.0, 0, -1
     while (n := n + 1) < len(moves):
         move = moves[n]
+        if move.joined and abs(move.by) <= STEP_SECONDS:
+            # Each recording starts anew, and its sound ends with a whole packet.
+            continue
         told, found = judged(n, n, move.by)
         if told == "lost":
             continue
