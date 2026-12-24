@@ -144,7 +144,7 @@ are listed, nothing decoded, and the source is read whole.
 | the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
 | nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet), and it is zeros | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
 | an encode's picture ends before the source's does, by more than the same second or share, though it holds as many seconds of picture | fails: `picture and sound would be … s apart: …` |
-| an encode's picture ends after its sound, by more than the same, and the source's does not | fails: `picture and sound would be … s apart: …` |
+| an encode's picture ends after its sound by more than the same, over and above how much later the source's picture clock ends than its sound clock | fails: `picture and sound would be … s apart: …` |
 | a read of the file fails | waits, as above |
 
 The two about picture and sound are asked because the sound is copied as it
@@ -155,8 +155,14 @@ sound goes, so that a few packets of another clock at the end, or a jump of
 the picture's clock alone, are no time lost, and what picture and sound both
 jump over in an MPEG stream (steps over 9 s) is taken out of both. Where a
 picture ends after its sound, as the top rung's header says them, both of the
-source's are listed, and it may end after it by as much as theirs does. An
-ordinary title costs no read of the source for either.
+source's are listed, and it may end after its sound by as much as the source's
+picture clock ends after its sound clock. Sound the source lacks in its middle,
+its two clocks still ending together, excuses nothing: ffmpeg closes that gap,
+and the picture would run behind. Where a clock of an MPEG stream is set back
+(recordings, or files, joined), it is read in the file's order with the steps
+back added up, picture and sound alike, and one time far from those on both
+sides of it is left out. An ordinary title costs no read of the source for
+either.
 
 A part at the end that is zeros comes of a file that never got all of its
 bytes: its size is there, from some place on they never arrived. Fonts, an
