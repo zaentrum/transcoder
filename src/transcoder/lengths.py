@@ -47,6 +47,10 @@ TAIL_SHARE = 0.03
 _TAILED_CONTAINERS = ("matroska", "mpegts")
 _LOST_WORDS = ("invalid as first byte of an ebml number", "could not find sync byte")
 _DURATION_TAGS = tuple(name.upper() for name in STATISTICS_DURATION_TAGS)
+# ffprobe ends a TS's listing where it loses sync for more than this many bytes
+# (65536 unless told), ffmpeg reads on: what is held against a run of it is
+# listed as far as it reads.
+_PAST_LOST_SYNC = ["-resync_size", str(2**31 - 1)]
 
 
 def slack(length: float) -> float:
@@ -133,12 +137,13 @@ def _made_end(path: Path, writes: Path) -> float | None:
     return None
 
 
-def _listed(path: Path, stream: str, writes: Path | None) -> tuple[list[float], int, str]:
+def _listed(path: Path, stream: str, writes: Path | None,
+            reader: list[str] | None = None) -> tuple[list[float], int, str]:
     """The times of the pictures a stream's packets hold, in order, from the
     first keyframe on and without those a player drops (an edit list's) or the
     reader calls corrupt; how many packets there are in all; and what ffprobe
-    said."""
-    result = _ffprobe(path, ["-select_streams", stream, "-show_entries",
+    said. `reader`: options of the container's reader."""
+    result = _ffprobe(path, [*(reader or []), "-select_streams", stream, "-show_entries",
                              "packet=pts_time,dts_time,flags", "-of", "compact"],
                       PACKETS_TIMEOUT, writes)
     times: list[float] = []
@@ -161,11 +166,11 @@ def _listed(path: Path, stream: str, writes: Path | None) -> tuple[list[float], 
     return sorted(times), count, result.stderr or ""
 
 
-def _read_to(path: Path) -> int | None:
+def _read_to(path: Path, reader: list[str] | None = None) -> int | None:
     """The byte at which the last of the packets ffprobe lists of the file at
     `path`, of any stream, ends; None where it names no position."""
-    result = _ffprobe(path, ["-show_entries", "packet=pos,size", "-of", "compact"],
-                      PACKETS_TIMEOUT, None)
+    result = _ffprobe(path, [*(reader or []), "-show_entries", "packet=pos,size",
+                             "-of", "compact"], PACKETS_TIMEOUT, None)
     end = None
     for line in result.stdout.splitlines():
         said = dict(p.split("=", 1) for p in line.split("|")[1:] if "=" in p)
@@ -189,6 +194,7 @@ class _Source:
         self.path, self.probe = path, probe
         self.declared = declared_end(probe)
         self.containers = (probe.get("container") or "").split(",")
+        self.reader = _PAST_LOST_SYNC if "mpegts" in self.containers else []
         self._packets: tuple[list[float], int, str] | None = None
         self._whole = False
 
@@ -201,7 +207,8 @@ class _Source:
     def packets(self) -> tuple[list[float], int, str]:
         if self._packets is None:
             index = self.probe.get("video_index")
-            self._packets = _listed(self.path, str(index) if index is not None else "v:0", None)
+            self._packets = _listed(self.path, str(index) if index is not None else "v:0", None,
+                                    self.reader)
         return self._packets
 
     def whole(self) -> None:
@@ -226,7 +233,7 @@ class _Source:
         its end that is more than an end may hold; None where it is not so."""
         if not any(c in self.containers for c in _TAILED_CONTAINERS):
             return None
-        end, size = _read_to(self.path), self.path.stat().st_size
+        end, size = _read_to(self.path, self.reader), self.path.stat().st_size
         if end is None or size - end <= max(TAIL_BYTES, TAIL_SHARE * size):
             return None
         self.whole()

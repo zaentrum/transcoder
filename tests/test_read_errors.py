@@ -289,7 +289,7 @@ def _judged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, listed: list[float]
     source = tmp_path / "clip.mkv"
     source.write_bytes(b"\0")
     monkeypatch.setattr(lengths, "_listed", lambda *_a: (listed, len(listed), ""))
-    monkeypatch.setattr(lengths, "_read_to", lambda _path: None)
+    monkeypatch.setattr(lengths, "_read_to", lambda *_a: None)
     probe = {"container": container, "duration_ms": int(declared * 1000),
              "start_time": str(start), "video": video or {}}
     return lengths.read_of(source, probe, 25.0)(got, said)
@@ -421,13 +421,41 @@ def test_a_file_that_is_zeros_from_the_middle_on_is_no_title(tmp_path: Path, nam
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("name", ["hole.mkv", "hole.ts"])
+@pytest.mark.parametrize(("name", "upto"), [
+    ("hole.mkv", 0.52),
+    ("hole.ts", 0.52),
+    # Longer than a TS's reader looks for its place before it gives up, once.
+    ("long_hole.ts", 0.6),
+])
 def test_a_file_with_a_damaged_stretch_it_reads_past_is_not_one_that_stops(
-    tmp_path: Path, name: str,
+    tmp_path: Path, name: str, upto: float,
 ) -> None:
-    source = _zeroed(_clip(tmp_path / name, codec=MPEG2_4M), 0.5, 0.52)
+    source = _zeroed(_clip(tmp_path / name, codec=MPEG2_4M), 0.5, upto)
     run = Run(tmp_path, source)
     assert run() is True and run.steps[-1][0] == "done", run.steps
+
+
+@needs_ffmpeg
+def test_a_ts_is_listed_as_far_as_it_is_read(tmp_path: Path) -> None:
+    # A run that came out with 8 s is short: more follows the damage than that.
+    source = _zeroed(_clip(tmp_path / "long_hole.ts", codec=MPEG2_4M), 0.5, 0.6)
+    title = lengths._Source(source, ffprobe(source))
+    with pytest.raises(storage.StorageFailed, match="and the file reads whole"):
+        title.short(_pictures(8), "the run", "")
+
+
+@pytest.mark.parametrize(("container", "told"), [("mpegts", True), ("matroska,webm", False)])
+def test_only_a_ts_reader_is_told_to_look_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, container: str, told: bool,
+) -> None:
+    source, asked = tmp_path / "clip", []
+    source.write_bytes(b"\0")
+    monkeypatch.setattr(lengths, "_ffprobe", lambda _path, args, *_a: (
+        asked.append("-resync_size" in args), subprocess.CompletedProcess([], 0, "", ""))[1])
+    title = lengths._Source(source, {"container": container})
+    title.packets()
+    title.stops()
+    assert asked == [told, told]
 
 
 def _reader_at(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, size: int, last: str,
@@ -472,7 +500,7 @@ def test_a_read_that_came_out_whole_and_lost_its_place_is_asked_too(
 ) -> None:
     source = tmp_path / "clip.ts"
     source.write_bytes(b"\0" * (4 * MB))
-    monkeypatch.setattr(lengths, "_read_to", lambda _path: MB)
+    monkeypatch.setattr(lengths, "_read_to", lambda *_a: MB)
     if down:
         _down(monkeypatch)
     reached = lengths.read_of(source, {"container": "mpegts", "duration_ms": 6_000}, 25.0)
@@ -646,7 +674,7 @@ def test_an_mp4_that_counts_more_pictures_than_it_holds_ends_early(
     source.write_bytes(b"\0")
     times = [n / 25 for n in range(150)]
     monkeypatch.setattr(lengths, "_listed", lambda *_a: (times, 150, ""))
-    monkeypatch.setattr(lengths, "_read_to", lambda _path: None)
+    monkeypatch.setattr(lengths, "_read_to", lambda *_a: None)
     probe = {"container": "mov,mp4,m4a,3gp,3g2,mj2", "duration_ms": 12_000,
              "video": {"duration": "12.000000", "nb_frames": "300"}}
     why = lengths.read_of(source, probe, 25.0)(times, "")
@@ -672,7 +700,7 @@ def test_a_title_s_name_is_no_word_of_the_reader(
 ) -> None:
     source = tmp_path / "truncated.mkv"
     source.write_bytes(b"\0")
-    monkeypatch.setattr(lengths, "_read_to", lambda _path: None)
+    monkeypatch.setattr(lengths, "_read_to", lambda *_a: None)
     times = [n / 25 for n in range(150)]
     probe = {"container": "matroska,webm", "duration_ms": 12_000, "video": {}}
     said = said.format(path=source)

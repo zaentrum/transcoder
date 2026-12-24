@@ -151,7 +151,7 @@ title is called done for a header that says more. A TS's length is taken
 from what can be read, so it is asked too of a run that came out whole and
 says its reader lost its place (`could not find sync byte`, `invalid as
 first byte of an EBML number`). A damaged stretch the reader goes past is not
-this.
+this: a TS is listed past one of any length, as ffmpeg reads it.
 
 A GPU run that comes out short is made again on the CPU first, as any GPU
 run that fails.
