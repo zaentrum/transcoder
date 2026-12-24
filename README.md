@@ -143,7 +143,15 @@ are listed, nothing decoded, and the source is read whole.
 | the source holds more, and ffmpeg could not decode a part (`error while decoding`, say) | fails: `… the file is damaged …; replace it` |
 | the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
 | nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet), and it is zeros | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
+| an encode's picture ends before the source's does, by more than the same second or share, though it holds as many seconds of picture | fails: `picture and sound would be … s apart: …` |
 | a read of the file fails | waits, as above |
+
+The last but one is asked because the sound is copied as it is: a picture
+that lost time the source's has runs ahead of it. It is asked of what is
+listed already, so it costs no read of its own, but where an MPEG stream's
+clock jumps: ffmpeg closes such a jump for each stream by itself, so the
+sound's packets are listed too, and what both jump over (steps over 9 s) is
+taken out of the source's end first.
 
 A part at the end that is zeros comes of a file that never got all of its
 bytes: its size is there, from some place on they never arrived. Fonts, an
