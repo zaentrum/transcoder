@@ -795,15 +795,9 @@ def test_a_transport_stream_is_read_whole(tmp_path: Path) -> None:
     assert (v["ok"], v["complete"], v["frames"]) == (True, True, 1500), v
 
 
-@pytest.mark.parametrize(("damage", "why"), [
-    # 10 s of whole groups of pictures gone from the middle: what is left
-    # decodes without a complaint. Its time to 0.1 s: B-frames' first time is
-    # not every release's 0.
-    ("hole", "no picture for 10.04 s at 23.9"),
-    ("cut", "file ended prematurely"),
-])
-def test_a_title_with_a_hole_or_a_cut_end_is_not_read_whole(tmp_path: Path, damage: str,
-                                                            why: str) -> None:
+@pytest.mark.parametrize("damage", ["hole", "cut"])
+def test_a_title_with_a_hole_is_not_read_whole_and_a_cut_one_is_no_title(tmp_path: Path,
+                                                                         damage: str) -> None:
     whole = _make(tmp_path / "whole.mkv", [picture(352, 288, "25", 60)], "setfield=tff",
                   ["-c:v", "libx264", "-preset", "ultrafast", "-x264-params",
                    "tff=1:keyint=25:min-keyint=25:scenecut=0"], seconds=60)
@@ -813,12 +807,21 @@ def test_a_title_with_a_hole_or_a_cut_end_is_not_read_whole(tmp_path: Path, dama
     else:
         data = whole.read_bytes()
         src.write_bytes(data[:int(len(data) * 0.95)])
-    ok, _client, inbox = _run(tmp_path, src)
+    ok, client, inbox = _run(tmp_path, src)
+    if damage == "cut":
+        # The file holds less than its header says: nothing is handed over.
+        assert not ok and client.steps[-1][0] == "failed"
+        assert "the file ends before its end" in str(client.steps[-1][1])
+        assert not inbox.exists()
+        return
+    # 10 s of whole groups of pictures gone from the middle: what is left
+    # decodes without a complaint. Its time to 0.1 s: B-frames' first time is
+    # not every release's 0.
     assert ok
     scan = _contract(inbox)["scan"]
     v = scan["verified"]
     assert (scan["found"], v["ok"], v["complete"]) == ("unexamined", False, False), scan
-    assert v["why"].startswith(f"not read whole: {why}"), v
+    assert v["why"].startswith("not read whole: no picture for 10.04 s at 23.9"), v
 
 
 # ------------------------------------------------------ more than 8 bits
