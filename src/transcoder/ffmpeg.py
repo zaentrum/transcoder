@@ -2140,7 +2140,8 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
     decoded: list[float | None] = []
     parts: list[int] = []                  # how often the clock was set back before each
     clock: float | None = None             # the picture's, at this place of the file
-    last: float | None = None              # its last decoding time
+    last: float | None = None              # its last decoding time,
+    usual = 0.0                            # and how long after the one before it was
     first_key, start = None, 0.0
     heard: dict[int, sync.Sound] = {}
     try:
@@ -2164,10 +2165,13 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
                 first_key = len(shown)
             part = parts[-1] if parts else 0
             if dts is not None:
-                if last is not None and dts < last - TS_BACK_SECONDS:
-                    part += 1
+                if last is not None and dts < last:
+                    back = dts < last - TS_BACK_SECONDS
+                    part += back
                     for sound in heard.values():
-                        sound.picture_stepped(dts - last)
+                        sound.picture_stepped(dts - last - usual, back)
+                elif last is not None and dts > last:
+                    usual = dts - last
                 clock = last = dts
             elif at is not None and last is None:
                 # When a picture is shown is out of order, and tells no step.
@@ -2428,9 +2432,13 @@ def _sound_apart(src: SourceInfo, packets: SourcePackets, read: int, made: MadeP
         pictures = _a_step_apart(pictures, 1 / src.fps)
     # What was not read is an open GOP's leading pictures.
     pictures = pictures[max(0, len(pictures) - read):]
-    return sync.apart(packets.sounds, packets.start, closes=src.clock_jumps,
-                      made=made and made.sounds, pictures=pictures,
-                      shown=made.shown if made else (), rate=1 / ratio, frame=1 / src.fps)
+    try:
+        return sync.apart(packets.sounds, packets.start, closes=src.clock_jumps,
+                          made=made and made.sounds, pictures=pictures,
+                          shown=made.shown if made else (), rate=1 / ratio, frame=1 / src.fps)
+    except Exception as e:                        # what can't be judged is no proof, and no failure
+        log.exception("transcoder.fields.sound_unjudged")
+        return f"whether sound and picture lie together could not be judged: {e!r}"
 
 
 def _frames_printed(path: Path) -> Iterator[dict[str, str]]:

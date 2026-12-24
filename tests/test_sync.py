@@ -7,6 +7,8 @@ from __future__ import annotations
 import math
 import re
 import subprocess
+from collections.abc import Callable, Sequence
+from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -115,8 +117,8 @@ def _sound(clock: list, picture: list | None = None, ahead: float = 0.0) -> sync
     for place, at in clock:
         while pictures and pictures[0][0] <= place + ahead:
             now = pictures.pop(0)[1]
-            if last is not None and now < last - 0.1:
-                sound.picture_stepped(now - last)
+            if last is not None and now < last:
+                sound.picture_stepped(now - last - STEP, now < last - 0.1)
             last = now
         sound.add(at, STEP, last)
     return sound
@@ -139,11 +141,9 @@ def _why(sound: sync.Sound, **kw) -> str | None:
     (_clock(), _clock(60, (30, -3)), 3),
     # On and back again: contradicted between the two.
     (_clock(60, (20, 4), (40, -4)), None, 4),
-    # Each alone too little to say so.
-    (_clock(60, (20, 0.12), (40, 0.12)), None, 0.24),
 ], ids=["steady", "on", "back", "a little on", "at the end", "12 s lost", "0.5 s lost",
         "joined", "back unlike", "a long step, a little unlike", "the picture's back",
-        "there and back", "little by little"])
+        "there and back"])
 def test_whether_the_sources_clocks_agree(sound: list, picture: list | None,
                                           moves: float | None) -> None:
     # The same with the picture a while ahead of its sound in the file.
@@ -151,6 +151,173 @@ def test_whether_the_sources_clocks_agree(sound: list, picture: list | None,
         why = _why(_sound(sound, picture, ahead))
         assert (why is None) is (moves is None), why
         assert moves is None or f"moves {moves:.2f} s against the picture" in why, why
+
+
+# ------------------------------------------ streams that lead each other in the file
+
+PACKET = 0.032                     # of AC-3
+
+
+def _swing(much: float, turn: float = 3.1) -> Callable[[float], float]:
+    """A picture sent 0.6 s ahead of its time, and `much` more or less in turns."""
+    return lambda t: 0.6 + much * math.sin(t / turn)
+
+
+def _file(monkeypatch: pytest.MonkeyPatch, seconds: float, lead: Callable[[float], float], *,
+          lost: Sequence[tuple[float, float]] = (), steps: Sequence[tuple[float, float]] = (),
+          picture: Sequence[tuple[float, float]] = (), sound_lead: float = 0.1,
+          group: int = 4) -> ff.SourcePackets:
+    """What ffprobe lists of a file whose picture is written `lead` seconds ahead of
+    its time and whose sound `sound_lead`, `group` packets at once. Sound is missing
+    (from, how long); each of `steps` (from, by) moves the sound's clock from there on,
+    and each of `picture` the picture's: written after the streams were laid out."""
+    def said(t: float, moved: Sequence[tuple[float, float]]) -> float:
+        return round(t + sum(by for at, by in moved if t >= at - 1e-6), 6)
+
+    times = [n * STEP for n in range(round(seconds / STEP))]
+    # No picture is written ahead of the one before it.
+    rows = [(place, "video", said(t, picture), STEP)
+            for t, place in zip(times, accumulate((t - lead(t) for t in times), max), strict=True)]
+    rows += [(n // group * group * PACKET - sound_lead, "audio", said(n * PACKET, steps), PACKET)
+             for n in range(round(seconds / PACKET))
+             if not any(a <= n * PACKET < a + b for a, b in lost)]
+    rows.sort(key=lambda row: row[0])
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter(
+        ("packet", {"stream_index": str(int(kind == "audio")), "codec_type": kind, "flags": "K__",
+                    "pts_time": str(at), "dts_time": str(at), "duration_time": str(lasts)})
+        for _place, kind, at, lasts in rows))
+    packets = ff.source_packets(Path("x.ts"), 0)
+    assert packets is not None
+    return packets
+
+
+def _copied(packets: ff.SourcePackets, clock_jumps: bool = True) -> str | None:
+    """Why a copy of it is no proof."""
+    return ff._sound_apart(SimpleNamespace(codec="mpeg2video", fps=25.0, clock_jumps=clock_jumps),
+                           packets, packets.count, None, 1)
+
+
+UNTOLD = "can't be told whether sound is missing there or lies apart"
+
+
+@pytest.mark.parametrize(("seconds", "lead", "lost"), [
+    (60, _swing(0.2), [(30, 0.3)]), (60, _swing(0.2, 2), [(41, 0.4)]),
+    (600, _swing(0.2), [(31 + 57 * n, 0.3) for n in range(10)]),
+    (60, _swing(0.05), [(31 + 0.5 * n, 0.3) for n in range(3)]),
+    (60, _swing(0), [(1.5, 0.3)]), (60, _swing(0), [(58, 0.3)]),
+    # Behind the last picture in the file.
+    (60, _swing(0), [(59.6, 0.3)]), (60, _swing(0.2), [(30, 6)])],
+    ids=["one", "one of another place", "ten in ten minutes", "close together", "at the start",
+         "near the end", "at the end", "6 s"])
+def test_sound_that_is_missing_keeps_the_proof(
+        monkeypatch: pytest.MonkeyPatch, seconds: float, lead: Callable, lost: list) -> None:
+    assert _copied(_file(monkeypatch, seconds, lead, lost=lost)) is None
+
+
+def test_sound_missing_ahead_of_the_first_picture_in_the_file(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The sound is written 0.8 s ahead: no picture lies beside it yet. That both
+    # streams end together says it; a clock that stepped would end later.
+    late = {"sound_lead": 0.8, "lead": lambda _t: 0.0}
+    assert _copied(_file(monkeypatch, 40, lost=[(0.6, 0.3)], **late)) is None
+    assert UNTOLD in (_copied(_file(monkeypatch, 40, steps=[(0.6, 0.3)], **late)) or "")
+    # Nor does it where another step might have made them end together.
+    assert _copied(_file(monkeypatch, 40, steps=[(0.6, 0.3), (20, -0.3)], **late)) is not None
+
+
+def test_a_step_the_lead_could_hide_is_no_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    def jumps(t: float) -> float:
+        return (0.2, 1.0, 0.5, 0.9, 0.3)[int(t / 1.3) * 7 % 5]
+
+    # The same is said of both, for nobody can know.
+    for kind in ({"lost": [(30, 0.3)]}, {"steps": [(30, 0.3)]}):
+        why = _copied(_file(monkeypatch, 60, jumps, **kind))
+        assert why is not None and UNTOLD in why, why
+    # Without a step there is nothing to tell.
+    assert _copied(_file(monkeypatch, 60, jumps)) is None
+
+
+@pytest.mark.parametrize("steps", [
+    # On by 0.6 s from 8 to 32 s, and small ones there and back between.
+    [(8, 0.6), (32, -0.6), *((9.5 + 1.5 * n, 0.06) for n in range(15)),
+     *((10.2 + 1.5 * n, -0.06) for n in range(15))],
+    [(10, 5), (11.9, -5)], [(10, 5), (10.3, -5)], [(20, 0.35)], [(20, -0.35)], [(0.3, 0.5)],
+    [(39, 0.5)],
+    # Each too small to be called a step: 0.68 s in all.
+    [(5 + 2 * n, 0.045) for n in range(15)], [(5 + 2 * n, -0.045) for n in range(15)]],
+    ids=["a chain", "there and back", "there and back at once", "on", "back", "at the start",
+         "at the end", "creeping on", "creeping back"])
+@pytest.mark.parametrize("much", [0, 0.2])
+def test_a_sound_clock_that_stepped_is_no_proof(monkeypatch: pytest.MonkeyPatch, steps: list,
+                                                much: float) -> None:
+    assert _copied(_file(monkeypatch, 40, _swing(much), steps=steps)) is not None
+
+
+def test_a_picture_clock_that_creeps_back_is_no_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    back = [(5 + 3 * n, -0.09) for n in range(10)]
+    assert _copied(_file(monkeypatch, 40, _swing(0), picture=back)) is not None
+
+
+def test_a_step_that_a_loss_hides_in_part_is_no_proof(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 0.4 s missing where the clock is set back by 0.5 s: it steps by 0.1 s only.
+    why = _copied(_file(monkeypatch, 60, _swing(0), lost=[(30, 0.4)], steps=[(30.4, -0.5)]))
+    assert why is not None and UNTOLD in why, why
+
+
+@pytest.mark.parametrize("ahead", [0.0, 0.4, -0.4])
+def test_where_both_clocks_start_over_each_part_has_its_own_pictures(
+        monkeypatch: pytest.MonkeyPatch, ahead: float) -> None:
+    # The new part's sound starts `ahead` of its first picture.
+    packets = _file(monkeypatch, 60, _swing(0.2), steps=[(40 - ahead, -20)], picture=[(40, -20)])
+    assert _copied(packets) is None
+    source, joined = packets.sounds[0], [n * STEP for n in range(1500)]
+    src = SimpleNamespace(codec="mpeg2video", fps=25.0, clock_jumps=True)
+    heard = [n * PACKET for n in range(source.count)]
+
+    def why(sound: list[float]) -> str | None:
+        return ff._sound_apart(src, packets, 1500, ff.MadePackets(1500, tuple(joined), (sound,)), 1)
+
+    assert why(heard) is None
+    # And a place behind the join is said as it is met in the title.
+    assert why([t + (1 if t > 50 else 0) for t in heard]) == (
+        "sound track 1 is 1.00 s apart from the picture at 50.02 s")
+    said = _copied(_file(monkeypatch, 60, _swing(0), steps=[(40, -20), (50, 0.5)],
+                         picture=[(40, -20)]))
+    assert said is not None and "contradict each other at 49.98 s" in said, said
+
+
+def test_a_part_without_pictures_of_its_own_can_not_be_told(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    sound = _file(monkeypatch, 60, _swing(0), steps=[(40, -20)]).sounds[0]
+    said = sync._moved(sound, [0.0] * sound.count, PICTURES, [0.0] * 1500, STEP, "it", 0.0)
+    assert said is not None and "can't be told which pictures belong to it" in said, said
+
+
+def test_a_gap_is_closed_in_an_mpeg_stream_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    packets = _file(monkeypatch, 60, _swing(0), lost=[(20, 12)])
+    assert "which a reader of the file closes" in (_copied(packets) or "")
+    assert _copied(packets, clock_jumps=False) is None
+
+
+def test_long_packets_and_ones_that_do_not_say_how_long_they_are(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # PCM in blocks of 3 s, the third and all after it 0.2 s late.
+    sound = sync.Sound()
+    for n in range(10):
+        sound.add(3.0 * n + (0.2 if n >= 2 else 0), 3.0, 3.0 * n)
+    assert UNTOLD in (_why(sound) or "")
+    # FLAC of 96 ms a packet, its length not said: no packet is a step.
+    sound = sync.Sound()
+    for n in range(300):
+        sound.add(0.096 * n, 0.0, 0.096 * n)
+    assert (sound.steps, _why(sound)) == ([], None)
+
+
+def test_what_can_not_be_judged_is_no_proof_and_no_failure(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    packets = _file(monkeypatch, 10, _swing(0))
+    monkeypatch.setattr(sync, "apart", lambda *_a, **_k: 1 / 0)
+    assert "could not be judged" in (_copied(packets) or "")
 
 
 def _made(sound: sync.Sound, clock: list, *moved: tuple[float, float]) -> list[float]:
@@ -275,5 +442,5 @@ def test_many_packets_a_second_are_thinned_and_a_step_among_them_is_not() -> Non
         at = n / 1200 + (0.2 if n >= 6005 else 0)
         sound.add(at, 1 / 1200, n / 1200)
     assert sound.count == 12_000 and len(sound.at) < 600
-    assert 6005 in sound.index and [round(s, 2) for _i, s in sound.steps] == [0.2]
+    assert 6005 in sound.index and [round(s.by, 2) for s in sound.steps] == [0.2]
     assert "moves 0.20 s" in (_why(sound) or "")

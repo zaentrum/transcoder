@@ -4,36 +4,58 @@ the source, over the whole length: the last question of a title's proof
 for the proof anyway: the source's (ffmpeg.source_packets) and the top rung's
 (ffmpeg.made_packets), each one read of its file.
 
-Two things are asked. Whether the source's own clocks agree: a sound's clock
-that steps where the picture's, at the same place of the file, does not (or by
-another length) says that the two belong together otherwise from there on, and
-which of them is right can't be known. And whether every sound packet, copied
-as it is, was moved in time as the picture beside it was."""
+Two things are asked. Whether the source's own clocks agree, and whether every
+sound packet, copied as it is, was moved in time as the picture beside it was.
+
+A sound whose packets follow each other without a step has moved against
+nothing. Where its clock steps on, either sound is missing, and the picture's
+clock went on with it, or the clock stepped alone, and the two belong together
+otherwise from there on: which is right can't be known. The place in the file
+tells the two apart: how far the sound's clock lies from the picture's beside it
+(the lead) stays as it was in the one and moves by the step in the other. But a
+file writes its streams ahead of each other by lengths that vary. So how much
+the lead varies where nothing steps is measured in the file itself, over the
+same windows, and a step it could hide is no proof."""
 
 from __future__ import annotations
 
 import bisect
 from array import array
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from statistics import median
+from itertools import accumulate
 
 from .decision import TS_BACK_SECONDS, TS_JUMP_SECONDS
 
 # Of packets closer together than this (seconds) not every one is kept: some
 # codecs write 1,200 a second.
 KEEP_SECONDS = 0.02
-# A sound packet farther than this from the end of the one before it, seconds:
-# its clock stepped, or sound is missing.
+# A sound packet this far from the end of the one before it, seconds: its clock
+# stepped, or sound is missing. Smaller ones are added up until they come to it.
 STEP_SECONDS = 0.05
-# How long a stretch on either side of a step says how the two clocks lie to
-# each other there. Its median: a packet or a second of them lies in the file
-# ahead of the other stream's.
-BESIDE_SECONDS = 2.0
-# How far the two clocks may move against each other at the steps, seconds: how
-# far ahead of the sound a picture is written varies. However long the step: a
-# proof too few keeps an original, one too many can cost it.
+# Closer than this it is the rounding of the times.
+ROUNDING_SECONDS = 0.003
+# How far the clocks may have moved against each other in all, seconds, with
+# nothing to say that sound is missing instead.
 AGREE_SECONDS = 0.15
+# The windows on either side of a step the lead is taken from, seconds; the one
+# that varies least in this file decides. None is shorter than the least.
+WINDOWS = (0.5, 1.0, 2.0, 4.0, 8.0)
+LEAST_WINDOW = 0.4
+# In how many places of a file its lead is held against itself, and how few of
+# them say nothing.
+PLACES = 200
+FEW_PLACES = 20
+# What the lead's own variation is taken for at least, seconds.
+STEADY_SECONDS = 0.03
+# A step is told from missing sound where it is this many times that.
+TOLD = 3.0
+# Where recordings are joined, one stream's clock may start over this much
+# earlier in the file than the other's, seconds of sound.
+JOIN_SECONDS = 3.0
+# The two streams of a recording end together where the ends lie as far from
+# each other as the beginnings, but for this, seconds.
+TOGETHER_SECONDS = 0.08
 # How far a sound may lie from where its picture has it, seconds, and in frames
 # of the source.
 APART_SECONDS = 0.1
@@ -44,48 +66,106 @@ PART_SECONDS = 1e7
 
 
 @dataclass
+class Step:
+    """Where a clock stepped: before which of the packets kept, by how much the
+    sound's went on against the picture's, seconds, and whether a new part
+    started: 1 the sound's, -1 the picture's, 0 neither. `since`: of several
+    small steps, before which packet the first was."""
+    before: int
+    by: float
+    part: int = 0
+    since: int | None = None
+
+
+@dataclass
 class Sound:
     """One of the source's sound streams, as its packets lie in the file:
     `count` of them, and of those kept their `index`, their time (`at`, laid
     out part after part), how far that is from the picture's clock at that
     place (`beside`) and how much sound lies ahead of them (`played`,
-    seconds). `steps`: (which of those kept, how long) for each step of either
-    clock."""
+    seconds). `steps`: of either clock. `first`, `fresh`: the first of those
+    kept that has a picture beside it, and the first beside the last picture.
+    `closed`: for each part, what brings its times on from the part before."""
     count: int = 0
     index: array = field(default_factory=lambda: array("L"))
     at: array = field(default_factory=lambda: array("d"))
     beside: array = field(default_factory=lambda: array("d"))
     played: array = field(default_factory=lambda: array("d"))
-    steps: list[tuple[int, float]] = field(default_factory=list)
-    part: int = 0
+    steps: list[Step] = field(default_factory=list)
+    first: int | None = None
+    fresh: int = 0
+    closed: list[float] = field(default_factory=lambda: [0.0])
+    end: float = 0.0
     _last: float | None = None
-    _end: float = 0.0
     _played: float = 0.0
+    _picture: float | None = None
+    _usual: float = 0.0
+    _off: float = 0.0
+    _small: float = 0.0
+    _since: int = 0
 
     def add(self, at: float | None, lasts: float, picture: float | None) -> None:
-        """The next packet, shown at `at` for `lasts` seconds, the picture's
-        clock at `picture`."""
+        """The next packet, shown at `at` for `lasts` seconds (0: not said), the
+        picture's clock at `picture`."""
         self.count += 1
         if at is None:
+            self.end += lasts or self._usual
+            self._played += lasts or self._usual
             return
-        step = 0.0 if self._last is None else at - self._end
-        if self._last is not None and at < self._last - TS_BACK_SECONDS:
-            self.part += 1
-        if abs(step) > STEP_SECONDS:
-            self.steps.append((len(self.at), step))
-        laid = self.part * PART_SECONDS + at
+        if self._last is not None:
+            if not self._usual and self.end == self._last:
+                # How long a packet is was not said: as long as to the next.
+                self._usual = max(0.0, at - self._last)
+                self.end, self._played = at, self._played + self._usual
+            step = at - self.end
+            if at < self._last - TS_BACK_SECONDS:
+                self.closed.append(self.closed[-1] - step)
+                self.steps.append(Step(len(self.at), step, 1))
+            elif abs(step) > STEP_SECONDS:
+                self.steps.append(Step(len(self.at), step))
+            else:
+                # The same again is how this stream writes its times.
+                if abs(step - self._off) > ROUNDING_SECONDS and abs(step) > ROUNDING_SECONDS:
+                    self._stepped_a_little(step)
+                self._off = step
+                self._usual = at - self._last
+        lasts = lasts or self._usual
+        laid = (len(self.closed) - 1) * PART_SECONDS + at
         if not self.at or laid - self.at[-1] >= KEEP_SECONDS:
+            if picture is not None and self.first is None:
+                self.first = len(self.at)
+            if picture != self._picture:
+                self._picture, self.fresh = picture, len(self.at)
             self.index.append(self.count - 1)
             self.at.append(laid)
             self.beside.append(0.0 if picture is None else at - picture)
             self.played.append(self._played)
-        self._last, self._end = at, at + lasts
+        self._last, self.end = at, at + lasts
         self._played += lasts
 
-    def picture_stepped(self, step: float) -> None:
-        """The picture's clock was set back, by `step` seconds."""
-        if self.at:
-            self.steps.append((len(self.at), step))
+    def picture_stepped(self, step: float, part: bool) -> None:
+        """The picture's clock was set back, by `step` seconds, which starts a
+        new `part` or not."""
+        if not self.at:
+            return
+        if part:
+            self.steps.append(Step(len(self.at), -step, -1))
+        else:
+            self._stepped_a_little(-step)
+
+    def _stepped_a_little(self, step: float) -> None:
+        if abs(self._small) < ROUNDING_SECONDS:
+            self._since = len(self.at)
+        self._small += step
+        if abs(self._small) > STEP_SECONDS:
+            self.steps.append(Step(len(self.at), self._small, since=self._since))
+            self._small = 0.0
+
+    def place(self, i: int, start: float) -> float:
+        """Where the packet kept `i` is, in seconds from the file's `start`, the
+        clock brought on where it starts over."""
+        part = round(self.at[i] / PART_SECONDS)
+        return clock_time(self.at[i]) + self.closed[part] - start
 
 
 def clock_time(laid: float) -> float:
@@ -93,36 +173,248 @@ def clock_time(laid: float) -> float:
     return laid - PART_SECONDS * round(laid / PART_SECONDS)
 
 
-def _disagree(sound: Sound, name: str, start: float) -> str | None:
-    """Why the source's clocks contradict each other, None where they don't.
-    `start`: the file's own start."""
-    moved, played = 0.0, sound.played
-    # Steps close to each other are one: both clocks' where recordings are joined.
-    together: list[list[tuple[int, float]]] = []
-    for i, step in sound.steps:
-        if 0 < i < len(played):
-            if together and played[i] - played[together[-1][-1][0]] < BESIDE_SECONDS:
-                together[-1].append((i, step))
-            else:
-                together.append([(i, step)])
-    for steps in together:
-        first, last = steps[0][0], steps[-1][0]
-        before = bisect.bisect_left(played, played[first] - BESIDE_SECONDS)
-        after = bisect.bisect_right(played, played[last] + BESIDE_SECONDS)
-        moved += median(sound.beside[last:after]) - median(sound.beside[before:first])
-        if abs(moved) > AGREE_SECONDS:
-            return (f"the source's clocks contradict each other at "
-                    f"{clock_time(sound.at[first]) - start:.2f} s: {name} moves "
-                    f"{abs(moved):.2f} s against the picture")
+@dataclass
+class _Moved:
+    """The sound's clock against the picture's, from before the packet kept
+    `first` to `last` on: `by` seconds, as the steps between add up. `joined`:
+    both clocks start over there."""
+    first: int
+    last: int
+    by: float
+    joined: bool = False
+
+
+def _moves_of(sound: Sound) -> list[_Moved]:
+    """Each step of `sound`; where both clocks start over near each other, those
+    of the one join are one, taken over the stretch between."""
+    moves: list[_Moved] = []
+    steps, n = sound.steps, 0
+    while n < len(steps):
+        step, apart, m, joined = steps[n], 0, n, False
+        if step.part and step.before:
+            while m < len(steps):
+                apart += steps[m].part
+                if apart == 0:
+                    break
+                m += 1
+            joined = (m < len(steps) and steps[m].before < len(sound.at)
+                      and sound.played[steps[m].before] - sound.played[step.before - 1]
+                      <= JOIN_SECONDS)
+            if not joined:
+                m = n
+        moves.append(_Moved(step.before if step.since is None else step.since, steps[m].before,
+                            sum(s.by for s in steps[n:m + 1]), joined))
+        n = m + 1
+    return [m for m in moves if 0 < m.first and m.last < len(sound.at)]
+
+
+class _Lead:
+    """How far a sound's clock lies from the picture's beside it in the file,
+    and how much that varies of itself."""
+
+    def __init__(self, sound: Sound, moves: list[_Moved]) -> None:
+        self.x, self.y = sound.played, sound.beside
+        self.lo, self.hi = sound.first if sound.first is not None else len(self.x), sound.fresh
+        xs, ys = self.x, self.y
+        self.sums = [array("d", accumulate(v, initial=0.0)) for v in (
+            xs, ys, (a * b for a, b in zip(xs, ys, strict=True)), (a * a for a in xs))]
+        # The stretches in which nothing steps.
+        self.clean: list[tuple[float, float]] = []
+        since = self.lo
+        for m in moves:
+            if since < m.first - 1:
+                self.clean.append((xs[since], xs[m.first - 1]))
+            since = max(since, m.last)
+        if since < self.hi - 1:
+            self.clean.append((xs[since], xs[self.hi - 1]))
+        self.known: dict[tuple, float | None] = {}
+        self.spreads: dict[float, float | None] = {}
+
+    def _level(self, i: int, j: int, edge: float | None) -> float | None:
+        """The lead over the packets kept `i` to `j`: their mean, or where the
+        line through them stands at `edge`."""
+        n = j - i
+        if n < 3:
+            return None
+        x, y, xy, xx = (s[j] - s[i] for s in self.sums)
+        if edge is None:
+            return y / n
+        spread = xx - x * x / n
+        slope = (xy - x * y / n) / spread if spread > 1e-9 else 0.0
+        return y / n + slope * (edge - x / n)
+
+    def _moved(self, left: tuple[int, int], right: tuple[int, int], line: bool) -> float | None:
+        a = self._level(*left, self.x[left[1] - 1] if line else None)
+        b = self._level(*right, self.x[right[0]] if line else None)
+        return None if a is None or b is None else b - a
+
+    def _varies(self, before: float, after: float, gap: float, line: bool) -> float | None:
+        """How far the lead moves of itself between a window of `before` seconds
+        and one of `after`, `gap` between them: nearly the most over the places
+        where nothing steps; None where those are too few to say."""
+        key = (round(before, 1), round(after, 1), round(gap, 1), line)
+        if key not in self.known:
+            long = before + gap + after
+            free = [(a, b - long) for a, b in self.clean if b - long > a]
+            room = sum(b - a for a, b in free)
+            said: list[float] = []
+            if room >= long / 2:
+                for a, b in free:
+                    places = max(1, round(PLACES * (b - a) / room))
+                    for k in range(places):
+                        at = a + (b - a) * (k + 0.5) / places
+                        cuts = [bisect.bisect_left(self.x, v) for v in (
+                            at, at + before, at + before + gap, at + long)]
+                        moved = self._moved((cuts[0], cuts[1]), (cuts[2], cuts[3]), line)
+                        if moved is not None:
+                            said.append(abs(moved))
+            said.sort()
+            self.known[key] = (said[int(0.98 * (len(said) - 1))] if len(said) >= FEW_PLACES
+                               else None)
+        return self.known[key]
+
+    def _spread(self, window: float) -> float | None:
+        """How far the lead, over windows of that length, goes in the whole
+        file, whatever steps in it."""
+        key = round(window, 1)
+        if key not in self.spreads:
+            a, b = (self.x[self.lo], self.x[self.hi - 1] - window) if self.hi > self.lo else (0, -1)
+            levels = [self._level(bisect.bisect_left(self.x, at),
+                                  bisect.bisect_left(self.x, at + window), None)
+                      for at in (a + (b - a) * k / PLACES for k in range(PLACES + 1))
+                      ] if b > a else []
+            levels = [v for v in levels if v is not None]
+            self.spreads[key] = max(levels) - min(levels) if len(levels) >= FEW_PLACES else None
+        return self.spreads[key]
+
+    def edge(self, move: _Moved) -> bool:
+        """Whether `move` lies ahead of the first picture in the file or behind
+        the last, or next to them."""
+        lo, hi = min(self.lo, len(self.x) - 1), min(self.hi, len(self.x) - 1)
+        return (self.x[move.first - 1] - self.x[lo] < LEAST_WINDOW
+                or self.x[hi] - self.x[move.last] < LEAST_WINDOW)
+
+    def at(self, move: _Moved, since: int, until: int) -> tuple[float, float] | None:
+        """(how far the lead moved over `move`, how much it varies of itself)
+        between the packets kept `since` and `until`, nothing else stepping
+        there; None where no picture lies beside the sound on both sides."""
+        since, until = max(since, self.lo), min(until, self.hi)
+        if since >= move.first or until <= move.last:
+            return None
+        x = self.x
+        ahead, behind = x[move.first - 1] - x[since], x[until - 1] - x[move.last]
+        if min(ahead, behind) < LEAST_WINDOW:
+            return None
+        gap = max(0.0, move.by) + x[move.last] - x[move.first]
+        best: tuple[float, float] | None = None
+        for window in WINDOWS:
+            before, after = min(window, ahead), min(window, behind)
+            left = (bisect.bisect_left(x, x[move.first - 1] - before), move.first)
+            right = (move.last, bisect.bisect_right(x, x[move.last] + after))
+            for line in (False, True):
+                moved = self._moved(left, right, line)
+                varies = self._varies(before, after, gap, line)
+                if moved is not None and varies is not None and (best is None or varies < best[1]):
+                    best = moved, varies
+            if best is None and (spread := self._spread(min(before, after))) is not None:
+                moved = self._moved(left, right, False)
+                best = None if moved is None else (moved, spread)
+        return best and (best[0], max(best[1], STEADY_SECONDS))
+
+
+def _told(by: float, found: tuple[float, float] | None, least: float) -> str | None:
+    """What a step of `by` seconds is, as the lead moved (_Lead.at): "lost", the
+    sound there is missing; "moved", its clock stepped alone; "unlike", neither
+    alone; None, not told. `least`: the shortest step that must not go unseen."""
+    if found is None:
+        return None
+    moved, varies = found
+    if abs(moved) <= TOLD / 2 * varies and min(abs(by), abs(least)) >= TOLD * varies:
+        return "lost"
+    if abs(moved) <= max(AGREE_SECONDS, TOLD * varies):
+        return None
+    return "moved" if abs(moved - by) <= TOLD * varies else "unlike"
+
+
+def _ends_together(sound: Sound, pictures: Sequence[float], frame: float) -> bool:
+    """Whether a sound that was there from the first of the `pictures` to the
+    last ends as far from them as it begins: nothing moved in between, though
+    its clock stepped. Said of clocks that never start over."""
+    if not pictures or len(sound.closed) > 1 or pictures[-1] >= PART_SECONDS / 2:
+        return False
+    return abs((sound.end - pictures[-1] - frame) - (sound.at[0] - pictures[0])
+               ) <= TOGETHER_SECONDS
+
+
+def _disagree(sound: Sound, name: str, start: float, pictures: Sequence[float] = (),
+              frame: float = 0.04) -> str | None:
+    """Why the source's clocks don't bear the proof out, None where they do.
+    `start`: the file's own; `pictures`: when they are shown, `frame` how long
+    one is."""
+    moves = _moves_of(sound)
+    if not moves:
+        return None
+    lead = _Lead(sound, moves)
+    ends = all(m.by > 0 for m in moves) and _ends_together(sound, pictures, frame)
+
+    def judged(first: int, last: int, by: float) -> tuple[str | None, tuple[float, float] | None]:
+        """The moves `first` to `last` as one of `by` seconds (_told)."""
+        move = _Moved(moves[first].first, moves[last].last, by)
+        found = lead.at(move, moves[first - 1].last if first else 0,
+                        moves[last + 1].first if last + 1 < len(moves) else len(sound.at))
+        if found is None and ends and by >= TOLD * TOGETHER_SECONDS and lead.edge(move):
+            return "lost", None
+        # Of several, the shortest of note must not be able to hide among them.
+        least = min((m.by for m in moves[first:last + 1] if abs(m.by) > AGREE_SECONDS),
+                    default=by, key=abs)
+        told = _told(by, found, least)
+        if moves[last].joined and told != "lost" and abs(by) <= AGREE_SECONDS:
+            # The lead of a recording is its own, and begins anew.
+            told = None
+        return told, found
+
+    # What the clocks moved in all, as far as nothing says that sound is
+    # missing, and since which move.
+    all_in, since, n = 0.0, 0, -1
+    while (n := n + 1) < len(moves):
+        move = moves[n]
+        told, found = judged(n, n, move.by)
+        if told == "lost":
+            continue
+        if abs(all_in) < ROUNDING_SECONDS:
+            all_in, since = 0.0, n
+        all_in += move.by
+        if told is None and abs(all_in) <= AGREE_SECONDS:
+            continue
+        if told is None and since < n:
+            # Several small ones: over the stretch from the first to this one.
+            told, found = judged(since, n, all_in)
+        # Sound missing here and again shortly after: both as one.
+        m, by = n, all_in
+        while (told is None and move.by > 0 and m + 1 < len(moves) and moves[m + 1].by > 0
+               and sound.played[moves[m + 1].first] - sound.played[move.last] <= WINDOWS[-1]):
+            m, by = m + 1, by + moves[m + 1].by
+            if judged(since, m, by)[0] == "lost":
+                told, n = "lost", m
+        if told == "lost":
+            all_in = 0.0
+            continue
+        where = f"{sound.place(move.first - 1, start):.2f} s"
+        if told == "moved" and found is not None:
+            return (f"the source's clocks contradict each other at {where}: {name} moves "
+                    f"{abs(found[0]):.2f} s against the picture")
+        return (f"{name}'s clock steps by {all_in:+.2f} s up to {where}, and it can't be told "
+                f"whether sound is missing there or lies apart from the picture")
     return None
 
 
 def _closed(sound: Sound, name: str, start: float) -> str | None:
     """Why a copy of an MPEG stream, whose reader closes a jump of one stream's
     clock, would have its sound apart from its picture; None where it won't."""
-    for i, step in sound.steps:
-        if step > TS_JUMP_SECONDS and i < len(sound.at):
-            return (f"{name} lacks {step:.2f} s before {clock_time(sound.at[i]) - start:.2f} s, "
+    for step in sound.steps:
+        if step.by > TS_JUMP_SECONDS and not step.part:
+            at = sound.place(step.before - 1, start)
+            return (f"{name} lacks {step.by:.2f} s after {at:.2f} s, "
                     f"which a reader of the file closes")
     return None
 
@@ -134,16 +426,26 @@ def _moved(sound: Sound, made: Sequence[float], pictures: Sequence[float],
     source's are shown, in order, and `by` how far each was moved."""
     if len(made) != sound.count:
         return f"{name} has {len(made)} packets, the source's {sound.count}"
-    worst, where = 0.0, 0.0
-    for place, laid in zip(sound.index, sound.at, strict=True):
-        at = made[place]
-        n = min(max(bisect.bisect_right(pictures, laid) - 1, 0), len(pictures) - 1)
-        apart = at - clock_time(laid) - by[n]
-        if abs(apart) > abs(worst):
-            worst, where = apart, clock_time(laid) - start
+    worst, where = 0.0, 0
+    # Of each part of the file its own pictures: from which on, to which.
+    parts: dict[int, tuple[int, int]] = {}
+    for i, (place, laid) in enumerate(zip(sound.index, sound.at, strict=True)):
+        part = round(laid / PART_SECONDS)
+        if part not in parts:
+            parts[part] = (bisect.bisect_left(pictures, (part - 0.5) * PART_SECONDS),
+                           bisect.bisect_left(pictures, (part + 0.5) * PART_SECONDS))
+        first, last = parts[part]
+        if first == last:
+            return (f"{name}'s clock starts over at {sound.place(i, start):.2f} s, and it can't "
+                    f"be told which pictures belong to it")
+        n = min(max(bisect.bisect_right(pictures, laid) - 1, first), last - 1)
+        apart = made[place] - clock_time(laid) - by[n]
+        if abs(apart) > abs(worst) + ROUNDING_SECONDS:
+            worst, where = apart, i
     if abs(worst) <= max(APART_SECONDS, APART_FRAMES * frame):
         return None
-    return f"{name} is {abs(worst):.2f} s apart from the picture at {where:.2f} s"
+    return (f"{name} is {abs(worst):.2f} s apart from the picture at "
+            f"{sound.place(where, start):.2f} s")
 
 
 def _moves(pictures: Sequence[float], shown: Sequence[float], rate: float) -> list[float]:
@@ -162,6 +464,24 @@ def _moves(pictures: Sequence[float], shown: Sequence[float], rate: float) -> li
     return by
 
 
+def _reasons(sounds: Sequence[Sound], start: float, closes: bool,
+             made: Sequence[Sequence[float]] | None, pictures: Sequence[float],
+             shown: Sequence[float], rate: float, frame: float) -> Iterator[str | None]:
+    by = _moves(pictures, shown, rate) if made is not None and pictures and shown else []
+    for n, sound in enumerate(sounds):
+        name = f"sound track {n + 1}"
+        if not sound.at:
+            if sound.count:
+                yield f"{name} has no times"
+            continue
+        yield _disagree(sound, name, start, pictures, frame)
+        if made is not None:
+            yield (_moved(sound, made[n], pictures, by, frame, name, start) if by
+                   else "the pictures have no times")
+        elif closes:
+            yield _closed(sound, name, start)
+
+
 def apart(sounds: Sequence[Sound], start: float, *, closes: bool,
           made: Sequence[Sequence[float]] | None = None,
           pictures: Sequence[float] = (), shown: Sequence[float] = (), rate: float = 1.0,
@@ -175,19 +495,5 @@ def apart(sounds: Sequence[Sound], start: float, *, closes: bool,
     one of the latter; `frame`: how long one of the source is."""
     if made is not None and len(made) != len(sounds):
         return f"{len(made)} of the source's {len(sounds)} sound tracks"
-    by = _moves(pictures, shown, rate) if made is not None and pictures and shown else []
-    for n, sound in enumerate(sounds):
-        name = f"sound track {n + 1}"
-        if not sound.at:
-            if sound.count:
-                return f"{name} has no times"
-            continue
-        why = _disagree(sound, name, start)
-        if why is None and made is None and closes:
-            why = _closed(sound, name, start)
-        if why is None and made is not None:
-            why = (_moved(sound, made[n], pictures, by, frame, name, start) if by
-                   else "the pictures have no times")
-        if why is not None:
-            return why
-    return None
+    return next((why for why in _reasons(sounds, start, closes, made, pictures, shown, rate, frame)
+                 if why is not None), None)
