@@ -137,6 +137,8 @@ CATALOG_ERROR_SECONDS = 300.0
 FIRST_DIR = "first"
 AGAIN_DIR = "again"
 TOP_FILE = "prepared.mkv"
+# Why a title made without sound has no proof that is ok (Plan.unproven).
+NO_SOUND = "sound ended before the start; left out"
 
 
 def _inbox_dir(packages_root: Path, item_id: str) -> Path:
@@ -800,15 +802,13 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     leaves_out = hidden and any(r.id == "v0" and r.mode == "encode" for r in plan.rungs)
     heard_from = (probe.get("start_time") or 0.0) if leaves_out else None
     over = sound_over_before_start(Path(item.path), probe) if leaves_out else ()
-    if over and len(over) == len(probe.get("audio") or []):
-        # No sound would be left: nothing is taken out, and the proof counts
-        # what was hidden as missing.
-        log.warning("transcoder.item.no_sound_from_the_start", item_id=item.id,
-                    tracks=len(over))
-        over, heard_from = (), None
-    elif over:
+    # With no track left the picture is made without sound, and no proof of
+    # it is ok: the original stays.
+    no_sound = bool(over) and len(over) == len(probe.get("audio") or [])
+    if over:
         log.warning("transcoder.item.sound_left_out", item_id=item.id, streams=list(over),
-                    why="ends before the start")
+                    why="ends before the start", sound_left=not no_sound)
+    plan = replace(plan, unproven=NO_SOUND if no_sound else "")
     listed = None
     if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
             and not plan.by_count):

@@ -119,6 +119,9 @@ them):
   * `verified`: what the read-through of the whole title found, null where
     none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands and
     every sound track lies to the picture as in the source (sync.apart);
+    false, too, where the title was made without sound because every track
+    ended before a cut file's start, read through or not (not read through:
+    `complete` false, no count);
     `why`: the reason it does not; `sampleDone`, `sampleFound`: `done` and
     `found` as the sample alone said them ("mixed" for fields it left as they
     are, "progressive" for whole frames, which `found` says only of a title
@@ -207,11 +210,12 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .decision import Encoders, Plan
+from .decision import Encoders, FieldsVerification, Plan
 from .ffmpeg import RungResult, fields_chain
 
 CONTRACT_VERSION = 1
@@ -252,8 +256,13 @@ def scan_record(plan: Plan) -> dict[str, Any]:
 
 def _verified(plan: Plan) -> dict[str, Any] | None:
     """The whole title's read-through (Plan.verification), null where the
-    sample's word needed none. A count that was not made is left out."""
+    sample's word needed none. A count that was not made is left out. Where
+    the plan holds why nothing is proven (Plan.unproven), not ok and saying
+    so, a read-through run or not."""
     v = plan.verification
+    if plan.unproven:
+        v = v or FieldsVerification(ok=False, complete=False)
+        v = replace(v, ok=False, why="; ".join(w for w in (v.why, plan.unproven) if w))
     if v is None:
         return None
     counts = {"frames": v.frames, "chunksInFields": v.chunks_in_fields,

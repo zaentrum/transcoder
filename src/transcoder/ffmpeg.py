@@ -579,8 +579,10 @@ def hides_its_start(path: Path, probe: dict[str, Any]) -> bool:
     start = probe.get("start_time") or 0.0
     pictures = subtitles = False
     sound: dict[str, list[float]] = {}  # when the hidden packets are, by sound stream
+    heard: set[str] = set()             # the streams listed at or after the start
     for kind, index, at in _first_packets(path, start):
         if at >= start:
+            heard.add(index)
             continue
         if kind == "video":
             pictures = True
@@ -589,8 +591,13 @@ def hides_its_start(path: Path, probe: dict[str, Any]) -> bool:
         elif kind == "audio":
             sound.setdefault(index, []).append(at)
     streams = {str(s.get("index")): s for s in probe.get("audio") or []}
-    return subtitles or any(pictures or _more_than_priming(streams.get(i, {}), times, start)
-                            for i, times in sound.items())
+    if subtitles or any(pictures or _more_than_priming(streams.get(i, {}), times, start)
+                        for i, times in sound.items()):
+        return True
+    # A track that holds nothing but what is hidden ended before the cut,
+    # however long before: no priming, which sound follows.
+    alone = sound.keys() - heard
+    return bool(alone) and any(str(i) in alone for i in sound_over_before_start(path, probe))
 
 
 def sound_over_before_start(path: Path, probe: dict[str, Any]) -> tuple[int, ...]:

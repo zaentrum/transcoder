@@ -336,14 +336,16 @@ Per item, in its [inbox](#inbox):
   can read as shown from the start, and that one is carried.
   A sound track with nothing at or after the start (it ended before the cut)
   is not carried, and the log says which (`transcoder.item.sound_left_out`).
-  Where that would leave no sound, none is taken out: the track comes out
-  empty, the log says so (`transcoder.item.no_sound_from_the_start`), the
-  proof counts its packets as missing and the packager fails the title.
+  Where that leaves no track, the picture is made without sound, as a player
+  shows such a file, and `scan.verified` is not ok and says `sound ended before
+  the start; left out`, so the original is kept.
   A cut is told by the packets of the file's first three seconds: a hidden
-  subtitle, hidden sound beside hidden pictures, or more hidden sound in one
+  subtitle, hidden sound beside hidden pictures, more hidden sound in one
   track than its encoder primes with (none for FLAC, ALAC, PCM, DTS and
   TrueHD; two packets for HE-AAC; for Opus what the stream says it skips;
-  else three). That much, with every picture shown, is priming and stays. A
+  else three), or a track with nothing but hidden packets (it ended before the
+  cut). Up to that much, with every picture shown and sound following it, is
+  priming and stays. A
   rung that copies the picture itself (a Dolby Vision 7 base layer) keeps what
   the picture holds, and its sound with it.
 - **Compatibility**: no `renditions.json` and no `prepared.mkv` means
@@ -1022,6 +1024,7 @@ handed over as made, `verified.ok` false and `why` the reason,
 | Was every sound packet moved in time as the picture beside it was? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s` |
 | Is every packet of every track there? Of a cut MP4, every packet from its start on: what it hides before is [left out](#rendition-contract-transcoder--packager) and not asked for | `sound track … has … packets, the source's …` |
 | Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s before … s, which a reader of the file closes` |
+| Is there sound at all? A [cut file](#rendition-contract-transcoder--packager) whose tracks all ended before its start is made without, and is not ok, read through or not | `sound ended before the start; left out` |
 
 A clock that steps alone leaves no way to know where the sound belongs: sound
 that is missing and a clock that runs on look the same in it, but the picture's

@@ -289,15 +289,22 @@ MOV = "mov,mp4,m4a,3gp,3g2,mj2"
 
 
 def _told(monkeypatch: pytest.MonkeyPatch, packets: list[tuple[int, float]],
-          audio: list[dict], start: float = 0.0) -> tuple[bool, list[str]]:
+          audio: list[dict], start: float = 0.0,
+          goes_on: bool = True, later: bool = False) -> tuple[bool, list[str]]:
     """hides_its_start over a listing made up here, of sound packets (stream,
-    when) alone; and the listing's command."""
-    said = "".join(f"packet|codec_type=audio|stream_index={i}|pts_time={at:.6f}\n"
-                   for i, at in packets)
+    when) alone, and, where each track `goes_on`, one of it past the start; with
+    `later`, one that only the listing of its whole stream reaches. And the last
+    listing's command."""
+    streams = {i for i, _ in packets}
+    if goes_on:
+        packets = [*packets, *((i, start + 0.02) for i in streams)]
     asked: list[str] = []
 
     def run(args: list[str], **_: object) -> subprocess.CompletedProcess:
         asked[:] = args
+        whole = [(i, start + 9.0) for i in streams if later and "-select_streams" in args]
+        said = "".join(f"packet|codec_type=audio|stream_index={i}|pts_time={at:.6f}\n"
+                       for i, at in [*packets, *whole])
         return subprocess.CompletedProcess(args, 0, said, "")
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -350,6 +357,17 @@ def test_the_hidden_packets_are_counted_track_by_track(monkeypatch: pytest.Monke
     assert not _told(monkeypatch, packets, tracks)[0]
 
 
+@pytest.mark.parametrize(("goes_on", "later", "told"), [
+    (True, False, False), (False, False, True), (False, True, False),
+], ids=["goes on", "ended", "begins late"])
+def test_a_track_of_nothing_but_what_is_hidden_is_no_priming(
+        monkeypatch: pytest.MonkeyPatch, goes_on: bool, later: bool, told: bool) -> None:
+    """It ended before the cut: its last packet is all that is left of it,
+    however long before, and no sound follows it to be primed."""
+    assert _told(monkeypatch, [(1, -1.1)], [_stream("aac")], goes_on=goes_on,
+                 later=later)[0] is told
+
+
 @pytest.mark.parametrize(("at", "told"), [(1.38, True), (1.4, False)])
 def test_what_is_hidden_lies_before_the_files_own_start(
         monkeypatch: pytest.MonkeyPatch, at: float, told: bool) -> None:
@@ -396,29 +414,52 @@ def test_a_sound_track_that_ended_before_the_cut_is_left_out(tmp_path: Path) -> 
     top = inbox / "prepared.mkv"
     assert [s["codec_name"] for s in ffprobe(top)["audio"]] == ["ac3"]
     assert abs(_sound_packets(top, 0)[0]) < PICTURE and _loud_seconds(top) < PICTURE
-    proof = json.loads((inbox / "renditions.json").read_text())["scan"]["verified"]
+    contract = json.loads((inbox / "renditions.json").read_text())
+    proof = contract["scan"]["verified"]
     assert proof["ok"] is True, proof
     [said] = [e for e in logs if e["event"] == "transcoder.item.sound_left_out"]
-    assert said["streams"] == [1]
+    assert said["streams"] == [1] and said["sound_left"] is True
 
 
 @needs_ffmpeg
-def test_the_only_sound_is_not_taken_out_though_it_ended_before_the_cut(tmp_path: Path) -> None:
-    """Nothing is dropped without a word: the track is carried, empty, the log
-    says so, and the proof counts its packets as missing."""
-    whole = _whole(tmp_path / "whole.mp4", audio=())
-    src = _cut(_and_a_track_that_ends(whole, 3.95, "flac"), at=4.0)
-    assert sound_over_before_start(src, ffprobe(src)) == (1,)
+@pytest.mark.parametrize("codecs", [("flac",), ("aac", "ac3")], ids=["the only one", "two"])
+@pytest.mark.parametrize(("at", "read_through"), [(4.0, True), (4.0, False), (CUT, True)],
+                         ids=["read through", "not read through", "read through in part"])
+def test_a_title_whose_sound_all_ended_before_the_cut_is_made_without_and_not_proven(
+        tmp_path: Path, codecs: tuple[str, ...], at: float, read_through: bool) -> None:
+    """As a player shows such a file: the picture, no sound track. The proof is
+    not ok and says why: of a title read through (cut on a key picture), of one
+    not read through, and beside what else the read-through says (cut inside a
+    group of pictures, pictures hidden)."""
+    whole_title = at == 4.0 and read_through
+    src = _whole(tmp_path / "whole.mp4", audio=())
+    for codec in codecs:
+        src = _and_a_track_that_ends(src, at - 1.1, codec).rename(tmp_path / f"{codec}.mp4")
+    src = _cut(src, at=at)
+    over = tuple(range(1, 1 + len(codecs)))
+    assert sound_over_before_start(src, ffprobe(src)) == over
 
     with capture_logs() as logs:
-        ok, client, inbox = _run(tmp_path, src, LADDER)
+        ok, client, inbox = _run_made_up(tmp_path, src, LADDER, read_through=read_through)
     assert ok, client.steps
     top = inbox / "prepared.mkv"
-    assert len(ffprobe(top)["audio"]) == 1 and _sound_packets(top, 0) == []
-    proof = json.loads((inbox / "renditions.json").read_text())["scan"]["verified"]
-    assert proof["ok"] is False and "sound track" in proof["why"], proof
-    [said] = [e for e in logs if e["event"] == "transcoder.item.no_sound_from_the_start"]
-    assert said["tracks"] == 1
+    assert ffprobe(top)["audio"] == []
+    shown = SECONDS - at
+    assert len(_picture(top)) == pytest.approx(shown * FPS, abs=1)
+    contract = json.loads((inbox / "renditions.json").read_text())
+    scan = contract["scan"]
+    proof = scan["verified"]
+    assert proof["ok"] is False, proof
+    why = "sound ended before the start; left out"
+    if at == CUT:
+        assert proof["why"].endswith(f"; {why}"), proof
+    else:
+        assert proof["why"] == why, proof
+    assert proof["complete"] is whole_title and ("frames" in proof) is read_through, proof
+    assert (proof["sampleDone"], proof["sampleFound"]) == ("none", "progressive"), proof
+    assert scan["found"] == "unexamined", scan
+    [said] = [e for e in logs if e["event"] == "transcoder.item.sound_left_out"]
+    assert said["streams"] == list(over) and said["sound_left"] is False
 
 
 @needs_ffmpeg

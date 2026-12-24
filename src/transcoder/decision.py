@@ -1944,6 +1944,9 @@ class Plan:
     verification: FieldsVerification | None = None
     # Whether it is read through at all (READ_THROUGH).
     read_through: bool = True
+    # Why the proof of this encode is not ok, whatever a read-through says and
+    # where none ran: it was made without any sound (worker._encode).
+    unproven: str = ""
 
     @property
     def made_progressive(self) -> str:
@@ -2060,7 +2063,8 @@ class Plan:
             return "mixed"
         if v is not None and v.found:
             return v.found
-        if f.found == "progressive" and (v is None or not (v.ok and v.frames and v.complete)):
+        if f.found == "progressive" and (
+                self.unproven or v is None or not (v.ok and v.frames and v.complete)):
             return FOUND_UNEXAMINED
         return self.sample_found
 
