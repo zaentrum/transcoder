@@ -56,6 +56,9 @@ python -m pytest
   software one will do); the three other Dolby Vision 5 cases make their own clip and need
   only a libx265 built for 10 bits.
 
+- `tests/test_read_errors.py` runs the worker over generated clips whose reads it makes
+  fail, or which it cuts short; those cases skip without `ffmpeg` 7, libx264 and libx265.
+
 ## Run it
 
 The transcoder runs inside the platform: the operator's chart starts it when the `Zaentrum`
@@ -93,6 +96,8 @@ answers ship; the tests' fake catalog and broker stand in for them.
 - No profile 5 sample ships, so the Dolby Vision 5 reshaping on a Vulkan device is not run.
 - On `build.yml`'s runner `tests/test_encode_real.py` encodes with the image's ffmpeg build,
   on no GPU.
+- No test makes a real storage fail: ffmpeg is given a shorter input and the words of a
+  failed read, and the transcoder's own reads raise.
 - No test talks to a real broker or catalog, or fetches an OIDC token.
 - The image (its ffmpeg 7.1, the Vulkan loader, the NVIDIA runtime's libraries) is built
   only by `image.yml`, on `main`, on tags and when started by hand; no test runs in it.

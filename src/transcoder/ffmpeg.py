@@ -2651,6 +2651,7 @@ def _dovi_nal_types(path: Path, frames: int = DOVI_CHECK_FRAMES) -> list[int]:
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
+    storage.judge("output check", result.stderr, path, failed=result.returncode != 0)
     units = (result.stdout or b"").split(b"\0\0\1")[1:]
     return sorted({unit[0] >> 1 & 0x3F for unit in units if unit} & set(DOVI_EL_RPU_NAL_TYPES))
 
@@ -2757,7 +2758,14 @@ def run_encode(
     if cpu_fallback is not None:
         why = _gpu_failure(result, stalled, outputs)
         if why is None and check is not None:
-            why = _checked(check, outputs, result.stderr)
+            try:
+                why = _checked(check, outputs, result.stderr)
+            except storage.StorageFailed as e:
+                # The file reads whole: it may be the GPU's decoding that
+                # stopped short, which the CPU's run tells.
+                if not e.moment:
+                    raise
+                why = e.reason
         if why is not None:
             for out in outputs:
                 out.partial.unlink(missing_ok=True)

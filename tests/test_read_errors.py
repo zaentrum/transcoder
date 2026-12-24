@@ -16,13 +16,21 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from test_fields_read_through import Run as ReadThrough
 from test_fields_real import _ffmpeg_major, _has, picture
 
 from transcoder import ffmpeg as ff
 from transcoder import lengths, storage, worker
-from transcoder.decision import CPU_ENCODERS, RungPlan, parse_ladder
+from transcoder.decision import (
+    CPU_ENCODERS,
+    FieldsVerification,
+    FieldsWindow,
+    RungPlan,
+    parse_ladder,
+)
 from transcoder.ffmpeg import EncodeSettings, ffprobe
 from transcoder.katalog import ClaimedItem
 from transcoder.sourcefile import read_source_file
@@ -156,6 +164,16 @@ def test_a_read_that_fails_halfway_is_waited_for(
 
 
 @needs_ffmpeg
+def test_a_storage_message_after_exit_code_0_is_not_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clip: Path,
+) -> None:
+    # The whole clip comes out, and the run says a read failed all the same.
+    runs = _short_reads(monkeypatch, EIO, at=str(SECONDS * 2))
+    error = Run(tmp_path, clip).waits()
+    assert runs == [0] and error.moment is True
+
+
+@needs_ffmpeg
 def test_a_healthy_title_costs_no_listing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clip: Path,
 ) -> None:
@@ -248,7 +266,7 @@ def test_a_read_through_that_stops_halfway_is_not_done(
     source = _clip(tmp_path / "marked.mkv", codec=HEVC, vf="setfield=tff")
     run = Run(tmp_path, source, "source:hevc")
     assert run() is True and run.steps[-1][0] == "not_applicable", run.steps
-    assert json.loads((run.inbox / "renditions.json").read_text())["verified"]["ok"]
+    assert json.loads((run.inbox / "renditions.json").read_text())["scan"]["verified"]["ok"]
     runs = _short_reads(monkeypatch, said)
     if down:
         _down(monkeypatch)
@@ -267,6 +285,81 @@ def test_a_probe_the_storage_failed_is_no_answer(
         args, returncode, "{}", f"{tmp_path / 'clip.mkv'}: {EIO}\n"))
     with pytest.raises(storage.StorageFailed):
         ffprobe(tmp_path / "clip.mkv")
+
+
+@pytest.mark.parametrize("run", [
+    lambda p: ff.hevc_field_pictures(p, "0:v:0"),
+    lambda p: ff.dovi_metadata_frames(p, 0),
+    lambda p: ff._source_packets(p, 0),
+    lambda p: ff._probe_colours(p),
+    lambda p: ff.cuda_frame_blocker(
+        p, SimpleNamespace(source=SimpleNamespace(bit_depth=8)), 0),
+], ids=["field pictures", "dolby vision", "packets", "output tags", "gpu preflight"])
+def test_every_tool_run_is_judged_however_it_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run,
+) -> None:
+    def fake(args, **kw):
+        said, out = f"Error during demuxing: {EIO}\n", "{}"
+        if not kw.get("text"):
+            said, out = said.encode(), b""
+        return subprocess.CompletedProcess(args, 0, out, said)
+
+    monkeypatch.setattr(ff.subprocess, "run", fake)
+    with pytest.raises(storage.StorageFailed):
+        run(tmp_path / "clip.mkv")
+
+
+def test_an_examination_the_storage_failed_judges_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The windows come out empty and say nothing; the file cannot be read.
+    monkeypatch.setattr(ff, "_idet_window",
+                        lambda *_a, **_k: (FieldsWindow(failed=True), "no frame read"))
+    _down(monkeypatch)
+    probe = {"video": {"codec_name": "mpeg2video", "width": 720, "height": 576,
+                       "avg_frame_rate": "25/1", "pix_fmt": "yuv420p"},
+             "video_index": 0, "duration_ms": 60_000}
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0")
+    with pytest.raises(storage.StorageFailed):
+        ff.examine_fields(source, probe)
+
+
+def test_an_mp4_that_counts_more_pictures_than_it_holds_ends_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cut, and the reader says nothing of it.
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"\0")
+    times = [n / 25 for n in range(150)]
+    monkeypatch.setattr(lengths, "_listed", lambda *_a: (times, 150, ""))
+    probe = {"container": "mov,mp4,m4a,3gp,3g2,mj2", "duration_ms": 12_000,
+             "video": {"duration": "12.000000", "nb_frames": "300"}}
+    why = lengths.read_of(source, probe, 25.0)(times, "")
+    assert why == ("the file ends before its end: its picture stops at 6.0 of 12.0 s; "
+                   "replace the file")
+    # A header that only says more, in a container that counts nothing, is none.
+    probe["container"] = "matroska,webm"
+    assert lengths.read_of(source, probe, 25.0)(times, "") is None
+
+
+def test_a_made_again_title_the_storage_fails_keeps_nothing_of_the_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real, writes = worker.write_contract, []
+
+    def fails_once(*a, **k):
+        writes.append(a)
+        if len(writes) == 1:
+            raise OSError(errno.EIO, EIO)
+        return real(*a, **k)
+
+    monkeypatch.setattr(worker, "write_contract", fails_once)
+    refused = FieldsVerification(ok=False, why="fields in the title", frames=200,
+                                 sample_done="progressive")
+    with pytest.raises(storage.StorageFailed):
+        ReadThrough(tmp_path, monkeypatch, "mpeg2video", [refused, refused])
+    assert not list((tmp_path / "inbox").rglob("*.mkv"))
 
 
 def test_a_title_is_not_judged_by_its_name_or_its_tags(tmp_path: Path) -> None:
@@ -344,6 +437,16 @@ def test_a_gpu_run_that_comes_out_short_is_made_again_on_the_cpu(
     results, _ = ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], check=check)
     assert ran == ["gpu", "cpu"] and results[0].decoder == "cpu"
     assert out.final.read_bytes() == b"cpu"
+    # A GPU run that stopped short of a file that reads whole is made again on
+    # the CPU as well, not waited for.
+    def stopped_short(outputs: list, _stderr: str) -> str | None:
+        if outputs[0].partial.read_bytes() == b"gpu":
+            raise storage.StorageFailed("v0 holds less", moment=True)
+        return None
+
+    ran.clear()
+    ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], check=stopped_short)
+    assert ran == ["gpu", "cpu"] and out.final.read_bytes() == b"cpu"
     # And the CPU's run is refused for good.
     with pytest.raises(ff.TranscodeError, match="too short; nothing handed off"):
         ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["gpu"], check=check)

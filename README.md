@@ -128,13 +128,17 @@ are listed, nothing decoded, and the source is read whole.
 | the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
 | a read of the file fails | waits, as above |
 
+A GPU run that comes out short is made again on the CPU first, as any GPU
+run that fails.
+
 A copy that is read through ([The read-through](#the-read-through)) is
 judged the same way by the frames read. A copy that needs no read-through
 is not read here: the packager reads it. A damaged picture in the middle of
 a title whose output reaches the source's end is no matter of length: it is
 what the read-through makes of it. A file whose header says no more than
-it holds (a cut MPEG-TS, which has no header to say more) cannot be told
-from a shorter title.
+it holds cannot be told from a shorter title: a cut MPEG-TS, which has no
+header to say more, or a cut AVI, whose length ffmpeg takes from what is
+there. Both are made as far as they go.
 
 ## Redelivered and retried events
 
