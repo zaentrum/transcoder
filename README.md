@@ -109,8 +109,8 @@ stays uncommitted and the file is looked at again every 30 s
 (`transcoder.storage.waiting`, for an extra
 `transcoder.extra.storage.waiting`); once it reads, the title is run again.
 That goes on for as long as the storage fails, and counts against nothing.
-One case is counted: a run that met such words, or came out short of what
-the source holds, while the file read whole right after it. After four such
+A run is counted where it met such words, or came out short of what the
+source holds, while the file read whole right after it. After four such
 runs in a row the title fails (`transcoder.storage.given_up`, for an extra
 `transcoder.extra.storage.given_up`): `… 4 runs failed while the file read
 whole; check the storage and the file, then try again`.
@@ -145,11 +145,13 @@ are listed, nothing decoded, and the source is read whole.
 | nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet) | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
 | a read of the file fails | waits, as above |
 
-The third from the end is a file that never got all of its bytes: its size
-is there, zeros from some place on. A TS's length is taken from what can be
-read, so this is asked too of a run that came out whole and says its reader
-lost its place (`could not find sync byte`, `invalid as first byte of an
-EBML number`). A damaged stretch the reader goes past is not this.
+A part at the end that cannot be read comes of a file that never got all of
+its bytes: its size is there, zeros from some place on. It is asked before a
+title is called done for a header that says more. A TS's length is taken
+from what can be read, so it is asked too of a run that came out whole and
+says its reader lost its place (`could not find sync byte`, `invalid as
+first byte of an EBML number`). A damaged stretch the reader goes past is not
+this.
 
 A GPU run that comes out short is made again on the CPU first, as any GPU
 run that fails.
