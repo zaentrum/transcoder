@@ -144,14 +144,19 @@ are listed, nothing decoded, and the source is read whole.
 | the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
 | nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet), and it is zeros | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
 | an encode's picture ends before the source's does, by more than the same second or share, though it holds as many seconds of picture | fails: `picture and sound would be … s apart: …` |
+| an encode's picture ends after its sound, by more than the same, and the source's does not | fails: `picture and sound would be … s apart: …` |
 | a read of the file fails | waits, as above |
 
-The last but one is asked because the sound is copied as it is: a picture
-that lost time the source's has runs ahead of it. It is asked of what is
-listed already, so it costs no read of its own, but where an MPEG stream's
-clock jumps: ffmpeg closes such a jump for each stream by itself, so the
-sound's packets are listed too, and what both jump over (steps over 9 s) is
-taken out of the source's end first.
+The two about picture and sound are asked because the sound is copied as it
+is: a picture that lost time the source's has runs ahead of it, one that ends
+long after it runs behind. Where a picture ends before the source's, the
+source's sound packets are listed too: its picture counts no further than its
+sound goes, so that a few packets of another clock at the end, or a jump of
+the picture's clock alone, are no time lost, and what picture and sound both
+jump over in an MPEG stream (steps over 9 s) is taken out of both. Where a
+picture ends after its sound, as the top rung's header says them, both of the
+source's are listed, and it may end after it by as much as theirs does. An
+ordinary title costs no read of the source for either.
 
 A part at the end that is zeros comes of a file that never got all of its
 bytes: its size is there, from some place on they never arrived. Fonts, an
@@ -670,11 +675,25 @@ chains keep the frames' own times, as does a plain encode: a gap stays a gap.
 A package whose frames had a gap is no proof of the original (`verified.ok`
 false).
 
-**A jump of an MPEG stream's clock.** ffmpeg closes a jump of more than 10 s,
-but the frame it meets the jump at keeps its own time, far ahead of all that
-follow. Every encode of an MPEG stream leaves that one frame out ahead of all
-else (`select`): a deinterlace would else drop every frame behind it, and the
-grid above would do the same.
+**A jump of an MPEG stream's clock.** ffmpeg keeps one correction of the
+times for the input file and adds it to every stream of it. It takes a step of
+more than 10 s forward, or of more than 0.1 s back, for a jump of the clock,
+and closes it. A jump picture and sound both make is closed once; one of more
+than 10 s that one of them makes alone is taken back at the other's next
+packet. The frame a forward jump is met at keeps its own time, far ahead of
+all that follow: every encode of an MPEG stream leaves that one frame out
+ahead of all else (`select`), else a deinterlace would drop every frame behind
+it, and the grid above would do the same.
+
+A sound clock set back by 0.1 to 10 s, the picture's not with it, moves the
+picture's times on by as much, and on the grid the picture would be late to
+the end. So a decimated MPEG title's packets, the sound's with the picture's,
+are listed once its run has ended (the read of the source that the
+read-through makes anyway), and where the sound's clock is set back further
+than the picture's, the title is made again with its frames counted, as
+`decimate` numbers them: the sound's steps move nothing then, and a gap in the
+picture's times is closed. A plain encode keeps the times ffmpeg gives it, and
+the check above fails one that would come out late.
 
 `fieldmatch` reads 8 bits a sample: ffmpeg cuts a deeper picture down ahead of
 it without a word, and the package's 10 bits would hold 8. So no source of
