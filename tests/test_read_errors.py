@@ -264,6 +264,126 @@ def test_the_longest_claim_of_a_header_counts(tags: dict, video: dict, end: int)
     assert lengths.declared_end(probe) == end
 
 
+def test_a_header_s_length_counts_from_the_file_s_start() -> None:
+    probe = {"start_time": "100.000000", "duration_ms": 10_000,
+             "video": {"tags": {"DURATION": "00:01:50.000000000"}}}
+    assert lengths.declared_end(probe) == 10
+    probe["video"] = {"start_time": "101.000000", "duration": "9.000000"}
+    assert lengths.declared_end(probe) == 10
+
+
+# --------------------------------------------- what counts as short, and as why
+def _pictures(seconds: float, at: float = 0) -> list[float]:
+    """The times of 25 pictures a second for `seconds`, from `at`."""
+    return [at + n / 25 for n in range(int(seconds * 25))]
+
+
+def _judged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, listed: list[float],
+            got: list[float], declared: float, *, said: str = "", start: float = 0,
+            video: dict | None = None, container: str = "matroska,webm") -> str | None:
+    """What becomes of a read that gave `got` of a source whose header says
+    `declared` seconds and whose packets are at `listed`."""
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0")
+    monkeypatch.setattr(lengths, "_listed", lambda *_a: (listed, len(listed), ""))
+    monkeypatch.setattr(lengths, "_read_to", lambda _path: None)
+    probe = {"container": container, "duration_ms": int(declared * 1000),
+             "start_time": str(start), "video": video or {}}
+    return lengths.read_of(source, probe, 25.0)(got, said)
+
+
+def test_a_long_film_may_be_short_by_its_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    whole, got = _pictures(10_000), _pictures(9_998.5)
+    assert _judged(monkeypatch, tmp_path, whole, got, 10_000) is None
+    # And no more than that: 2 s of 10000.
+    with pytest.raises(storage.StorageFailed):
+        _judged(monkeypatch, tmp_path, whole, _pictures(9_997), 10_000)
+
+
+def test_a_stretch_without_a_picture_is_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Nothing shown for 5 s in the middle of the source, and what was made of
+    # it runs straight on: all of its pictures are there.
+    listed = _pictures(5) + _pictures(5, at=10)
+    assert _judged(monkeypatch, tmp_path, listed, _pictures(10), 15) is None
+
+
+@pytest.mark.parametrize("said", [
+    "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] stream 0, offset 0x9: partial file",
+    "[matroska,webm @ 0x1] File ended prematurely",
+    "[in#0/matroska,webm @ 0x1] Error during demuxing: Invalid data",
+    "[in#0 @ 0x1] corrupt: truncated",
+])
+def test_a_word_of_the_reader_is_no_damaged_picture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str,
+) -> None:
+    # The source holds more than was read: it is not damaged for these words.
+    with pytest.raises(storage.StorageFailed) as raised:
+        _judged(monkeypatch, tmp_path, _pictures(12), _pictures(5), 12, said=said)
+    assert raised.value.moment
+
+
+@pytest.mark.parametrize(("more", "cut"), [(16, False), (17, True)])
+def test_an_mp4_may_count_a_few_more_pictures_than_it_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, more: int, cut: bool,
+) -> None:
+    times = _pictures(6)
+    why = _judged(monkeypatch, tmp_path, times, times, 12, container="mov,mp4,m4a,3gp,3g2,mj2",
+                  video={"nb_frames": str(len(times) + more)})
+    assert (why is not None) is cut
+
+
+def test_where_a_cut_file_s_picture_stops_counts_from_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The packets' times are the file's, a read's count from its start.
+    why = _judged(monkeypatch, tmp_path, _pictures(6, at=100), _pictures(6), 12, start=100,
+                  said="[matroska,webm @ 0x1] File ended prematurely")
+    assert why is not None and "its picture stops at 6.0 of 12.0 s" in why
+
+
+def test_only_the_pictures_a_player_shows_are_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = ["packet|pts_time=0.000000|flags=__", "packet|pts_time=0.040000|flags=K__",
+             "packet|pts_time=0.080000|flags=_D_", "packet|pts_time=0.120000|flags=__C",
+             "packet|pts_time=N/A|dts_time=0.160000|flags=___", "stream|index=0"]
+    monkeypatch.setattr(lengths, "_ffprobe", lambda *_a: subprocess.CompletedProcess(
+        [], 0, "\n".join(lines) + "\n", ""))
+    times, count, said = lengths._listed(Path("clip.ts"), "v:0", None)
+    assert times == [0.04, 0.16] and count == 5 and said == ""
+
+
+def test_every_output_is_held_against_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0")
+    outputs = [SimpleNamespace(partial=tmp_path / f"{n}.partial", rung=SimpleNamespace(id=n))
+               for n in ("v0", "v1")]
+    monkeypatch.setattr(lengths, "_made_end", lambda path, _w: 12.0 if "v0" in path.name else 5.0)
+    monkeypatch.setattr(lengths, "_listed", lambda path, *_a: (
+        (_pictures(5) if "v1" in path.name else _pictures(12)), 300, ""))
+    check = lengths.check_of(source, {"duration_ms": 12_000, "video": {}})
+    with pytest.raises(storage.StorageFailed, match="v1 holds 5.0 of 12.0 s"):
+        check(outputs, "")
+
+
+@pytest.mark.parametrize(("down", "moment"), [(False, True), (True, False)],
+                         ids=["reads again", "still down"])
+def test_an_error_of_its_own_counts_as_a_moment_only_once_the_file_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, down: bool, moment: bool,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0")
+    if down:
+        _down(monkeypatch)
+    with pytest.raises(storage.StorageFailed) as raised:
+        storage.raise_if_storage("x", OSError(errno.EIO, EIO), reads=source)
+    assert raised.value.moment is moment
+
+
 def test_a_run_that_found_the_storage_down_starts_the_count_again() -> None:
     waits, place = worker.StorageWaits(), (0, 0, b"")
     brief, down = storage.StorageFailed("x", moment=True), storage.StorageFailed("x")
@@ -314,7 +434,7 @@ def _reader_at(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, size: int, la
     source = tmp_path / "clip.mkv"
     with source.open("wb") as f:
         f.truncate(size)
-    times = [n / 25 for n in range(150)]
+    times = _pictures(6)
     monkeypatch.setattr(lengths, "_listed", lambda *_a: (times, len(times), ""))
     monkeypatch.setattr(lengths, "_ffprobe", lambda *_a: subprocess.CompletedProcess(
         [], 0, f"packet|size=100|pos=0\npacket|{last}\npacket|size=9|pos=N/A\n", ""))
@@ -582,7 +702,10 @@ def test_a_run_waits_until_its_folder_takes_a_file(
     failed = storage.StorageFailed("encode: …", writes=tmp_path / "not yet there")
     assert failed.still() is None
 
-    def fails(**_k):
+    def fails(dir: Path, **_k):  # TemporaryFile's own name for it
+        # The folder is not there yet: the one above it is asked.
+        if not dir.exists():
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
         raise OSError(error, os.strerror(error))
 
     monkeypatch.setattr(storage.tempfile, "TemporaryFile", fails)
@@ -708,6 +831,15 @@ def test_a_gpu_run_that_comes_out_short_is_made_again_on_the_cpu(
     ran.clear()
     ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], check=stopped_short)
     assert ran == ["gpu", "cpu"] and out.final.read_bytes() == b"cpu"
+
+    # While the storage is down the CPU's run would meet it too: it waits.
+    def down(_outputs: list, _stderr: str) -> str | None:
+        raise storage.StorageFailed("v0: a read failed")
+
+    ran.clear()
+    with pytest.raises(storage.StorageFailed):
+        ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], check=down)
+    assert ran == ["gpu"] and not out.partial.exists()
     # What the CPU's run says of the storage counts as the GPU's does.
     source = tmp_path / "clip.mkv"
     source.write_bytes(b"\0")

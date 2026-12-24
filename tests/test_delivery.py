@@ -833,6 +833,22 @@ def test_no_run_is_made_while_the_storage_does_not_give_the_file(
     assert broker.did("commit") == [("commit", 0)]
 
 
+def test_a_message_taken_again_starts_its_counts_again(loop: Loop) -> None:
+    # Three runs fail and the fourth does it, twice over at one place of the
+    # partition (a broker that lost its log gives an offset out again).
+    def run(work, _steps, _inbox, _settings) -> bool:
+        loop.encodes.append(work.id)
+        if len(loop.encodes) % 4:
+            raise storage.StorageFailed("encode: Input/output error", moment=True)
+        return False  # over, with no step written: the message runs again
+
+    loop.monkeypatch.setattr(loop.module, "_process_one", run)
+    broker = guarded(loop.broker(messages=2))
+    broker.messages[1] = Message(loop.trigger(), 0)
+    loop.run(broker)
+    assert "failed" not in loop.catalog.writes and len(loop.encodes) >= 8
+
+
 def _one_bad_place(monkeypatch: pytest.MonkeyPatch, at: list[int]) -> None:
     """One place of every file, byte at[0], never reads (None: all of it does)."""
 
