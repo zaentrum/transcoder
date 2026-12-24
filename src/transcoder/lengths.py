@@ -194,13 +194,15 @@ class _Source:
             return f"{what}: its pictures, or the source's, could not be listed"
         held, got = covered(times), covered(got_times)
         lengths = f"{what} holds {got:.1f} of {held:.1f} s of picture"
+        # What the tools said, without the file's own name.
+        ran, listed = ("\n".join(storage.own_words(text, self.path)) for text in (stderr, said))
         if held > got + slack(held):
-            error = decode_error(stderr)
+            error = decode_error(ran)
             if error and error not in _UNREAD:
                 return f"{lengths}: the file is damaged ({error}); replace it"
             raise storage.StorageFailed(f"{lengths}, and the file reads whole", reads=self.path,
                                         moment=True)
-        words = (stderr + said).lower()
+        words = f"{ran}\n{listed}".lower()
         containers = (self.probe.get("container") or "").split(",")
         declared_count = _number((self.probe.get("video") or {}).get("nb_frames"))
         if (any(w in words for w in EARLY_END_WORDS)

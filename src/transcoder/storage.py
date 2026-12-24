@@ -75,16 +75,22 @@ def is_storage_error(error: BaseException | None) -> bool:
     return False
 
 
-def said_failed(stderr: str | bytes | None, *paths: Path) -> str | None:
-    """The line in which a tool says a read or a write of its failed, None for
-    none. `paths`: the files it was given, whose names are no words of its."""
+def own_words(stderr: str | bytes | None, *paths: Path) -> list[str]:
+    """The lines a tool says in its own words: not those in which it repeats
+    what a file is called and says of itself, and without the names of the
+    `paths` it was given."""
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", "replace")
-    for line in (stderr or "").splitlines():
-        if line.startswith(_OF_THE_FILE):
-            continue
-        for path in paths:
-            line = line.replace(str(path), "")
+    lines = [line for line in (stderr or "").splitlines() if not line.startswith(_OF_THE_FILE)]
+    for path in paths:
+        lines = [line.replace(str(path), "") for line in lines]
+    return lines
+
+
+def said_failed(stderr: str | bytes | None, *paths: Path) -> str | None:
+    """The line in which a tool says a read or a write of its failed, None for
+    none. `paths`: the files it was given."""
+    for line in own_words(stderr, *paths):
         if any(words in line for words in STORAGE_WORDS):
             return line.strip()[-300:]
     return None

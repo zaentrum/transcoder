@@ -424,6 +424,30 @@ def test_an_mp4_that_counts_more_pictures_than_it_holds_ends_early(
     assert lengths.read_of(source, probe, 25.0)(times, "") is None
 
 
+@pytest.mark.parametrize(("said", "refused"), [
+    # A line that names the file, and what a tool says of the file's tags, are
+    # none of its words,
+    ("{path}: corrupt input packet in stream 0", None),
+    ("  Metadata:\n    title           : truncated", None),
+    # these are.
+    ("[matroska,webm @ 0x1] File ended prematurely", "the file ends before its end"),
+    ("[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] stream 0, offset 0x9: partial file",
+     "the file ends before its end"),
+])
+def test_a_title_s_name_is_no_word_of_the_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str, refused: str | None,
+) -> None:
+    source = tmp_path / "truncated.mkv"
+    source.write_bytes(b"\0")
+    times = [n / 25 for n in range(150)]
+    probe = {"container": "matroska,webm", "duration_ms": 12_000, "video": {}}
+    said = said.format(path=source)
+    for of_run, of_listing in ((said, ""), ("", said)):
+        monkeypatch.setattr(lengths, "_listed", lambda *_a, e=of_listing: (times, 150, e))
+        why = lengths.read_of(source, probe, 25.0)(times, of_run)
+        assert why is None if refused is None else refused in why
+
+
 def test_a_made_again_title_the_storage_fails_keeps_nothing_of_the_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
