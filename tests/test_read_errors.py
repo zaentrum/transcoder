@@ -295,7 +295,14 @@ def test_a_probe_the_storage_failed_is_no_answer(
     lambda p: ff._probe_colours(p),
     lambda p: ff.cuda_frame_blocker(
         p, SimpleNamespace(source=SimpleNamespace(bit_depth=8)), 0),
-], ids=["field pictures", "dolby vision", "packets", "output tags", "gpu preflight"])
+    lambda p: ff._probe_video(p),
+    lambda p: ff._read_window(p.parent, p, "0:v:0", None, 200),
+    lambda p: ff._count_video_packets(p),
+    lambda p: ff._stream_facts(p),
+    lambda p: ff._dovi_nal_types(p),
+], ids=["field pictures", "dolby vision", "packets", "output tags", "gpu preflight",
+        "output size", "a window of fields", "output packets", "output stream",
+        "unit types"])
 def test_every_tool_run_is_judged_however_it_ended(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run,
 ) -> None:
@@ -308,6 +315,18 @@ def test_every_tool_run_is_judged_however_it_ended(
     monkeypatch.setattr(ff.subprocess, "run", fake)
     with pytest.raises(storage.StorageFailed):
         run(tmp_path / "clip.mkv")
+
+
+def test_the_read_of_a_made_files_parameter_sets_is_judged_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake(args, **_kw):
+        said = f"{EIO}\n" if "trace_headers" in args else ""
+        return subprocess.CompletedProcess(args, 0, '{"streams": [{"codec_name": "hevc"}]}', said)
+
+    monkeypatch.setattr(ff.subprocess, "run", fake)
+    with pytest.raises(storage.StorageFailed):
+        ff._stream_facts(tmp_path / "clip.mkv")
 
 
 def test_an_examination_the_storage_failed_judges_nothing(
@@ -513,6 +532,22 @@ def test_a_gpu_run_that_comes_out_short_is_made_again_on_the_cpu(
     ran.clear()
     ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], check=stopped_short)
     assert ran == ["gpu", "cpu"] and out.final.read_bytes() == b"cpu"
+    # What the CPU's run says of the storage counts as the GPU's does.
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0")
+
+    def cpu_says(args: list[str], *more, **kw):
+        result, stalled = watched(args, *more, **kw)
+        result.stderr = f"{EIO}\n" if args[-1] == "cpu" else ""
+        return result, stalled
+
+    monkeypatch.setattr(ff, "_run_watched", cpu_says)
+    ran.clear()
+    with pytest.raises(storage.StorageFailed):
+        ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], source=source,
+                      check=check)
+    assert ran == ["gpu", "cpu"] and not out.partial.exists()
+    monkeypatch.setattr(ff, "_run_watched", watched)
     # And the CPU's run is refused for good.
     with pytest.raises(ff.TranscodeError, match="too short; nothing handed off"):
         ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["gpu"], check=check)
