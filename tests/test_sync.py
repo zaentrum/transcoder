@@ -8,6 +8,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import fieldcode as fc
 import pytest
@@ -23,6 +24,7 @@ from test_film_times import (
     needs_ffmpeg,
 )
 
+from transcoder import ffmpeg as ff
 from transcoder import sync
 
 # ------------------------------------------------- made titles, through the worker
@@ -226,8 +228,37 @@ def test_a_track_that_is_not_there_whole_is_no_proof() -> None:
     late = [t + 1 for t in PICTURES]
     said = sync.apart([sound, sound], 0.0, closes=True, made=[PICTURES, late], **kw)
     assert said is not None and said.startswith("sound track 2 is 1.00 s apart")
+    # Nothing to hold the sound against.
+    for missing in ("pictures", "shown"):
+        assert _why(sound, made=[PICTURES], **{**kw, missing: ()}) == "the pictures have no times"
     # One time that is not said is left out.
     assert _why(sound, made=[[math.nan, *PICTURES[1:]]], **kw) is None
+
+
+@pytest.mark.parametrize(("by", "proof"), [(0.2, True), (0.3, False)])
+def test_a_slow_picture_leaves_the_sound_more_room(by: float, proof: bool) -> None:
+    # 10 pictures a second: a frame and a half says little of a step.
+    slow = PICTURES[::2]
+    sound = _sound(_clock())
+    said = _why(sound, made=[[t + by for t in PICTURES]], pictures=slow, shown=slow, frame=0.1)
+    assert (said is None) is proof, said
+
+
+@pytest.mark.parametrize(("codec", "laid", "read", "shown"), [
+    # Each picture two packets, a field each, as H.264 has them; and ahead of
+    # the first keyframe five pictures no decoder reads.
+    ("h264", [t + half for t in PICTURES for half in (0, STEP / 2)], 1500, PICTURES),
+    ("mpeg2video", PICTURES, 1495, PICTURES[5:])], ids=["fields", "leading pictures"])
+def test_a_frame_made_is_held_against_the_picture_it_was_made_of(
+        codec: str, laid: list, read: int, shown: list) -> None:
+    src = SimpleNamespace(codec=codec, fps=25.0, clock_jumps=True)
+    packets = ff.SourcePackets(len(laid), sounds=(_sound(_clock()),), laid=tuple(laid))
+
+    def why(sound: list) -> str | None:
+        return ff._sound_apart(src, packets, read, ff.MadePackets(read, tuple(shown), (sound,)), 1)
+
+    assert why(PICTURES) is None
+    assert "0.15 s apart" in (why([t + 0.15 for t in PICTURES]) or "")
 
 
 @pytest.mark.parametrize(("lost", "closes", "proof"), [
