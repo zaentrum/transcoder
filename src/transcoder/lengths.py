@@ -20,7 +20,13 @@ from typing import Any
 
 from . import storage
 from .decision import JUMPING_CONTAINERS, STATISTICS_DURATION_TAGS
-from .ffmpeg import PACKETS_TIMEOUT, PROBE_TIMEOUT, TranscodeError, decode_error
+from .ffmpeg import (
+    PACKETS_TIMEOUT,
+    PROBE_TIMEOUT,
+    TranscodeError,
+    decode_error,
+    steps_back,
+)
 
 # Shorter is more than this short: a second, or for a long film its share (the
 # packager's measure).
@@ -28,9 +34,9 @@ SLACK_SECONDS = 1.0
 SLACK_SHARE = 0.0002
 # A longer stretch without a picture is not covered.
 HOLE_SECONDS = 0.5
-# ffmpeg closes a jump of an MPEG stream's clock longer than 10 s, each
-# stream's own; a little less is taken for one here, which only asks less of an
-# output.
+# ffmpeg closes a jump of an MPEG stream's clock longer than 10 s, with one
+# correction for the whole file; a little less is taken for one here, which only
+# asks less of an output.
 CLOSED_SECONDS = 9.0
 # What the reader of a container says of a file that ends early, and as well of
 # some reads that failed.
@@ -133,23 +139,35 @@ def _ffprobe(path: Path, args: list[str], timeout: float,
     return result
 
 
-def _made_end(path: Path, writes: Path) -> float | None:
-    """Where the picture of an output ends, as its header says it: of its tags
-    only DURATION, the one ffmpeg wrote itself (the source's others are copied
-    onto it)."""
-    result = _ffprobe(path, ["-select_streams", "v:0", "-show_entries",
+def _header_ends(path: Path, streams: str, writes: Path) -> list[float]:
+    """Where each of an output's `streams` ends, as its header says it: of its
+    tags only DURATION, the one ffmpeg wrote itself (the source's others are
+    copied onto it)."""
+    result = _ffprobe(path, ["-select_streams", streams, "-show_entries",
                              "stream=start_time,duration:stream_tags", "-of", "json"],
                       PROBE_TIMEOUT, writes)
     try:
-        video = json.loads(result.stdout)["streams"][0]
+        said = json.loads(result.stdout)["streams"]
     except (ValueError, LookupError, TypeError):
-        return None
-    tags = video.get("tags")
-    if tag := _tag_seconds(tags.get("DURATION") if isinstance(tags, dict) else None):
-        return tag
-    if duration := _number(video.get("duration")):
-        return (_number(video.get("start_time")) or 0.0) + duration
-    return None
+        return []
+    ends = []
+    for stream in said:
+        tags = stream.get("tags")
+        if tag := _tag_seconds(tags.get("DURATION") if isinstance(tags, dict) else None):
+            ends.append(tag)
+        elif duration := _number(stream.get("duration")):
+            ends.append((_number(stream.get("start_time")) or 0.0) + duration)
+    return ends
+
+
+def _made_end(path: Path, writes: Path) -> float | None:
+    """Where the picture of an output ends (_header_ends)."""
+    return next(iter(_header_ends(path, "v:0", writes)), None)
+
+
+def _made_sound_end(path: Path, writes: Path) -> float | None:
+    """Where the last of an output's sound ends (_header_ends)."""
+    return max(_header_ends(path, "a", writes), default=None)
 
 
 def _listed(path: Path, stream: str, writes: Path | None,
@@ -225,6 +243,8 @@ class _Source:
         self.declared = declared_end(probe)
         self.containers = (probe.get("container") or "").split(",")
         self.reader = _PAST_LOST_SYNC if "mpegts" in self.containers else []
+        self.jumping = any(c in self.containers for c in JUMPING_CONTAINERS)
+        self.start = _number(probe.get("start_time")) or 0.0
         self._packets: tuple[list[float], int, str] | None = None
         self._whole = False
 
@@ -232,6 +252,28 @@ class _Source:
     def last_byte(self) -> int | None:
         """_read_to() of the source, listed once for every output."""
         return _read_to(self.path, self.reader)
+
+    @cached_property
+    def sound_ends(self) -> list[tuple[float, float]]:
+        """Of each of the source's sound streams, as its packets say: where its
+        clock ends, seconds from the file's start and its steps back made
+        good, and the seconds of its jumps forward, which are in that."""
+        result = _ffprobe(self.path, [*self.reader, "-select_streams", "a", "-show_entries",
+                                      "packet=stream_index,pts_time,dts_time", "-of", "compact"],
+                          PACKETS_TIMEOUT, None)
+        heard: dict[str, list[float]] = {}
+        for line in result.stdout.splitlines():
+            kind, *pairs = line.split("|")
+            said = dict(p.split("=", 1) for p in pairs if "=" in p)
+            at = _number(said.get("dts_time"))
+            if at is None:
+                at = _number(said.get("pts_time"))
+            if kind == "packet" and at is not None:
+                heard.setdefault(said.get("stream_index", ""), []).append(at)
+        if not self.jumping:
+            return [(max(times) - self.start, 0.0) for times in heard.values()]
+        return [(times[-1] - self.start + steps_back(times), _jumps(times))
+                for times in heard.values()]
 
     def reached(self, end: float | None) -> bool:
         """Whether a picture that ends at `end` is as long as the header says
@@ -316,20 +358,50 @@ class _Source:
         output that came out short of the header's length, both listed
         already: one that lost that much time is such a one."""
         times = self.packets()[0]
-        end = times[-1] - (_number(self.probe.get("start_time")) or 0.0)
-        if any(c in self.containers for c in JUMPING_CONTAINERS) and (closed := _jumps(times)):
-            # ffmpeg closes each stream's jumps: what the sound, copied,
-            # loses with the picture keeps the two together. A jump of the
-            # picture's clock alone does not.
-            if self.probe.get("audio"):
-                closed = min(closed, _jumps(_listed(self.path, "a:0", None, self.reader)[0]))
-            end -= closed
+        end = times[-1] - self.start
+        if end - got_times[-1] > slack(end):
+            end = self._content_end(times)
         lost = end - got_times[-1]
         if lost <= slack(end):
             return None
         return (f"picture and sound would be {lost:.1f} s apart: the picture of {what} ends "
                 f"at {got_times[-1]:.1f} s, the original's at {end:.1f} s; encoding it again "
                 f"gives the same, so replace the file with one without gaps in its picture")
+
+    def _content_end(self, times: list[float]) -> float:
+        """Where the source's picture, `times` its pictures', ends as far as
+        it can be held against its sound: with its clock's jumps closed, and
+        no later than the sound does."""
+        end = times[-1] - self.start
+        jumped = _jumps(times) if self.jumping else 0.0
+        if not self.probe.get("audio") or not self.sound_ends:
+            return end - jumped
+        # ffmpeg corrects a jump once for the whole file: one the sound makes
+        # too is closed for both. One of the picture's clock alone is undone by
+        # the sound's next packet, and the picture then ends past the sound by
+        # the jump, which is no time of its own.
+        heard, sound_jumped = max((at - jumps, jumps) for at, jumps in self.sound_ends)
+        return min(end - min(jumped, sound_jumped), heard)
+
+    def after(self, picture: float, sound: float, what: str) -> str | None:
+        """Why the picture of `what`, which ends at `picture` and its sound at
+        `sound`, would be apart from it: the picture ends clearly after the
+        sound, and the source's clocks do not have it end as much after. None
+        where it is not so. The source's jumps stay in both ends: one both
+        clocks make moves both alike, and where its sound lost time, which
+        ffmpeg closes like a jump, its clocks still end together."""
+        if picture - sound <= slack(picture):
+            return None
+        times = self.packets()[0]
+        if not times or not self.sound_ends:
+            return None
+        heard = max(at for at, _jumped in self.sound_ends)
+        apart = picture - sound - max(0.0, times[-1] - self.start - heard)
+        if apart <= slack(picture):
+            return None
+        return (f"picture and sound would be {apart:.1f} s apart: the picture of {what} ends "
+                f"at {picture:.1f} s and its sound at {sound:.1f} s, which the original's do "
+                f"not; encoding it again gives the same, so replace the file")
 
 
 def check_of(source: Path, probe: dict[str, Any]) -> Callable[[list, str], str | None]:
@@ -341,16 +413,22 @@ def check_of(source: Path, probe: dict[str, Any]) -> Callable[[list, str], str |
     def check(outputs: list, stderr: str) -> str | None:
         for out in outputs:
             folder = out.partial.parent
-            if title.reached(_made_end(out.partial, folder)):
+            made = _made_end(out.partial, folder)
+            if title.reached(made):
                 # A header may say no more than can be read (a TS's length
                 # is taken from what is there).
                 if title.lost(stderr) and (why := title.stops()) is not None:
                     return why
-                continue
-            got = _listed(out.partial, "v:0", folder)[0]
-            why = title.short(got, out.rung.id, stderr)
-            if (why := why or title.apart(got, out.rung.id)) is not None:
-                return why
+            else:
+                got = _listed(out.partial, "v:0", folder)[0]
+                why = title.short(got, out.rung.id, stderr)
+                if (why := why or title.apart(got, out.rung.id)) is not None:
+                    return why
+            # The top rung carries the sound.
+            if out.rung.id == "v0" and made is not None and probe.get("audio"):
+                heard = _made_sound_end(out.partial, folder)
+                if heard is not None and (why := title.after(made, heard, out.rung.id)):
+                    return why
         return None
 
     return check

@@ -1,13 +1,25 @@
-"""An output whose picture lost time the source's has is not handed over: the
-sound is copied as it is, so the two would be apart (lengths.check_of)."""
+"""An output whose picture lost time the source's has, or ends long after its
+sound where the source's does not, is not handed over: the sound is copied as
+it is, so the two would be apart (lengths.check_of)."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_fields_real import _run
-from test_film_times import SECONDS, _film, _step, needs_ffmpeg
+from test_film_times import (
+    FILM,
+    LADDER,
+    PICTURE,
+    SECONDS,
+    _apart,
+    _film,
+    _step,
+    _stepped,
+    needs_ffmpeg,
+)
 
 from transcoder import ffmpeg as ff
 from transcoder import lengths
@@ -27,8 +39,44 @@ def test_a_picture_that_lost_time_is_not_handed_over(tmp_path: Path,
            "the original's at 14.0 s" in str(said), said
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize("after", [10, 19.8], ids=["halfway", "at the end"])
+def test_a_jump_of_the_pictures_clock_alone_is_no_time_lost(tmp_path: Path,
+                                                            after: float) -> None:
+    # The sound's next packet takes ffmpeg's correction back: what comes out is
+    # in step, though the source's picture times end 15 s after its sound's.
+    whole = _film(tmp_path / "whole.ts", seconds=20)
+    ok, client, inbox = _run(tmp_path, _stepped(whole, PICTURE, after, 15), ladder=LADDER)
+    assert ok, client.steps
+    # A jump at the very end leaves the film unexamined, at its own rate.
+    apart = _apart(whole, inbox / "prepared.mkv")
+    assert max(map(abs, apart)) <= FILM + 0.002, (min(apart), max(apart))
+
+
+@needs_ffmpeg
+def test_a_picture_that_ends_long_after_its_sound_is_not_handed_over(tmp_path: Path) -> None:
+    # 12 s of the sound lost: ffmpeg closes the gap in it, and the picture
+    # would end 12 s after it.
+    src = _film(tmp_path / "clip.ts", sound_at="aselect='not(between(t\\,4\\,16))'", seconds=20)
+    ok, client, inbox = _run(tmp_path, src, ladder=LADDER)
+    status, said = client.steps[-1]
+    assert not ok and status == "failed" and not inbox.exists()
+    assert "its sound at 8.0 s, which the original's do not" in str(said), said
+
+
 def _listed(monkeypatch: pytest.MonkeyPatch, times: list[float]) -> None:
     monkeypatch.setattr(lengths, "_listed", lambda *a, **k: (times, len(times), ""))
+
+
+def _title(monkeypatch: pytest.MonkeyPatch, picture: list[float],
+           sound: list[tuple[float, float]], container: str = "mpegts") -> lengths._Source:
+    """A title with these pictures' times and, of each of its sound streams,
+    where its clock ends and the seconds it jumps (_Source.sound_ends)."""
+    _listed(monkeypatch, picture)
+    title = lengths._Source(Path("x"), {"container": container, "duration_ms": 75_000,
+                                        "video": {}, "audio": [{}]})
+    title.sound_ends = sound
+    return title
 
 
 @pytest.mark.parametrize(("container", "made", "apart"), [
@@ -43,21 +91,100 @@ def test_a_picture_that_ends_before_the_originals_is_apart_from_the_sound(
     assert (why is not None) is apart, why
 
 
-@pytest.mark.parametrize(("container", "sound_jumps", "apart"), [
-    ("mpegts", True, False), ("matroska,webm", True, True),
-    # The picture's clock alone: ffmpeg closes it, and the sound stays.
-    ("mpegts", False, True)])
-def test_a_jump_ffmpeg_closes_for_both_is_no_time_lost(monkeypatch: pytest.MonkeyPatch,
-                                                      container: str, sound_jumps: bool,
-                                                      apart: bool) -> None:
-    jumped = [n / 25 for n in range(750)] + [45 + n / 25 for n in range(750)]
-    whole = [n / 25 for n in range(1875)]
+# 60 s of pictures, their clock 15 s on from 30 s; and one wrong time at the end.
+JUMPED = [n / 25 for n in range(750)] + [45 + n / 25 for n in range(751)]
+ONE_WRONG = [*(n / 25 for n in range(1500)), 75.0]
 
-    def listed(_path: Path, stream: str, *_a: object, **_k: object) -> tuple[list, int, str]:
-        times = jumped if sound_jumps or stream != "a:0" else whole
-        return times, len(times), ""
 
-    monkeypatch.setattr(lengths, "_listed", listed)
-    title = lengths._Source(Path("x"), {"container": container, "duration_ms": 75_000,
-                                        "video": {}, "audio": [{}]})
-    assert (title.apart([0.0, 60.0], "v0") is not None) is apart
+@pytest.mark.parametrize(("picture", "sound", "container", "apart"), [
+    # ffmpeg closes a jump both clocks make, once.
+    (JUMPED, [(75.0, 15.0)], "mpegts", False),
+    # Not in Matroska: a gap of both stays one.
+    (JUMPED, [(75.0, 0.0)], "matroska,webm", True),
+    # The picture's clock alone: ffmpeg takes its correction back.
+    (JUMPED, [(60.0, 0.0)], "mpegts", False),
+    # The picture's times go on 15 s past a hole, and the sound through it.
+    (JUMPED, [(75.0, 0.0)], "mpegts", True),
+    # A first sound stream that ends before the jump both make.
+    (JUMPED, [(20.0, 0.0), (75.0, 15.0)], "mpegts", False),
+    # Sound that runs on past the picture, both clocks jumping.
+    (JUMPED, [(85.0, 15.0)], "mpegts", False),
+    (ONE_WRONG, [(60.0, 0.0)], "mpegts", False),
+    (ONE_WRONG, [(60.0, 0.0)], "matroska,webm", False)],
+    ids=["both clocks", "both, in Matroska", "picture's clock", "a hole", "a short first sound",
+         "a long sound", "one wrong time", "one wrong time, in Matroska"])
+def test_the_originals_picture_counts_as_far_as_its_sound_is_there(
+        monkeypatch: pytest.MonkeyPatch, picture: list, sound: list, container: str,
+        apart: bool) -> None:
+    why = _title(monkeypatch, picture, sound, container).apart([0.0, 60.0], "v0")
+    assert (why is not None) is apart, why
+
+
+@pytest.mark.parametrize(("picture", "sound"), [
+    # The sound ends a little early itself.
+    ([n / 25 for n in range(1501)], [(58.0, 0.0)]),
+    # The first stream ends long before: the last one says how far.
+    (JUMPED, [(20.0, 0.0), (75.0, 15.0)])], ids=["a little early", "a short first sound"])
+def test_a_picture_lost_is_refused_where_a_sound_ends_early(
+        monkeypatch: pytest.MonkeyPatch, picture: list, sound: list) -> None:
+    title = _title(monkeypatch, picture, sound)
+    assert title.apart([0.0, 48.0], "v0") is not None
+
+
+@pytest.mark.parametrize(("picture", "sound", "made", "apart"), [
+    # The sound's end against the picture's: 60 s of picture, `made` of sound.
+    ([n / 25 for n in range(1501)], [(60.0, 0.0)], 48.0, True),
+    ([n / 25 for n in range(1501)], [(60.0, 0.0)], 59.2, False),
+    # The original's sound ends that early itself.
+    ([n / 25 for n in range(1501)], [(48.0, 0.0)], 48.0, False),
+    # Of two streams, the one that ends last.
+    ([n / 25 for n in range(1501)], [(8.0, 0.0), (60.0, 0.0)], 48.0, True),
+    # A jump both make is in both ends.
+    (JUMPED, [(75.0, 15.0)], 48.0, True),
+    # The picture's clock alone jumped: its end says nothing.
+    (JUMPED, [(60.0, 0.0)], 48.0, False)],
+    ids=["ends early", "about in step", "the original's too", "two streams", "both clocks",
+         "picture's clock"])
+def test_a_picture_that_ends_after_its_sound_where_the_originals_does_not_is_apart(
+        monkeypatch: pytest.MonkeyPatch, picture: list, sound: list, made: float,
+        apart: bool) -> None:
+    why = _title(monkeypatch, picture, sound).after(60.0, made, "v0")
+    assert (why is not None) is apart, why
+
+
+@pytest.mark.parametrize(("container", "ends"), [
+    ("mpegts", [(59.96, 0.0), (59.96, 15.04)]),
+    ("matroska,webm", [(51.96, 0.0), (59.96, 0.0)])])
+def test_where_the_sounds_clocks_end(monkeypatch: pytest.MonkeyPatch, container: str,
+                                     ends: list) -> None:
+    # 60 s of sound whose clock is set back 8 s at 10 s; 45 s of another whose
+    # clock is 15 s on from 30 s.
+    back = [n / 25 - (8 if n >= 250 else 0) for n in range(1500)]
+    on = [n / 25 + (15 if n >= 750 else 0) for n in range(1125)]
+    streams = {1: back, 2: on}
+    rows = [f"packet|stream_index={i}|pts_time={1.4 + t}|dts_time={1.4 + t}"
+            for i, times in streams.items() for t in times]
+    monkeypatch.setattr(lengths, "_ffprobe",
+                        lambda *a, **k: SimpleNamespace(stdout="\n".join(rows)))
+    title = lengths._Source(Path("x"), {"container": container, "start_time": "1.400000",
+                                        "video": {}})
+    got = title.sound_ends
+    assert [(round(a, 2), round(j, 2)) for a, j in got] == [
+        (round(a, 2), round(j, 2)) for a, j in ends]
+
+
+@pytest.mark.parametrize(("sound", "asked"), [([{}], ["v0"]), ([], [])], ids=["sound", "none"])
+def test_the_top_rung_is_asked_where_its_sound_ends(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sound: list, asked: list) -> None:
+    monkeypatch.setattr(lengths, "_made_end", lambda *_a: 60.0)
+    heard: list[str] = []
+    monkeypatch.setattr(lengths, "_made_sound_end",
+                        lambda path, _w: heard.append(path.stem) or 48.0)
+    monkeypatch.setattr(lengths._Source, "after", lambda _self, picture, sound, what:
+                        f"{what}: {picture} against {sound}")
+    outputs = [SimpleNamespace(partial=tmp_path / f"{n}.partial", rung=SimpleNamespace(id=n))
+               for n in ("v1", "v0")]
+    check = lengths.check_of(tmp_path / "x", {"duration_ms": 60_000, "video": {},
+                                              "audio": sound})
+    assert check(outputs, "") == ("v0: 60.0 against 48.0" if sound else None)
+    assert heard == asked
