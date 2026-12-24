@@ -1035,14 +1035,15 @@ nothing steps is measured in the file itself (nearly the most of 200 places,
 0.03 s at the least), over windows of 0.5 to 8 s; the window that varies least
 decides. Sound is missing, and the proof is kept, where the step is at least
 three times that, and the lead moved by twice it at the most and stays one and
-a half times it short of the step. Steps too short for that, a few packets lost here
-and there, are asked together: how far the lead moved at each is added up, and
-the proof is kept while that sum and how much it varies (the root of the
-squares) come to no more than 0.15 s. Lost sound leaves it near nothing; of a
-clock that creeps it is all of the way. What could be either is no proof. Ahead of
-the first picture in the file and behind the last there is nothing beside the
-sound, and close to them the lead is another than in between: within 2 s of
-them sound is missing where the two streams begin and end alike, to 0.08 s.
+a half times it short of the step. Steps too short for that, of 0.15 s at the
+most, a few packets lost here and there, are asked together: how far the lead
+moved at each is added up, and the proof is kept while that sum and one and a
+half times what it varies (the root of the squares) come to no more than
+0.15 s. Lost sound leaves it near nothing; with a clock that creeps it is all
+of the way. What could be either is no proof. Ahead of the first picture in the
+file and behind the last there is nothing beside the sound, and close to them
+the lead is another than in between: within 2 s of them sound is missing where
+the two streams begin and end alike, to 0.08 s.
 
 Sound that is missing stays a gap of the same length. A track that starts late
 or ends early keeps the proof too, as does a file whose sound never steps,
@@ -1062,16 +1063,17 @@ What this does not see:
 - a clock set back at a gap in the sound by as much as is missing there, to
   0.05 s: the two leave no step;
 - a real step beside a longer loss of sound that is smaller than what the lead
-  varies there.
+  varies there, and now and then small ones among as many short losses, where
+  both fall together or the lead happens to move the other way.
 
 And what is in step but gets no proof, the reason saying that it can't be told:
 
 - many short losses, or several at once, in a file whose lead wanders by some
   0.1 s from one second to the next;
-- sound missing in the last second or so before a join, more sound missing at
-  a join than the clocks go back by while the lead varies, and recordings
-  joined each of whose sound is longer than its picture by more than 0.05 s,
-  once that comes to more than 0.15 s in all;
+- sound missing in the last seconds before a join, more sound missing at a join
+  than the clocks go back by while the lead varies, and recordings joined each
+  of whose sound is longer than its picture by more than 0.05 s, once that
+  comes to more than 0.15 s in all;
 - packets whose times lie irregularly, by some 0.01 s either way, to the
   lengths they say they have.
 

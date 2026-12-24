@@ -456,13 +456,13 @@ def _disagree(sound: Sound, name: str, start: float, pictures: Sequence[float] =
         where this may be more than the clocks may have moved."""
         total = square = 0.0
         for u in untold:
+            most = max(u.furthest(), key=abs)
+            if abs(most) > AGREE_SECONDS:         # too long to be let go by itself
+                return None
             if u.swung is None and not moves[u.last].joined:
                 u.swung = swung(u.first, u.last, u.on + u.back + u.little)
             # What can't be asked may be the clock's, all of it.
-            most = max(u.furthest(), key=abs)
             moved, varies = u.swung or (most, 0.0)
-            if abs(most) > AGREE_SECONDS and abs(moved) > 2 * max(varies, STEADY_SECONDS):
-                return None
             total += moved
             square += varies ** 2
         varies = max(math.sqrt(square), STEADY_SECONDS)
