@@ -849,6 +849,35 @@ def test_an_older_first_rung_that_cannot_be_removed_keeps_its_contract(
     assert [p.name for p in tmp_path.iterdir()] == ["renditions.json"]
 
 
+@pytest.mark.parametrize(("codec", "verdict"), [
+    ("mpeg2video", None),       # an encode
+    ("mpeg2video", "made again"),
+    ("hevc", None),             # a copy with a contract of its own
+])
+def test_no_contract_is_written_beside_an_older_first_rung_that_stays(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str, verdict: str | None) -> None:
+    # A first rung the storage holds busy, which can be neither removed nor
+    # replaced: the step fails, and the older handoff is left as it was.
+    unlink, move, inbox = Path.unlink, Path.replace, tmp_path / "inbox"
+
+    def busy(*_a: object) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(Path, "unlink", lambda self, **kw: busy()
+                        if self == inbox / "prepared.mkv" else unlink(self, **kw))
+    monkeypatch.setattr(Path, "replace", lambda self, target: busy()
+                        if Path(target) == inbox / "prepared.mkv" else move(self, target))
+    older = ("prepared.mkv", "renditions.json", "v1.mkv")
+    ok = FieldsVerification(ok=True, frames=1500, sample_done="progressive",
+                            sample_found="progressive")
+    run = Run(tmp_path, monkeypatch, codec, [REFUSED if verdict else ok], older=older,
+              ladder="source,480p" if codec == "mpeg2video" else "")
+    assert not run.ok and run.steps.written[-1] == "failed"
+    # Nothing of this run is beside the older files, its folders neither.
+    assert {p.name: p.read_text() for p in inbox.iterdir()} == dict.fromkeys(older,
+                                                                             "an older run's")
+
+
 @pytest.mark.parametrize("codec", ["mpeg2video", "hevc"])
 def test_an_older_handoff_is_gone_before_the_first_encode(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str) -> None:

@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -184,8 +185,8 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
     or a v2.mkv from a longer ladder), and the encodes' folders in it that a
     crash left (FIRST_DIR, AGAIN_DIR). Best-effort.
 
-    TOP_FILE goes first, and the rest only once it is gone: a packager takes
-    it alone for a handoff, so a kill in between must not leave it there
+    TOP_FILE goes first, and the other files only once it is gone: a packager
+    takes it alone for a handoff, so a kill in between must not leave it there
     without its contract."""
     if not inbox.exists():
         return
@@ -201,10 +202,18 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
                 error=str(e),
             )
             if child.name == TOP_FILE:
-                return
+                break
     if inbox.name not in (FIRST_DIR, AGAIN_DIR):
         for folder in (FIRST_DIR, AGAIN_DIR):
             _drop_inbox(inbox / folder, item_id)
+
+
+def _remove_old_top(inbox: Path) -> None:
+    """Before this run puts a contract or a rung into `inbox`, or hands the
+    title on: an older run's TOP_FILE is gone. Raises OSError where it stays
+    (a storage that holds it busy). Nothing is written then, so that no
+    contract ever lies beside a first rung it does not describe."""
+    (inbox / TOP_FILE).unlink(missing_ok=True)
 
 
 def _drop_inbox(inbox: Path, item_id: str) -> None:
@@ -460,20 +469,21 @@ def _process_one(
             plan = _copy_read_through(item, plan, probe)
             plan, made = _made_again(item, inbox, plan, settings, probe, contract)
     if plan.all_copy:
-        if plan.scan_done != "none":
-            # A copy that is, or may be, more than whole frames without a
-            # mark: marked as fields and whole ("progressive"), HEVC field
-            # pictures ("fields-kept"), fields seen and left as they are
-            # ("fields-left"), or a source nothing could be told of
-            # ("unexamined"). Its record must say so, so the contract goes
-            # all the same, every rung a copy of the original.
-            try:
+        try:
+            _remove_old_top(inbox)
+            if plan.scan_done != "none":
+                # A copy that is, or may be, more than whole frames without a
+                # mark: marked as fields and whole ("progressive"), HEVC field
+                # pictures ("fields-kept"), fields seen and left as they are
+                # ("fields-left"), or a source nothing could be told of
+                # ("unexamined"). Its record must say so, so the contract goes
+                # all the same, every rung a copy of the original.
                 write_contract(inbox, contract(plan, []))
-            except (TranscodeError, OSError) as e:
-                _drop_inbox(inbox, item.id)
-                log.exception("transcoder.handoff.failed", item_id=item.id, error=str(e)[:300])
-                client.upsert_step(item.id, "failed", error=f"handoff: {e}"[:500])
-                return False
+        except (TranscodeError, OSError) as e:
+            _drop_inbox(inbox, item.id)
+            log.exception("transcoder.handoff.failed", item_id=item.id, error=str(e)[:300])
+            client.upsert_step(item.id, "failed", error=f"handoff: {e}"[:500])
+            return False
         details = (
             f"skip codec={src.codec} "
             f"res={src.width}x{src.height} "
@@ -648,8 +658,10 @@ def _placed(results: list, inbox: Path, contract: Callable[[list], dict]) -> lis
     takes it alone for a handoff, so a kill in between leaves one that names a
     file that is not there yet, which it refuses, and never a top rung without
     its record. Where one cannot be moved or written, none is left there, and
-    the error is raised."""
+    the error is raised. An older TOP_FILE goes before anything is moved
+    (_remove_old_top): where it stays, nothing is changed."""
     placed = [replace(r, path=inbox / r.path.name) for r in results]
+    _remove_old_top(inbox)
     try:
         for r in results:
             if r.path.name != TOP_FILE:
@@ -659,8 +671,11 @@ def _placed(results: list, inbox: Path, contract: Callable[[list], dict]) -> lis
             if r.path.name == TOP_FILE:
                 r.path.replace(inbox / TOP_FILE)
     except (TranscodeError, OSError):
-        for path in (*(r.path for r in placed), inbox / RENDITIONS_FILE):
-            path.unlink(missing_ok=True)
+        # The contract first, and each by itself: whatever stays behind, one
+        # file that cannot be removed leaves no other in its place.
+        for path in (inbox / RENDITIONS_FILE, *(r.path for r in placed)):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
         raise
     for folder in (FIRST_DIR, AGAIN_DIR):
         _drop_inbox(inbox / folder, inbox.name)
