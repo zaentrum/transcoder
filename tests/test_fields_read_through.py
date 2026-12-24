@@ -539,6 +539,31 @@ def test_what_is_left_of_a_moved_frame_is_a_sixteenth_of_what_moves(tmp_path: Pa
     assert said("160.000000", "", "1.0") == said("160.0", "inf", "1.0") == [False]
 
 
+def test_a_frame_shown_again_says_nothing_of_a_roll(tmp_path: Path) -> None:
+    # 25p in 50p: each moved frame comes twice. The second is next to nothing
+    # apart from the first, coded or not, beside what its neighbours are.
+    moved, again, exact = ("160.0", "4.0", "400.0"), ("0.9", "0.9", "1.0"), ("0.0", "0.0", "0.0")
+    frames = [moved, again, moved, exact, moved, again]
+    for kind, values in zip(ff.ROLL_CUTS, zip(*frames, strict=True), strict=True):
+        (tmp_path / ff.VERIFY_FILES[kind]).write_text("".join(
+            f"frame:{n} pts:{n} pts_time:{n}\n{ff.ROLL_KEY}={value}\n"
+            for n, value in enumerate(values, 1)))
+    assert ff._rolled(tmp_path) == [False, True, None, True, None, True, None]
+
+
+@pytest.mark.parametrize("mark", ["progressive", ""])
+def test_repeated_frames_are_left_out_of_the_frames_that_rolled(mark: str) -> None:
+    # Every second frame is the one before shown again: of the rest, each is
+    # the one before it moved. With them counted it was half less one.
+    shown_twice = replace(_sided("t" * 200), rolled=(False,) + (True, None) * 99 + (True,))
+    f = judge_fields(mark, [shown_twice] * 5, "50/1")
+    assert f.doubtful_windows == 5
+    assert (_plan(f, mark=mark).scan_done) == "fields-left"
+    # Of the frames that are not repeats, less than half moved: no roll.
+    still = replace(_sided("t" * 200), rolled=(True, None) * 49 + (False, None) * 51)
+    assert judge_fields(mark, [still] * 5, "50/1").doubtful_windows == 0
+
+
 def test_the_order_of_a_part_in_fields_is_not_that_of_the_titles_that_roll() -> None:
     plan = _plan(judge_fields("tb", [WHOLE] * 5))
     title = "p" * 500 + "b" * 200 + "p" * 100 + "t" * 700

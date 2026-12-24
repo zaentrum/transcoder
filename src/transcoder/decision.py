@@ -260,8 +260,8 @@ STRIP_FIELDS_SHARE = 0.5
 # bars wider than they are) prove no fields. Titles that fill the width comb at
 # the sides too, those that roll exactly ROLL_LINES a frame: there each frame is
 # the one before it moved by as many lines, as no frame woven of two moments is.
-# Where that holds in ROLL_MIN_SHARE of the frames that comb
-# (FieldsWindow.rolled), the window is doubtful as well. (Video in fields that
+# Where that holds in ROLL_MIN_SHARE of the frames that comb, those shown
+# again left out (FieldsWindow.rolled), the window is doubtful as well. (Video in fields that
 # tilts by about a line a field, up to 1.15 measured, cannot be told from them:
 # left woven.)
 OWN_MIN_DETERMINED = 0.5
@@ -1274,8 +1274,9 @@ class FieldsWindow:
     own: tuple[str, ...] | None = None
     # The same of `side`.
     side_own: tuple[str, ...] = ()
-    # Whether each frame is the one before it moved by ROLL_LINES.
-    rolled: tuple[bool, ...] = ()
+    # Whether each frame is the one before it moved by ROLL_LINES; None for
+    # one that is the one before it shown again.
+    rolled: tuple[bool | None, ...] = ()
 
 
 def _blocks(single: tuple[str, ...], repeated: tuple[str, ...]) -> tuple[int, int, int]:
@@ -1430,7 +1431,7 @@ def verify_title(plan: Plan, raw: list[str], repeated: list[str], matched: list[
                  strips: Sequence[list[str]] = (),
                  own: list[str] | None = None,
                  side_own: Sequence[str] = (),
-                 rolled: Sequence[bool] = ()) -> FieldsVerification:
+                 rolled: Sequence[bool | None] = ()) -> FieldsVerification:
     """Whether the whole title bears out the sample's word (plan.sample_done),
     from idet's verdicts of every frame: as the frames are (`raw`,
     `repeated`), after fieldmatch (`matched`, for a film's chain) and of the
@@ -1782,7 +1783,7 @@ def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
                  repeated: tuple[str, ...] = (), side: tuple[str, ...] = (),
                  own: tuple[str, ...] | None = None,
                  side_own: tuple[str, ...] | None = None,
-                 rolled: Sequence[bool] = ()) -> str:
+                 rolled: Sequence[bool | None] = ()) -> str:
     """One window (or one chunk of a whole title) of idet's verdicts as the
     frames are, after fieldmatch, its repeated fields and the strips at its
     sides (FieldsWindow): "blind" (too few determined), "whole" (fewer combed
@@ -1821,8 +1822,9 @@ def _window_kind(single: tuple[str, ...], matched: tuple[str, ...],
             w_det >= OWN_MIN_DETERMINED * len(single) and by_sides
             and max(_longest_run_of(own, o) for o in COMBED) >= OWN_FIELDS_RUN)
         own_combed = sum(v in COMBED for v in own)
-        rolls = sum(r for v, r in zip(single, rolled, strict=False) if v in COMBED)
-        if (not sure or rolls >= ROLL_MIN_SHARE * w_either
+        # Of the frames that comb, those shown again left out (None).
+        moved = [r for v, r in zip(single, rolled, strict=False) if v in COMBED and r is not None]
+        if (not sure or (moved and sum(moved) >= ROLL_MIN_SHARE * len(moved))
                 or own_combed < max(FIELDS_MIN_FRAMES, FIELDS_MIN_SHARE * w_det)):
             return "doubtful"
     if not matched:

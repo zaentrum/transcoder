@@ -631,7 +631,7 @@ def _fields_but_for_the_roll(path: Path, start: float | None = None) -> int:
     w, _why = _idet_window(path, "0:v:0", start)
     assert _window_kind(w.single, w.matched["bff"], w.repeated, w.side, w.own,
                         w.side_own) in ("video", "unsure")
-    return sum(w.rolled)
+    return w.rolled.count(True)
 
 
 @DEPTHS
@@ -658,6 +658,25 @@ def test_credits_that_fill_the_width_are_no_video(tmp_path: Path, fmt: str,
     # would be 25 dB and less from their source.
     near = _psnr(_luma(src, 100, 4), _luma(inbox / "prepared.mkv", 100, 4))
     assert near > (38 if vcodec else 45)
+
+
+@pytest.mark.parametrize("vcodec", [None, ["-crf", "30"]], ids=["lossless", "coded low"])
+def test_credits_that_fill_the_width_shown_twice_are_no_video(tmp_path: Path,
+                                                              vcodec: list[str] | None) -> None:
+    # 25p in 50p: every frame comes twice, and the second did not move.
+    src = tmp_path / "credits.mkv"
+    coded = (["-c:v", "libx264", "-pix_fmt", "yuv420p", *vcodec] if vcodec
+             else _lossless("yuv420p"))
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-loop", "1", "-framerate", "25", "-i",
+                    str(CREDITS_THAT_COMB), "-vf",
+                    f"{WIDE},crop=720:576:0:2*n,setfield=prog,fps=50", "-frames:v", "200",
+                    *coded, str(src)], check=True, stdin=subprocess.DEVNULL)
+    w, _why = _idet_window(src, "0:v:0", None)
+    assert (w.rolled.count(True), w.rolled.count(None)) == (99, 100)
+    ok, _client, inbox = _run(tmp_path, src, x265_crf=8)
+    scan = _contract(inbox)["scan"]
+    assert ok and (scan["found"], scan["done"], scan["filter"]) == (
+        "mixed", "fields-left", None), scan
 
 
 def test_credits_that_fill_the_width_at_the_end_leave_the_film_as_it_is(tmp_path: Path) -> None:

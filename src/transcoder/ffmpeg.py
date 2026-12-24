@@ -1607,16 +1607,24 @@ def _roll_graph(source: str, folder: Path, label: str) -> str:
                 f"{label.format(k)}" for k, (now, was) in ROLL_CUTS.items()))
 
 
-def _rolled(folder: Path) -> list[bool]:
+def _rolled(folder: Path) -> list[bool | None]:
     """Whether each frame is the one before it moved by ROLL_LINES
     (decision.ROLL_MAX_LEFT), from _roll_graph's prints; the first, which has
-    none before it, is not."""
+    none before it, is not. None for a frame that is the one before it shown
+    again (25p in 50p, a pulldown's repeat): it says nothing of a move. Such a
+    frame is as near to it, beside the frames around them, as a moved one is
+    once moved; in a picture that stands still there is none."""
     def left(kind: str) -> list[float]:
         said = map(_ROLL_SAID.match, _print_lines(folder / VERIFY_FILES[kind]))
         return [float(m.group(1)) for m in said if m]
 
-    rolled = [min(up, down) < ROLL_MAX_LEFT * still for still, up, down in
-              zip(*map(left, ROLL_CUTS), strict=False)]
+    stills, ups, downs = map(left, ROLL_CUTS)
+    rolled: list[bool | None] = []
+    for n, (still, up, down) in enumerate(zip(stills, ups, downs, strict=False)):
+        if still < ROLL_MAX_LEFT * max(stills[max(n - 2, 0):n + 3]):
+            rolled.append(None)
+        else:
+            rolled.append(min(up, down) < ROLL_MAX_LEFT * still)
     return [False, *rolled]
 
 
