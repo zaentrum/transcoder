@@ -129,7 +129,14 @@ are listed, nothing decoded, and the source is read whole.
 | they reach no further, and the reader says so (`File ended prematurely`, `partial file`), or an MP4 counts more packets than it holds | fails: `the file ends before its end: …; replace the file` |
 | the source holds more, and ffmpeg could not decode a part (`error while decoding`, say) | fails: `… the file is damaged …; replace it` |
 | the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
+| nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet) | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
 | a read of the file fails | waits, as above |
+
+The third from the end is a file that never got all of its bytes: its size
+is there, zeros from some place on. A TS's length is taken from what can be
+read, so this is asked too of a run that came out whole and says its reader
+lost its place (`could not find sync byte`, `invalid as first byte of an
+EBML number`). A damaged stretch the reader goes past is not this.
 
 A GPU run that comes out short is made again on the CPU first, as any GPU
 run that fails.

@@ -36,6 +36,16 @@ _UNREAD = (*EARLY_END_WORDS, "error during demuxing")
 # may count than the file holds (an edit list's).
 _COUNTING_CONTAINERS = ("mov", "mp4")
 COUNT_TOLERANCE = 16
+# A file that never got all of its bytes holds, after the last packet that can
+# be read, more than an index, tags or attachments could be: more than this,
+# and more than this share of it.
+TAIL_BYTES = 1024 * 1024
+TAIL_SHARE = 0.03
+# The containers whose reader goes through such bytes and ends well (an MP4's
+# count tells instead, and an edit list drops packets of it), and what it says
+# where it loses its place in one.
+_TAILED_CONTAINERS = ("matroska", "mpegts")
+_LOST_WORDS = ("invalid as first byte of an ebml number", "could not find sync byte")
 _DURATION_TAGS = tuple(name.upper() for name in STATISTICS_DURATION_TAGS)
 
 
@@ -151,6 +161,20 @@ def _listed(path: Path, stream: str, writes: Path | None) -> tuple[list[float], 
     return sorted(times), count, result.stderr or ""
 
 
+def _read_to(path: Path) -> int | None:
+    """The byte at which the last of the packets ffprobe lists of the file at
+    `path`, of any stream, ends; None where it names no position."""
+    result = _ffprobe(path, ["-show_entries", "packet=pos,size", "-of", "compact"],
+                      PACKETS_TIMEOUT, None)
+    end = None
+    for line in result.stdout.splitlines():
+        said = dict(p.split("=", 1) for p in line.split("|")[1:] if "=" in p)
+        at, size = _number(said.get("pos")), _number(said.get("size"))
+        if line.startswith("packet|") and at is not None and size is not None:
+            end = max(end or 0, int(at + size))
+    return end
+
+
 def covered(times: list[float]) -> float:
     """The seconds pictures at these times, in order, cover: the steps between
     them, a longer one than HOLE_SECONDS left out."""
@@ -164,7 +188,9 @@ class _Source:
     def __init__(self, path: Path, probe: dict[str, Any]) -> None:
         self.path, self.probe = path, probe
         self.declared = declared_end(probe)
+        self.containers = (probe.get("container") or "").split(",")
         self._packets: tuple[list[float], int, str] | None = None
+        self._whole = False
 
     def reached(self, end: float | None) -> bool:
         """Whether a picture that ends at `end` is as long as the header says
@@ -178,18 +204,42 @@ class _Source:
             self._packets = _listed(self.path, str(index) if index is not None else "v:0", None)
         return self._packets
 
+    def whole(self) -> None:
+        """Every byte of the source, read again, once: a listing that a failed
+        read cut short would pass for the source's own end. StorageFailed where
+        one does not come."""
+        if self._whole:
+            return
+        found = storage.look(self.path)
+        if found is not None:
+            why, at = found
+            raise storage.StorageFailed(f"length check: {why}", reads=self.path, at=at)
+        self._whole = True
+
+    def lost(self, stderr: str) -> bool:
+        """Whether a run says its reader lost its place in the source."""
+        words = "\n".join(storage.own_words(stderr, self.path)).lower()
+        return any(w in words for w in _LOST_WORDS)
+
+    def stops(self) -> str | None:
+        """Why the source is damaged, where nothing can be read of a part at
+        its end that is more than an end may hold; None where it is not so."""
+        if not any(c in self.containers for c in _TAILED_CONTAINERS):
+            return None
+        end, size = _read_to(self.path), self.path.stat().st_size
+        if end is None or size - end <= max(TAIL_BYTES, TAIL_SHARE * size):
+            return None
+        self.whole()
+        return (f"the file is damaged: nothing of its last {100 * (size - end) / size:.0f} % "
+                f"can be read; replace it")
+
     def short(self, got_times: list[float], what: str, stderr: str) -> str | None:
         """`what` came out shorter than the header says (or either length is
         unknown), `got_times` its pictures and `stderr` what its run said: why
         it must not be taken for the title, None where the source holds no
         more. StorageFailed where the storage failed the run."""
         times, count, said = self.packets()
-        # Every byte of the source, read again: a listing that a failed read
-        # cut short would pass for the source's own end.
-        whole = storage.look(self.path)
-        if whole is not None:
-            why, at = whole
-            raise storage.StorageFailed(f"length check: {why}", reads=self.path, at=at)
+        self.whole()
         if not times or not got_times:
             return f"{what}: its pictures, or the source's, could not be listed"
         held, got = covered(times), covered(got_times)
@@ -203,16 +253,15 @@ class _Source:
             raise storage.StorageFailed(f"{lengths}, and the file reads whole", reads=self.path,
                                         moment=True)
         words = f"{ran}\n{listed}".lower()
-        containers = (self.probe.get("container") or "").split(",")
         declared_count = _number((self.probe.get("video") or {}).get("nb_frames"))
         if (any(w in words for w in EARLY_END_WORDS)
                 or (declared_count is not None and declared_count > count + COUNT_TOLERANCE
-                    and any(c in containers for c in _COUNTING_CONTAINERS))):
+                    and any(c in self.containers for c in _COUNTING_CONTAINERS))):
             of = f" of {self.declared:.1f} s" if self.declared is not None else ""
             at = times[-1] - (_number(self.probe.get("start_time")) or 0.0)
             return (f"the file ends before its end: its picture stops at {at:.1f}{of}; "
                     f"replace the file")
-        return None
+        return self.stops()
 
 
 def check_of(source: Path, probe: dict[str, Any]) -> Callable[[list, str], str | None]:
@@ -225,6 +274,10 @@ def check_of(source: Path, probe: dict[str, Any]) -> Callable[[list, str], str |
         for out in outputs:
             folder = out.partial.parent
             if title.reached(_made_end(out.partial, folder)):
+                # A header may say no more than can be read (a TS's length
+                # is taken from what is there).
+                if title.lost(stderr) and (why := title.stops()) is not None:
+                    return why
                 continue
             got = _listed(out.partial, "v:0", folder)[0]
             if (why := title.short(got, out.rung.id, stderr)) is not None:
@@ -243,7 +296,7 @@ def read_of(source: Path, probe: dict[str, Any], fps: float,
 
     def reached(times: list[float], stderr: str) -> str | None:
         if times and title.reached(times[-1] + 1 / (fps or 25.0)):
-            return None
+            return title.stops() if title.lost(stderr) else None
         return title.short(sorted(times), "the read-through", stderr)
 
     return reached

@@ -264,6 +264,85 @@ def test_the_longest_claim_of_a_header_counts(tags: dict, video: dict, end: int)
     assert lengths.declared_end(probe) == end
 
 
+# --------------------------------------- a file that never got all of its bytes
+# Some MB, so that half of it is more than a file's end may hold.
+MPEG2_4M = ("-c:v", "mpeg2video", "-b:v", "4M", "-minrate", "4M", "-maxrate", "4M",
+            "-bufsize", "2M")
+
+
+def _zeroed(path: Path, start: float, end: float = 1.0) -> Path:
+    """`path` with the bytes from the share `start` to `end` of it zeroed."""
+    data = bytearray(path.read_bytes())
+    lo, hi = int(len(data) * start), int(len(data) * end)
+    data[lo:hi] = bytes(hi - lo)
+    path.write_bytes(data)
+    return path
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", ["zeroed.mkv", "zeroed.ts"])
+def test_a_file_that_is_zeros_from_the_middle_on_is_no_title(tmp_path: Path, name: str) -> None:
+    source = _zeroed(_clip(tmp_path / name, codec=MPEG2_4M), 0.5)
+    why = Run(tmp_path, source).failure()
+    assert "the file is damaged: nothing of its last " in why and "replace it" in why
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", ["hole.mkv", "hole.ts"])
+def test_a_file_with_a_damaged_stretch_it_reads_past_is_not_one_that_stops(
+    tmp_path: Path, name: str,
+) -> None:
+    source = _zeroed(_clip(tmp_path / name, codec=MPEG2_4M), 0.5, 0.52)
+    run = Run(tmp_path, source)
+    assert run() is True and run.steps[-1][0] == "done", run.steps
+
+
+def _reader_at(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, size: int, last: str,
+               container: str = "matroska,webm") -> str | None:
+    """What becomes of a source of `size` bytes whose header says more than its
+    packets hold, the last one `last` ("size,pos")."""
+    source = tmp_path / "clip.mkv"
+    with source.open("wb") as f:
+        f.truncate(size)
+    times = [n / 25 for n in range(150)]
+    monkeypatch.setattr(lengths, "_listed", lambda *_a: (times, len(times), ""))
+    monkeypatch.setattr(lengths, "_ffprobe", lambda *_a: subprocess.CompletedProcess(
+        [], 0, f"packet|size=100|pos=0\npacket|{last}\npacket|size=9|pos=N/A\n", ""))
+    probe = {"container": container, "duration_ms": 12_000, "video": {}}
+    return lengths.read_of(source, probe, 25.0)(times, "")
+
+
+MB = 1024 * 1024
+
+
+@pytest.mark.parametrize(("size", "end", "container", "damaged"), [
+    # More than 1 MiB and more than 3 % of the file after the last packet.
+    (10 * MB, 8 * MB, "matroska,webm", True),
+    (10 * MB, 8 * MB, "mpegts", True),
+    (10 * MB, 9 * MB, "matroska,webm", False),
+    (100 * MB, 98 * MB, "matroska,webm", False),
+    # An MP4 ends early by its count, and an edit list drops pictures of it.
+    (10 * MB, 8 * MB, "mov,mp4,m4a,3gp,3g2,mj2", False),
+])
+def test_what_a_file_holds_after_its_last_packet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, end: int, container: str,
+    damaged: bool,
+) -> None:
+    why = _reader_at(monkeypatch, tmp_path, size=size, last=f"size=100|pos={end - 100}",
+                     container=container)
+    assert (why is not None) is damaged
+
+
+def test_a_reader_that_gives_no_positions_says_nothing_of_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * (4 * MB))
+    monkeypatch.setattr(lengths, "_ffprobe", lambda *_a: subprocess.CompletedProcess(
+        [], 0, "packet|size=9|pos=N/A\n", ""))
+    assert lengths._read_to(source) is None
+
+
 # ------------------------------------------------- healthy, and not as named
 @needs_ffmpeg
 @pytest.mark.parametrize(("name", "how"), [
@@ -284,7 +363,7 @@ def test_healthy_titles_are_not_refused(tmp_path: Path, name: str, how: dict) ->
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("name", ["wrong.mkv", "wrong.mp4"])
+@pytest.mark.parametrize("name", ["wrong.mkv", "wrong.mp4", "wrong.ts"])
 def test_a_header_that_says_more_than_the_file_holds_is_not_a_cut_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
 ) -> None:
@@ -414,6 +493,7 @@ def test_an_mp4_that_counts_more_pictures_than_it_holds_ends_early(
     source.write_bytes(b"\0")
     times = [n / 25 for n in range(150)]
     monkeypatch.setattr(lengths, "_listed", lambda *_a: (times, 150, ""))
+    monkeypatch.setattr(lengths, "_read_to", lambda _path: None)
     probe = {"container": "mov,mp4,m4a,3gp,3g2,mj2", "duration_ms": 12_000,
              "video": {"duration": "12.000000", "nb_frames": "300"}}
     why = lengths.read_of(source, probe, 25.0)(times, "")
@@ -439,6 +519,7 @@ def test_a_title_s_name_is_no_word_of_the_reader(
 ) -> None:
     source = tmp_path / "truncated.mkv"
     source.write_bytes(b"\0")
+    monkeypatch.setattr(lengths, "_read_to", lambda _path: None)
     times = [n / 25 for n in range(150)]
     probe = {"container": "matroska,webm", "duration_ms": 12_000, "video": {}}
     said = said.format(path=source)

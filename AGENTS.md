@@ -57,7 +57,8 @@ python -m pytest
   only a libx265 built for 10 bits.
 
 - `tests/test_read_errors.py` runs the worker over generated clips whose reads it makes
-  fail, or which it cuts short; those cases skip without `ffmpeg` 7, libx264 and libx265.
+  fail, or which it cuts short or zeroes; those cases skip without `ffmpeg` 7, libx264 and
+  libx265.
 
 ## Run it
 
