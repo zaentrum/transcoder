@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -707,7 +708,7 @@ def test_a_probe_the_storage_failed_is_no_answer(
         p, SimpleNamespace(source=SimpleNamespace(bit_depth=8)), 0),
     lambda p: ff._probe_video(p),
     lambda p: ff._read_window(p.parent, p, "0:v:0", None, 200),
-    lambda p: ff._count_video_packets(p),
+    lambda p: ff.made_packets(p),
     lambda p: ff._stream_facts(p),
     lambda p: ff._dovi_nal_types(p),
 ], ids=["field pictures", "dolby vision", "packets", "output tags", "gpu preflight",
@@ -722,7 +723,13 @@ def test_every_tool_run_is_judged_however_it_ended(
             said, out = said.encode(), b""
         return subprocess.CompletedProcess(args, 0, out, said)
 
+    @contextmanager
+    def as_it_comes(_args, **kw):
+        kw["stderr"].write(f"Error during demuxing: {EIO}\n".encode())
+        yield SimpleNamespace(stdout=[], returncode=0, kill=lambda: None)
+
     monkeypatch.setattr(ff.subprocess, "run", fake)
+    monkeypatch.setattr(ff.subprocess, "Popen", as_it_comes)
     with pytest.raises(storage.StorageFailed):
         run(tmp_path / "clip.mkv")
 
