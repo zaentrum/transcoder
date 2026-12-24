@@ -15,6 +15,7 @@ import errno
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -362,6 +363,71 @@ def test_a_made_again_title_the_storage_fails_keeps_nothing_of_the_first(
     assert not list((tmp_path / "inbox").rglob("*.mkv"))
 
 
+def test_a_read_that_gets_no_answer_has_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answered = threading.Event()
+
+    def hangs(_path: Path, start: int):
+        yield start
+        answered.wait(30)
+
+    monkeypatch.setattr(storage, "_reads", hangs)
+    monkeypatch.setattr(storage, "LOOK_SECONDS", 0.05)
+    found = storage.look(tmp_path / "clip.mkv")
+    answered.set()
+    assert found is not None and "no answer in 0.05 s" in found[0]
+
+
+@pytest.mark.parametrize(("error", "waits"), [(errno.ENOTCONN, True), (errno.EACCES, False)],
+                         ids=["not connected", "not allowed"])
+def test_a_run_waits_until_its_folder_takes_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int, waits: bool,
+) -> None:
+    failed = storage.StorageFailed("encode: …", writes=tmp_path / "not yet there")
+    assert failed.still() is None
+
+    def fails(**_k):
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(storage.tempfile, "TemporaryFile", fails)
+    assert (failed.still() is not None) is waits
+
+
+@pytest.mark.parametrize(("codec", "at"), [
+    ("mpeg2video", "write_contract"),       # an encode put into the inbox
+    ("hevc", "write_contract"),             # a copy's handoff
+    ("hevc", "_log_verification"),          # a copy's read-through
+], ids=["encode", "handoff", "read-through"])
+def test_a_write_the_storage_fails_is_no_failure_of_the_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str, at: str,
+) -> None:
+    def fails(*_a, **_k):
+        raise OSError(errno.EIO, EIO)
+
+    monkeypatch.setattr(worker, at, fails)
+    statuses: list[str] = []
+    real = worker._process_one
+
+    def process(item, steps, inbox, settings):
+        write = steps.upsert_step
+
+        def upsert(id_, status, /, **kw):
+            statuses.append(status)
+            write(id_, status, **kw)
+
+        steps.upsert_step = upsert
+        return real(item, steps, inbox, settings)
+
+    monkeypatch.setattr(worker, "_process_one", process)
+    ok = FieldsVerification(ok=True, frames=1500, sample_done="progressive",
+                            sample_found="progressive")
+    with pytest.raises(storage.StorageFailed):
+        ReadThrough(tmp_path, monkeypatch, codec, [ok])
+    assert statuses == ["in_progress"]
+    assert not (tmp_path / "inbox").exists()
+
+
 def test_a_title_is_not_judged_by_its_name_or_its_tags(tmp_path: Path) -> None:
     path = tmp_path / f"{EIO}.mkv"
     said = (f"Input #0, matroska,webm, from '{path}':\n  Metadata:\n    title           : {EIO}\n"
@@ -370,7 +436,7 @@ def test_a_title_is_not_judged_by_its_name_or_its_tags(tmp_path: Path) -> None:
     assert storage.said_failed(f"{path}: {EIO}\n", path) == f": {EIO}"
 
 
-@pytest.mark.parametrize("where", ["stat", "read_source_file"])
+@pytest.mark.parametrize("where", ["stat", "read_source_file", "ffprobe"])
 def test_a_source_the_storage_fails_is_not_gone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str,
 ) -> None:
@@ -386,7 +452,7 @@ def test_a_source_the_storage_fails_is_not_gone(
         monkeypatch.setattr(worker.os, "stat",
                             lambda p, *a, **k: fails() if str(p) == str(source) else real(p))
     else:
-        monkeypatch.setattr(worker, "read_source_file", fails)
+        monkeypatch.setattr(worker, where, fails)
     run = Run(tmp_path, source)
     with pytest.raises(storage.StorageFailed):
         run()
