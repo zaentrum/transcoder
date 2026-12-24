@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import storage
+from .decision import STATISTICS_DURATION_TAGS
 from .ffmpeg import PACKETS_TIMEOUT, PROBE_TIMEOUT, TranscodeError, decode_error
 
 # Shorter is more than this short: a second, or for a long film its share (the
@@ -35,6 +36,7 @@ _UNREAD = (*EARLY_END_WORDS, "error during demuxing")
 # may count than the file holds (an edit list's).
 _COUNTING_CONTAINERS = ("mov", "mp4")
 COUNT_TOLERANCE = 16
+_DURATION_TAGS = tuple(name.upper() for name in STATISTICS_DURATION_TAGS)
 
 
 def slack(length: float) -> float:
@@ -48,30 +50,36 @@ def _number(said: object) -> float | None:
         return None
 
 
-def _tag_seconds(tags: object) -> float | None:
-    """The DURATION tag of a stream ("00:01:00.021000000"), in seconds."""
-    for key, value in (tags.items() if isinstance(tags, dict) else ()):
-        if key.upper() in ("DURATION", "DURATION-ENG"):
-            parts = [_number(p) for p in str(value).split(":")]
-            if len(parts) == 3 and None not in parts:
-                hours, minutes, seconds = parts
-                return hours * 3600 + minutes * 60 + seconds or None  # type: ignore[operator]
-    return None
+def _tag_seconds(value: object) -> float | None:
+    """A DURATION tag's value ("00:01:00.021000000") in seconds."""
+    parts = [_number(p) for p in str(value).split(":")]
+    if len(parts) != 3 or None in parts:
+        return None
+    hours, minutes, seconds = parts
+    return hours * 3600 + minutes * 60 + seconds or None  # type: ignore[operator]
 
 
 def declared_end(probe: dict[str, Any]) -> float | None:
     """Where the source's header says its picture ends, seconds from the file's
-    start: the video's DURATION tag, else the video stream's own start and
-    duration, else the file's duration (which sound may run past the picture);
-    None where it says nothing."""
+    start: the longest claim of the video's own (its DURATION tags, its
+    stream's start and duration), else the file's duration (which sound may run
+    past the picture); None where it says nothing. A language-tagged tag
+    (DURATION-eng) is often another length's, copied along: alone, it is not
+    taken under the file's duration."""
     video = probe.get("video") or {}
     start = _number(probe.get("start_time")) or 0.0
-    if tag := _tag_seconds(video.get("tags")):
-        return tag - start
+    tags = video.get("tags")
+    claims = {}
+    for key, value in (tags.items() if isinstance(tags, dict) else ()):
+        if key.upper() in _DURATION_TAGS and (seconds := _tag_seconds(value)):
+            claims[key.upper()] = seconds - start
     if duration := _number(video.get("duration")):
         own = _number(video.get("start_time"))
-        return (start if own is None else own) + duration - start
-    return (probe.get("duration_ms") or 0) / 1000 or None
+        claims["stream"] = (start if own is None else own) + duration - start
+    whole = (probe.get("duration_ms") or 0) / 1000
+    if whole and not claims.keys() & {"DURATION", "stream"}:
+        claims["file"] = whole
+    return max(claims.values(), default=None)
 
 
 def _ffprobe(path: Path, args: list[str], timeout: float,
@@ -97,7 +105,9 @@ def _ffprobe(path: Path, args: list[str], timeout: float,
 
 
 def _made_end(path: Path, writes: Path) -> float | None:
-    """Where the picture of an output ends, as its header says it."""
+    """Where the picture of an output ends, as its header says it: of its tags
+    only DURATION, the one ffmpeg wrote itself (the source's others are copied
+    onto it)."""
     result = _ffprobe(path, ["-select_streams", "v:0", "-show_entries",
                              "stream=start_time,duration:stream_tags", "-of", "json"],
                       PROBE_TIMEOUT, writes)
@@ -105,7 +115,8 @@ def _made_end(path: Path, writes: Path) -> float | None:
         video = json.loads(result.stdout)["streams"][0]
     except (ValueError, LookupError, TypeError):
         return None
-    if tag := _tag_seconds(video.get("tags")):
+    tags = video.get("tags")
+    if tag := _tag_seconds(tags.get("DURATION") if isinstance(tags, dict) else None):
         return tag
     if duration := _number(video.get("duration")):
         return (_number(video.get("start_time")) or 0.0) + duration

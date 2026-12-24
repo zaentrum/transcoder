@@ -219,6 +219,51 @@ def test_a_file_cut_short_fails_with_its_reason(
     assert f"of {SECONDS}.0 s; replace the file" in why
 
 
+# ------------------------------------------------------ language-tagged lengths
+def _tagged(path: Path, claim: int = SECONDS) -> Path:
+    """A clip whose picture says its length in a DURATION-eng tag as well, as
+    older Matroska muxers wrote it; ffmpeg copies it onto what it makes."""
+    return _clip(path, more=("-metadata:s:v:0", f"DURATION-eng=00:00:{claim:02d}.000000000"))
+
+
+@needs_ffmpeg
+def test_a_cut_file_with_a_language_tagged_length_is_no_title(tmp_path: Path) -> None:
+    source = _tagged(tmp_path / "cut.mkv")
+    os.truncate(source, source.stat().st_size // 2)
+    assert "the file ends before its end" in Run(tmp_path, source).failure()
+
+
+@needs_ffmpeg
+def test_a_copied_length_tag_is_not_the_length_of_what_was_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _tagged(tmp_path / "tagged.mkv")
+    _short_reads(monkeypatch)
+    assert Run(tmp_path, source).waits().moment is True
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("claim", [40, 3], ids=["says longer", "says shorter"])
+def test_a_healthy_file_with_a_stale_length_tag_is_done(tmp_path: Path, claim: int) -> None:
+    run = Run(tmp_path, _tagged(tmp_path / "stale.mkv", claim))
+    assert run() is True and run.steps[-1][0] == "done", run.steps
+
+
+@pytest.mark.parametrize(("tags", "video", "end"), [
+    ({"DURATION-eng": "00:00:10.0", "DURATION": "00:00:50.0"}, {}, 50),
+    ({"DURATION-eng": "00:00:50.0", "DURATION": "00:00:10.0"}, {}, 50),
+    # Sound may run past the picture, so the file's length is no claim of it,
+    ({"DURATION": "00:00:50.0"}, {}, 50),
+    ({}, {"duration": "20.000000"}, 20),
+    # unless there is none but a tag that may be another length's.
+    ({"DURATION-eng": "00:00:10.0"}, {}, 60),
+    ({}, {}, 60),
+])
+def test_the_longest_claim_of_a_header_counts(tags: dict, video: dict, end: int) -> None:
+    probe = {"duration_ms": 60_000, "video": {"tags": tags, **video}}
+    assert lengths.declared_end(probe) == end
+
+
 # ------------------------------------------------- healthy, and not as named
 @needs_ffmpeg
 @pytest.mark.parametrize(("name", "how"), [

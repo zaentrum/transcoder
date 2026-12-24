@@ -115,8 +115,11 @@ runs in a row the title fails (`transcoder.storage.given_up`, for an extra
 `transcoder.extra.storage.given_up`).
 
 **The length.** Every output, a copied rung too, is held against the
-source's video as its header says it (its `DURATION` tag, else its stream's
-duration, else the file's) before it takes its place. Only one shorter by
+source's video as its header says it before it takes its place: the longest
+of its `DURATION` tags (`DURATION-eng` too) and its stream's duration, else
+the file's duration (also where `DURATION-eng` is the only one: such a tag is
+often copied from another length). Of an output's tags only `DURATION` is
+read, the one ffmpeg wrote; it copies the source's others. Only one shorter by
 more than a second (0.02 % of a long film) costs more: the packets of both
 are listed, nothing decoded, and the source is read whole.
 
