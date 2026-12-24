@@ -347,6 +347,21 @@ def test_a_listing_that_is_killed_is_none(tmp_path: Path, monkeypatch: pytest.Mo
     assert ff.made_packets(tmp_path / "x.mkv") is None
 
 
+@pytest.mark.parametrize("then", ["exec sleep 60", "exit 0"], ids=["killed", "ended"])
+@pytest.mark.parametrize("cut", ["packet|codec_ty", "packet|codec_type=audio", "pack", "packet|"
+                                 "codec_type=video|stream_index=0|pts_time=0.0"])
+def test_a_listing_cut_off_in_a_line_is_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                             cut: str, then: str) -> None:
+    line = "packet|codec_type=video|stream_index=0|pts_time=0.00|dts_time=0.00|flags=K__"
+    (tmp_path / "ffprobe").write_text(f"#!/bin/sh\necho '{line}'\nprintf '{cut}'\n{then}\n")
+    (tmp_path / "ffprobe").chmod(0o755)
+    (tmp_path / "x.ts").write_bytes(b"\0")
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setattr(ff, "PACKETS_TIMEOUT", 0.5)
+    assert ff.source_packets(tmp_path / "x.ts", 0) is None
+    assert ff.made_packets(tmp_path / "x.ts") is None
+
+
 @pytest.mark.parametrize("said", [
     "[matroska,webm @ 0x1] File ended prematurely at pos. 100 (0x64)",
     "[mov,mp4 @ 0x1] stream 0, offset 0x30: partial file",

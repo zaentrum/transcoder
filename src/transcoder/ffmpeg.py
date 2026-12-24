@@ -2033,8 +2033,9 @@ def _listed_lines(path: Path, entries: str, what: str) -> Iterator[tuple[str, di
     comes (a film's packets are too many to hold): what it is of, and its
     values. The file is read, nothing decoded. After the last one the run,
     `what` its name, is judged (storage.judge); subprocess.TimeoutExpired where
-    it was killed."""
+    it was killed, or its last line is not whole."""
     args = ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "compact", str(path)]
+    whole = True
     with tempfile.TemporaryFile() as stderr:
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=stderr, text=True,
                               errors="replace", stdin=subprocess.DEVNULL) as run:
@@ -2042,13 +2043,16 @@ def _listed_lines(path: Path, entries: str, what: str) -> Iterator[tuple[str, di
             killer.start()
             try:
                 for line in run.stdout or ():
+                    if not line.endswith("\n"):
+                        whole = False             # it ends in the middle of a line
+                        break
                     kind, *pairs = line.rstrip("\n").split("|")
                     yield kind, dict(p.split("=", 1) for p in pairs if "=" in p)
             finally:
                 killer.cancel()
         stderr.seek(0)
         storage.judge(what, stderr.read(), path, failed=run.returncode != 0)
-    if run.returncode < 0:
+    if run.returncode < 0 or not whole:
         raise subprocess.TimeoutExpired(args, PACKETS_TIMEOUT)
 
 
