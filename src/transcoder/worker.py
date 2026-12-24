@@ -190,7 +190,8 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
 
     TOP_FILE goes first, and the other files only once it is gone: a packager
     takes it alone for a handoff, so a kill in between must not leave it there
-    without its contract."""
+    without its contract. The encodes' folders are no handoff and go either
+    way."""
     if not inbox.exists():
         return
     for child in sorted(inbox.iterdir(), key=lambda c: c.name != TOP_FILE):
@@ -205,7 +206,7 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
                 error=str(e),
             )
             if child.name == TOP_FILE:
-                return
+                break
     if inbox.name not in (FIRST_DIR, AGAIN_DIR):
         for folder in (FIRST_DIR, AGAIN_DIR):
             _drop_inbox(inbox / folder, item_id)
