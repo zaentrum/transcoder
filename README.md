@@ -325,13 +325,15 @@ Per item, in its [inbox](#inbox):
   inside a group of pictures) leaves what came before the cut in the file, at
   times before its start, marked as not to be shown. An encode drops those
   pictures, and the sound and subtitles beside them begin at the file's start:
-  nothing from before the cut is in the inbox, and every rung's pictures start
-  together. A sound track begins with its first packet at or after the start,
-  so it can be silent for less than one packet of its codec first: 96 ms for
-  FLAC, 85 ms ALAC, 43 ms HE-AAC, 32 ms AC-3 and E-AC-3, 21 ms AAC and PCM,
-  20 ms Opus, 11 ms DTS and 1 ms TrueHD, as long as the packets of the made
-  clips were. A caption the cut falls into is left out with the rest (ffmpeg
-  7.1 reads it as ending at the start).
+  no picture and no sound from before the cut is in the inbox, and every
+  rung's pictures start together. A sound track begins with its first packet
+  at or after the start, so it can be silent for less than one packet of its
+  codec first: 96 ms for FLAC, 85 ms ALAC, 43 ms HE-AAC, 32 ms AC-3 and
+  E-AC-3, 21 ms AAC and PCM, 20 ms Opus, 11 ms DTS and 1 ms TrueHD, as long
+  as the packets of the made clips were. A caption the cut falls into is left
+  out with the rest (ffmpeg 7.1 reads it as ending at the start); one that
+  ended before the cut, inside the group of pictures the cut falls into, it
+  can read as shown from the start, and that one is carried.
   A sound track with nothing at or after the start (it ended before the cut)
   is not carried, and the log says which (`transcoder.item.sound_left_out`).
   Where that would leave no sound, none is taken out: the track comes out
