@@ -4,10 +4,10 @@ Per item the transcoder leaves, in its inbox — the worker record's
 `library.inboxDir` on the v2 library layout, `<work root>/inbox/{itemId}/`,
 and `{PACKAGES_ROOT}/_inbox/{itemId}/` on the legacy one:
 
-    prepared.mkv     v0 when v0 is encoded: video + every audio track +
-                     every Matroska-copyable subtitle track, MP4's text
-                     captions as SubRip (legacy name, so an older packager
-                     still finds it)
+    prepared.mkv     v0 when v0 is encoded: video + every audio track (but
+                     one that ended before a cut file's start) + every
+                     Matroska-copyable subtitle track, MP4's text captions as
+                     SubRip (legacy name, so an older packager still finds it)
     v1.mkv, v2.mkv   lower rungs, video only
     renditions.json  this manifest (atomic rename), written after the lower
                      rungs and before prepared.mkv, which comes LAST: with
@@ -33,6 +33,10 @@ has none). The packager forwards it to the catalog, which keeps it as
 the title's source asset. Its `sizeBytes` and `qh1` are the packager's
 alone: they name the file the run read, as it was before the run
 (sourcefile.py), and it refuses the handoff for any other.
+
+`soundLeftOut`, only where there are any: the source's sound streams, by
+ffprobe's stream index, that `prepared.mkv` does not carry because they ended
+before the start of a cut file.
 
 `timestampOffset` is the shift (seconds) ffmpeg applied to every source
 timestamp before encoding (minus the source's earliest timestamp — e.g.
@@ -117,7 +121,11 @@ them):
     after fieldmatch. The strips over the picture's height are read too, and
     have no count here.
   * `verified`: what the read-through of the whole title found, null where
-    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands;
+    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands and
+    every sound track lies to the picture as in the source (sync.apart);
+    false, too, where the title was made without sound because every track
+    ended before a cut file's start, read through or not (not read through:
+    `complete` false, no count);
     `why`: the reason it does not; `sampleDone`, `sampleFound`: `done` and
     `found` as the sample alone said them ("mixed" for fields it left as they
     are, "progressive" for whole frames, which `found` says only of a title
@@ -206,11 +214,12 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .decision import Encoders, Plan
+from .decision import Encoders, FieldsVerification, Plan
 from .ffmpeg import RungResult, fields_chain
 from .storage import make_inbox
 
@@ -252,8 +261,13 @@ def scan_record(plan: Plan) -> dict[str, Any]:
 
 def _verified(plan: Plan) -> dict[str, Any] | None:
     """The whole title's read-through (Plan.verification), null where the
-    sample's word needed none. A count that was not made is left out."""
+    sample's word needed none. A count that was not made is left out. Where
+    the plan holds why nothing is proven (Plan.unproven), not ok and saying
+    so, a read-through run or not."""
     v = plan.verification
+    if plan.unproven:
+        v = v or FieldsVerification(ok=False, complete=False)
+        v = replace(v, ok=False, why="; ".join(w for w in (v.why, plan.unproven) if w))
     if v is None:
         return None
     counts = {"frames": v.frames, "chunksInFields": v.chunks_in_fields,
@@ -338,6 +352,7 @@ def build_contract(
         },
         "video": video,
         "scan": scan_record(plan),
+        **({"soundLeftOut": list(plan.sound_left_out)} if plan.sound_left_out else {}),
     }
 
 

@@ -342,6 +342,34 @@ Per item, in its [inbox](#inbox):
   `timestampOffset`, frame for frame (the shift ffmpeg applies to start
   at zero, kept exact via `-enc_time_base demux`). The packager remuxes
   with `-copyts` and shifts the original by the same offset.
+- **A start cut off without converting** (an MP4 whose edit list starts
+  inside a group of pictures) leaves what came before the cut in the file, at
+  times before its start, marked as not to be shown. An encode drops those
+  pictures, and the sound and subtitles beside them begin at the file's start:
+  no picture and no sound from before the cut is in the inbox, and every
+  rung's pictures start together. A sound track begins with its first packet
+  at or after the start, so it can be silent for less than one packet of its
+  codec first: 96 ms for FLAC, 85 ms ALAC, 43 ms HE-AAC, 32 ms AC-3 and
+  E-AC-3, 21 ms AAC and PCM, 20 ms Opus, 11 ms DTS and 1 ms TrueHD, as long
+  as the packets of the made clips were. A caption the cut falls into is left
+  out with the rest (ffmpeg 7.1 reads it as ending at the start); one that
+  ended before the cut, inside the group of pictures the cut falls into, it
+  can read as shown from the start, and that one is carried.
+  A sound track with nothing at or after the start (it ended before the cut)
+  is not carried; the log says which (`transcoder.item.sound_left_out`), and so
+  does `renditions.json` (`soundLeftOut`, their stream indexes in the source).
+  Where that leaves no track, the picture is made without sound, as a player
+  shows such a file, and `scan.verified` is not ok and says `sound ended before
+  the start; left out`, so the original is kept.
+  A cut is told by the packets of the file's first three seconds: a hidden
+  subtitle, hidden sound beside hidden pictures, more hidden sound in one
+  track than its encoder primes with (none for FLAC, ALAC, PCM, DTS and
+  TrueHD; two packets for HE-AAC; for Opus what the stream says it skips;
+  else three), or a track with nothing but hidden packets (it ended before the
+  cut). Up to that much, with every picture shown and sound following it, is
+  priming and stays. A
+  rung that copies the picture itself (a Dolby Vision 7 base layer) keeps what
+  the picture holds, and its sound with it.
 - **Compatibility**: no `renditions.json` and no `prepared.mkv` means
   "package the original" (a copyable HEVC source on the default ladder),
   exactly as before. A copy has a `renditions.json`, every rung
@@ -719,8 +747,10 @@ are listed once its run has ended (the read of the source that the
 read-through makes anyway), and where the sound's clock is set back further
 than the picture's, the title is made again with its frames counted, as
 `decimate` numbers them: the sound's steps move nothing then, and a gap in the
-picture's times is closed. A plain encode keeps the times ffmpeg gives it, and
-the check above fails one that would come out late.
+picture's times is closed. Its two clocks contradict each other all the same,
+and its package is no proof ([Sound and picture](#sound-and-picture)). A plain
+encode keeps the times ffmpeg gives it, and the check above fails one that
+would come out late.
 
 `fieldmatch` reads 8 bits a sample: ffmpeg cuts a deeper picture down ahead of
 it without a word, and the package's 10 bits would hold 8. So no source of
@@ -783,7 +813,7 @@ says that it is left out; `null` stands only where it is named.
 | `idet.matchedCombed`, `.matchedDetermined`, `.matchedRun` | number | | left out: a window was not read after `fieldmatch` |
 | `idet.windows` | object | `film`, `video`, `whole`, `unsure`, `detail`: how many of five | – |
 | `verified` | object or null | the read-through | `null`: none ran |
-| `verified.ok` | boolean | `sampleDone` stands | – |
+| `verified.ok` | boolean | `sampleDone` stands, and the sound lies to the picture as in the source | – |
 | `verified.why` | string or null | why it does not | `null`: it does |
 | `verified.sampleDone`, `.sampleFound` | string | `done` and `found` as the sample alone said them (`mixed` for fields it left as they are; `progressive` for whole frames, which `found` says only of a title read whole) | – |
 | `verified.complete` | boolean | every picture was read | – |
@@ -954,6 +984,7 @@ first keyframe on, but for those 16. The word stands when:
 
 | Word | The whole title must show |
 | --- | --- |
+| every word | every sound track in step with the picture, as in the source ([Sound and picture](#sound-and-picture)) |
 | every word | every source frame read, every output frame read (the source's as many as the rate change makes them) |
 | every word | no more combed output frames than 0.2 % of those determined (and 2), however far apart (whole frames: else found `mixed`, nothing made again) |
 | every word but those of whole frames | never 2 of them in a row |
@@ -999,6 +1030,33 @@ read-through logs
 `transcoder.item.fields_remade`, a second encode that failed
 `transcoder.encode.again_failed`. With no room in the temporary folder a title
 is made all the same, not read through (`transcoder.fields.no_room`).
+
+#### Sound and picture
+
+A title whose pictures bear its word out is asked one more thing: whether each
+of its sound tracks lies to the picture as it does in the source, over the
+whole length (`src/transcoder/sync.py`). Where one does not, the package is
+handed over as made, `verified.ok` false and `why` the reason,
+`verified.complete` as it was (every picture was read); whole frames are found
+`unexamined`, as with any read-through that proves nothing.
+
+| What is asked | `verified.why` |
+| --- | --- |
+| Do the source's own clocks agree? Where a track's clock steps (0.05 s or more from the end of the packet before) or the picture's is set back, the two are held against each other over 2 s of sound on either side, at the same places of the file. They may move against each other by 0.15 s in all, however long the steps | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
+| Was every sound packet moved in time as the picture beside it was? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s` |
+| Is every packet of every track there? Of a cut MP4, every packet from its start on: what it hides before is [left out](#rendition-contract-transcoder--packager) and not asked for | `sound track … has … packets, the source's …` |
+| Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s before … s, which a reader of the file closes` |
+| Is there sound at all? A [cut file](#rendition-contract-transcoder--packager) whose tracks all ended before its start is made without, and is not ok, read through or not | `sound ended before the start; left out` |
+
+A clock that steps alone leaves no way to know where the sound belongs: sound
+that is missing and a clock that runs on look the same in it, but the picture's
+clock beside the gap has gone on in the one and not in the other. So sound that
+is missing stays a gap of the same length and keeps the proof. So does a track
+that starts late or ends early.
+
+It costs no read more: the source's packets are listed for the pictures'
+count, and the top rung's for theirs. Only the times of both are held, of the
+source's sound one every 0.02 s at the most.
 
 The output check allows two things by rule, both at a title's edges: a
 moment shown in one field of the title's first or last frame only, which no

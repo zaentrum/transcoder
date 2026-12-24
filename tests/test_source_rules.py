@@ -208,6 +208,7 @@ def dv5(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         return results, 0.1
 
     monkeypatch.setattr(worker, "ffprobe", lambda _p: _dv_probe(5, 0))
+    monkeypatch.setattr(worker, "hides_its_start", lambda _p, _probe: False)
     monkeypatch.setattr(worker, "dovi_metadata_frames", rpu_check)
     monkeypatch.setattr(worker, "run_encode", encode)
     return dv5
@@ -325,6 +326,7 @@ def dv7(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         return results, 0.1
 
     monkeypatch.setattr(worker, "ffprobe", probe)
+    monkeypatch.setattr(worker, "hides_its_start", lambda _p, _probe: False)
     monkeypatch.setattr(worker, "run_encode", encode)
     monkeypatch.setattr(worker, "cuda_frame_blocker", lambda *_a: None)
     return dv7
@@ -357,6 +359,18 @@ def test_dolby_vision_7_within_its_cap_is_its_base_layer_copied(
     [line] = [e for e in logs if e["event"] == "transcoder.item.dolby_vision"]
     assert {k: line[k] for k in ("profile", "to", "base_layer")} == {
         "profile": 7, "to": "hdr10", "base_layer": ["copy"]}
+
+
+def test_a_copied_picture_has_no_sound_track_left_out(
+    dv7, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its pictures keep what the file hides, and the sound beside them too."""
+    monkeypatch.setattr(worker, "hides_its_start", lambda _p, _probe: True)
+    monkeypatch.setattr(worker, "sound_over_before_start", lambda *_a: pytest.fail("asked"))
+    inbox, steps = tmp_path / "_inbox" / ITEM, Steps()
+    assert worker._process_one(_dv5_item(dv7.path), steps, inbox, EncodeSettings())
+    [(args, _)] = dv7.runs
+    assert "-bsf:a" not in args
 
 
 def test_dolby_vision_7_above_its_cap_is_its_base_layer_encoded_on_the_gpu(

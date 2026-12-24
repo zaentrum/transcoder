@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import errno
 import json
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -328,16 +327,24 @@ def test_a_recording_begun_inside_a_group_of_pictures_is_judged(
     assert read("p" * 1501).complete is False
 
 
-def test_an_outputs_packets_are_counted_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    # ffprobe lists a transport stream's video twice, in its program too.
-    said = {"programs": [{"streams": [{"nb_read_packets": "700"}]}],
-            "streams": [{"nb_read_packets": "700"}]}
-    monkeypatch.setattr(ff.subprocess, "run", lambda args, **_k: subprocess.CompletedProcess(
-        args, 0, json.dumps(said), ""))
-    assert ff._count_video_packets(Path("x.ts")) == 700
-    monkeypatch.setattr(ff.subprocess, "run", lambda args, **_k: subprocess.CompletedProcess(
-        args, 1, "", "no such file"))
-    assert ff._count_video_packets(Path("x.ts")) is None
+def test_an_outputs_packets_are_listed_stream_by_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [("video", 0, "0.08"), ("audio", 2, "0.01"), ("video", 0, "0.04"), ("audio", 1, "0.02"),
+            ("subtitle", 3, "0.0"), ("audio", 1, "0.04"), ("video", 0, "N/A")]
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter(
+        [("packet", {"codec_type": what, "stream_index": str(n), "pts_time": at})
+         for what, n, at in rows]))
+    made = ff.made_packets(Path("x.mkv"))
+    assert made is not None and (made.count, made.shown) == (3, (0.04, 0.08))
+    assert [list(s) for s in made.sounds] == [pytest.approx([0.02, 0.04]), pytest.approx([0.01])]
+
+
+def test_a_listing_that_is_killed_is_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "ffprobe").write_text("#!/bin/sh\necho 'packet|codec_type=video'\nexec sleep 60\n")
+    (tmp_path / "ffprobe").chmod(0o755)
+    (tmp_path / "x.mkv").write_bytes(b"\0")
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setattr(ff, "PACKETS_TIMEOUT", 0.5)
+    assert ff.made_packets(tmp_path / "x.mkv") is None
 
 
 @pytest.mark.parametrize("said", [

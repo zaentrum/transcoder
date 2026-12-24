@@ -63,9 +63,11 @@ from .ffmpeg import (
     dovi_metadata_frames,
     examine_fields,
     ffprobe,
+    hides_its_start,
     read_verification,
     run_encode,
     sound_first,
+    sound_over_before_start,
     source_packets,
     verify_copy,
 )
@@ -135,6 +137,8 @@ CATALOG_ERROR_SECONDS = 300.0
 FIRST_DIR = "first"
 AGAIN_DIR = "again"
 TOP_FILE = "prepared.mkv"
+# Why a title made without sound has no proof that is ok (Plan.unproven).
+NO_SOUND = "sound ended before the start; left out"
 
 
 def _inbox_dir(packages_root: Path, item_id: str) -> Path:
@@ -809,23 +813,34 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     # What run_encode judges a finished run by: the file it read, and whether
     # what it made is as long as it.
     check = check_of(Path(item.path), probe)
+    hidden = hides_its_start(Path(item.path), probe)
+    # What the encode leaves out of a cut file's sound the proof asks for
+    # nowhere (hides_its_start), a track that ended before the cut with it.
+    leaves_out = hidden and any(r.id == "v0" and r.mode == "encode" for r in plan.rungs)
+    heard_from = (probe.get("start_time") or 0.0) if leaves_out else None
+    over = sound_over_before_start(Path(item.path), probe) if leaves_out else ()
+    # With no track left the picture is made without sound, and no proof of
+    # it is ok: the original stays.
+    no_sound = bool(over) and len(over) == len(probe.get("audio") or [])
+    if over:
+        log.warning("transcoder.item.sound_left_out", item_id=item.id, streams=list(over),
+                    why="ends before the start", sound_left=not no_sound)
+    plan = replace(plan, sound_left_out=over, unproven=NO_SOUND if no_sound else "")
     listed = None
     if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
             and not plan.by_count):
         listed = cache(partial(source_packets, Path(item.path), probe.get("video_index"),
-                               sound=True))
+                               heard_from))
         check = sound_first(listed, check)
     judged = {"source": Path(item.path), "check": check}
     try:
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
-        args, outputs = build_encode_command(Path(item.path), inbox, plan, settings,
-                                             probe_subtitles=subtitles, video_index=video_index,
-                                             verify_dir=verify_dir)
+        command = partial(build_encode_command, Path(item.path), inbox, plan, settings,
+                          probe_subtitles=subtitles, video_index=video_index,
+                          verify_dir=verify_dir, start_hidden=hidden, left_out=over)
+        args, outputs = command()
         if cpu_because is None:
-            cuda_args, _ = build_encode_command(Path(item.path), inbox, plan, settings,
-                                                probe_subtitles=subtitles,
-                                                video_index=video_index, decoder="cuda",
-                                                verify_dir=verify_dir)
+            cuda_args, _ = command(decoder="cuda")
             results, _elapsed = run_encode(cuda_args, outputs, log_label=item.id,
                                            cpu_fallback=args, **judged)
         else:
@@ -837,7 +852,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
             plan = replace(plan, verification=read_verification(
                 plan, verify_dir, top, Path(item.path), video_index,
                 next((r.decode_error for r in results if r.decode_error), ""),
-                listed() if listed else None))
+                listed() if listed else None, heard_from))
             _log_verification(item.id, plan)
         elif verify:
             plan = _not_read_through(plan)
