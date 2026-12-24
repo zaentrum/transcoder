@@ -719,8 +719,9 @@ are listed once its run has ended (the read of the source that the
 read-through makes anyway), and where the sound's clock is set back further
 than the picture's, the title is made again with its frames counted, as
 `decimate` numbers them: the sound's steps move nothing then, and a gap in the
-picture's times is closed. Its two clocks contradict each other all the same,
-and its package is no proof ([Sound and picture](#sound-and-picture)). A plain
+picture's times is closed. Its two clocks contradict each other all the same:
+set back by more than 0.15 s, its package is no proof ([Sound and
+picture](#sound-and-picture)); by 0.1 to 0.15 s it may be one. A plain
 encode keeps the times ffmpeg gives it, and the check above fails one that
 would come out late.
 
@@ -1014,16 +1015,44 @@ handed over as made, `verified.ok` false and `why` the reason,
 
 | What is asked | `verified.why` |
 | --- | --- |
-| Do the source's own clocks agree? Where a track's clock steps (0.05 s or more from the end of the packet before) or the picture's is set back, the two are held against each other over 2 s of sound on either side, at the same places of the file. They may move against each other by 0.15 s in all, however long the steps | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
-| Was every sound packet moved in time as the picture beside it was? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s` |
-| Is every packet of every track there? | `sound track … has … packets, the source's …` |
-| Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s before … s, which a reader of the file closes` |
+| Do the source's own clocks agree? A track's clock that steps alone (a packet that starts elsewhere than the one before it ended, or the picture's clock set back) may do so by 0.15 s in all, from the start on, small steps added up | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
+| Where it steps by more: is it sure that sound is missing there? | `sound track …'s clock steps by … s up to … s, and it can't be told whether sound is missing there or lies apart from the picture` |
+| Was every sound packet moved in time as the picture beside it was, one of the same recording where several are joined? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s`; `sound track …'s clock starts over at … s, and it can't be told which pictures belong to it` |
+| Is every track there, with every packet, and are there times? | `… of the source's … sound tracks`; `sound track … has … packets, the source's …`; `sound track … has no times`; `the pictures have no times` |
+| Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s after … s, which a reader of the file closes` |
+| Could all of that be asked? | `whether sound and picture lie together could not be judged: …` (a fault of the check, logged as `transcoder.fields.sound_unjudged`) |
 
-A clock that steps alone leaves no way to know where the sound belongs: sound
-that is missing and a clock that runs on look the same in it, but the picture's
-clock beside the gap has gone on in the one and not in the other. So sound that
-is missing stays a gap of the same length and keeps the proof. So does a track
-that starts late or ends early.
+Places are given in seconds from the file's start, on a clock that goes on
+where the file's own starts over.
+
+In the sound's clock alone, sound that is missing and a clock that stepped look
+the same, and where it stepped, nobody knows where the sound belongs. The place
+in the file tells them apart: how far the sound's clock lies from the
+picture's beside it stays as it was where sound is missing, and moves by the
+step where the clock stepped. But a file writes the one stream ahead of the
+other by a length that varies. So how much it varies between two places where
+nothing steps is measured in the file itself (nearly the most of 200 places,
+0.03 s at the least), over windows of 0.5 to 8 s; the window that varies least
+decides. Sound is missing, and the proof is kept, where the step is at least
+three times that and the lead moved by one and a half times it at the most.
+What could be either is no proof. Ahead of the first picture in the file and
+behind the last there is nothing beside the sound: there it is missing where
+the two streams begin and end alike, to 0.08 s.
+
+Sound that is missing stays a gap of the same length. A track that starts late
+or ends early keeps the proof too, as does a file whose sound never steps,
+however its streams are interleaved.
+
+What this does not see:
+
+- a Matroska or MP4 file remuxed from a recording whose clocks had stepped: its
+  writer has sorted both streams by those times, which say that the sound
+  belongs there, and it is taken at its word;
+- clocks that drift apart without a step, and steps of 0.003 s or less;
+- a clock set back at a gap in the sound by as much as is missing there, to
+  0.05 s: the two leave no step;
+- a real step beside a longer loss of sound that is smaller than what the lead
+  varies there.
 
 It costs no read more: the source's packets are listed for the pictures'
 count, and the top rung's for theirs. Only the times of both are held, of the
