@@ -453,12 +453,10 @@ def test_no_word_stands_where_a_picture_was_not_decoded(tmp_path):
 def _packets(monkeypatch, times, start=0.0, key=0):
     """ffprobe's list of the video's packets, `times` in the file's order, the
     one at `key` a keyframe."""
-    import subprocess
-
-    said = [f"packet|pts_time={t:.6f}|dts_time=N/A|flags={'K__' if i == key else '___'}"
-            for i, t in enumerate(times)] + [f"format|start_time={start}"]
-    monkeypatch.setattr(ff.subprocess, "run", lambda args, **_kw: subprocess.CompletedProcess(
-        args, 0, "\n".join(said), ""))
+    said = [("packet", {"codec_type": "video", "stream_index": "0", "pts_time": f"{t:.6f}",
+                        "dts_time": "N/A", "flags": "K__" if i == key else "___"})
+            for i, t in enumerate(times)] + [("format", {"start_time": str(start)})]
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter(said))
 
 
 @pytest.mark.parametrize(("lost", "start", "leading", "complete"), [
