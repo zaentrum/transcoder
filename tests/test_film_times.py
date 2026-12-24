@@ -395,6 +395,21 @@ def test_frames_are_counted_where_the_times_are_not_the_pictures(listed, why: st
         check([], "")
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize(("gap", "kept"), [(9.7, 10), (9.99, 10), (10.2, 9)])
+def test_only_a_jump_ffmpeg_closes_takes_a_frame(gap: float, kept: int) -> None:
+    # A real gap of up to 10 s is left as it is, every picture of it too.
+    plan = _decimated()
+    plan = replace(plan, source=replace(plan.source, clock_jumps=True))
+    out = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+         "testsrc2=size=320x240:rate=30000/1001", "-vf",
+         f"trim=end_frame=10,settb=AVTB,setpts=PTS+gte(N\\,5)*{gap}/TB,"
+         f"{ff.lone_jump_chain(plan)}", "-fps_mode", "passthrough", "-f", "framemd5", "-"],
+        capture_output=True, text=True, check=True).stdout
+    assert len([x for x in out.splitlines() if not x.startswith("#")]) == kept
+
+
 # ----------------------------------------------------------- the grid, in figures
 
 

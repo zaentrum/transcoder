@@ -266,15 +266,16 @@ INVERSE_TELECINE_CHAIN = (FIELDMATCH_CHAIN + "," + ON_THE_GRID
 COUNTED_TELECINE_CHAIN = FIELDMATCH_CHAIN + f",decimate=dupthresh={DECIMATE_DUPTHRESH}"
 FIELDS_PROGRESSIVE_CHAIN = "setfield=prog"
 
-# ffmpeg closes a jump of an MPEG stream's clock (more than 10 s) for every
-# frame but the one it meets it at, which keeps its own time, far ahead of all
-# that follow: a deinterlace lost the picture after it, and the grid would
-# too. So that one frame is left out, ahead of all else that reads the times:
-# one far from the frame before it and from the one before it that was kept,
-# so that a step ffmpeg leaves takes one frame and no more. A little under
-# 10 s is asked: no smaller step is closed. `select`, since `setpts` would
-# leave the filters behind it without the frame rate. `{jump}`: seconds.
-CLOCK_JUMP_SECONDS = 9.5
+# ffmpeg closes a jump of an MPEG stream's clock (more than TS_JUMP_SECONDS)
+# for every frame but the one it meets it at, which keeps its own time, far
+# ahead of all that follow: a deinterlace lost the picture after it, and the
+# grid would too. So that one frame is left out, ahead of all else that reads
+# the times: one far from the frame before it and from the one before it that
+# was kept, so that a step ffmpeg leaves takes one frame and no more. No step
+# ffmpeg leaves in place is that long, and a real gap as long as that or
+# shorter keeps every picture. `select`, since `setpts` would leave the filters
+# behind it without the frame rate. `{jump}`: seconds.
+CLOCK_JUMP_SECONDS = TS_JUMP_SECONDS
 # How much further a sound's clock may step back than the picture's (sound_back)
 # before the picture's times are not trusted: about a frame.
 SOUND_BACK_SECONDS = 0.05
@@ -1043,10 +1044,11 @@ def fields_chain(plan: Plan) -> str | None:
 
 
 def lone_jump_chain(plan: Plan) -> str | None:
-    """LONE_CLOCK_JUMP for a plan whose source is an MPEG stream, else None."""
+    """LONE_CLOCK_JUMP for a plan whose source is an MPEG stream, else None. A
+    gap's two frames are a frame further apart than the gap is long."""
     if not plan.source.clock_jumps:
         return None
-    return LONE_CLOCK_JUMP.format(jump=CLOCK_JUMP_SECONDS)
+    return LONE_CLOCK_JUMP.format(jump=CLOCK_JUMP_SECONDS + 1 / (plan.source.fps or 25.0))
 
 
 def _grid_rate(plan: Plan) -> Fraction:
