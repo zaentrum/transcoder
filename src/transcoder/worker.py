@@ -872,8 +872,7 @@ class StorageWaits:
         """Note that the run of the message at `place` met `error`. None where
         it waits, which it does however often the storage fails it; why its
         title fails, after STORAGE_MOMENT_RUNS runs in a row that failed while
-        the file could be read whole right after: such a file fails for a
-        reason of its own."""
+        the file could be read whole right after."""
         self._failed[place] = error
         if not error.moment:
             self._moments.pop(place, None)
@@ -882,8 +881,8 @@ class StorageWaits:
         if self._moments[place] < STORAGE_MOMENT_RUNS:
             return None
         self.done(place)
-        return (f"{error.reason}; {STORAGE_MOMENT_RUNS} runs ended so, the file is damaged "
-                f"or ends early: replace it")[-500:]
+        return (f"{error.reason}; {STORAGE_MOMENT_RUNS} runs failed while the file read "
+                f"whole; check the storage and the file, then try again")[-500:]
 
     def still(self, place: tuple[int, int, bytes]) -> str | None:
         """Why the message at `place` is not run yet: what its run met is still

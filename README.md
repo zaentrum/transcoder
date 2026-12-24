@@ -112,7 +112,8 @@ That goes on for as long as the storage fails, and counts against nothing.
 One case is counted: a run that met such words, or came out short of what
 the source holds, while the file read whole right after it. After four such
 runs in a row the title fails (`transcoder.storage.given_up`, for an extra
-`transcoder.extra.storage.given_up`).
+`transcoder.extra.storage.given_up`): `… 4 runs failed while the file read
+whole; check the storage and the file, then try again`.
 
 **The length.** Every output, a copied rung too, is held against the
 source's video as its header says it before it takes its place: the longest

@@ -264,6 +264,16 @@ def test_the_longest_claim_of_a_header_counts(tags: dict, video: dict, end: int)
     assert lengths.declared_end(probe) == end
 
 
+def test_a_run_that_found_the_storage_down_starts_the_count_again() -> None:
+    waits, place = worker.StorageWaits(), (0, 0, b"")
+    brief, down = storage.StorageFailed("x", moment=True), storage.StorageFailed("x")
+    for error in (brief, brief, brief, down, brief, brief, brief):
+        assert waits.for_good(place, error) is None
+    why = waits.for_good(place, brief)
+    assert why == ("x; 4 runs failed while the file read whole; check the storage and the "
+                   "file, then try again")
+
+
 # --------------------------------------- a file that never got all of its bytes
 # Some MB, so that half of it is more than a file's end may hold.
 MPEG2_4M = ("-c:v", "mpeg2video", "-b:v", "4M", "-minrate", "4M", "-maxrate", "4M",
