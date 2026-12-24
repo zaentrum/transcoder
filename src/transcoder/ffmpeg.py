@@ -2174,7 +2174,7 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
             index, what = int(said["stream_index"]), said.get("codec_type")
             at, dts = _seconds(said.get("pts_time")), _seconds(said.get("dts_time"))
             if what == "audio":
-                heard.setdefault(index, sync.Sound()).add(
+                heard.setdefault(index, sync.Sound(ahead=parts[-1] if parts else 0)).add(
                     at if dts is None else dts, _seconds(said.get("duration_time")) or 0.0, clock)
                 if dts is not None:
                     if index in before:
