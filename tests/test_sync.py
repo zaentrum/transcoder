@@ -205,10 +205,12 @@ UNTOLD = "can't be told whether sound is missing there or lies apart"
     (600, _swing(0.2), [(31 + 57 * n, 0.3) for n in range(10)]),
     (60, _swing(0.05), [(31 + 0.5 * n, 0.3) for n in range(3)]),
     (60, _swing(0), [(1.5, 0.3)]), (60, _swing(0), [(58, 0.3)]),
+    # Each too short to be told, and all of them not.
+    (60, _swing(0), [(20 + 4 * n, 0.06) for n in range(3)]),
     # Behind the last picture in the file.
     (60, _swing(0), [(59.6, 0.3)]), (60, _swing(0.2), [(30, 6)])],
     ids=["one", "one of another place", "ten in ten minutes", "close together", "at the start",
-         "near the end", "at the end", "6 s"])
+         "near the end", "a little, three times", "at the end", "6 s"])
 def test_sound_that_is_missing_keeps_the_proof(
         monkeypatch: pytest.MonkeyPatch, seconds: float, lead: Callable, lost: list) -> None:
     assert _copied(_file(monkeypatch, seconds, lead, lost=lost)) is None
@@ -253,6 +255,25 @@ def test_a_sound_clock_that_stepped_is_no_proof(monkeypatch: pytest.MonkeyPatch,
     assert _copied(_file(monkeypatch, 40, _swing(much), steps=steps)) is not None
 
 
+@pytest.mark.parametrize("every", [1, 3, 6])
+def test_small_steps_are_judged_where_they_began(monkeypatch: pytest.MonkeyPatch,
+                                                 every: int) -> None:
+    # Two come to a step of 0.09 s, of which less than half is seen where the second is.
+    steps = [(3 + every * n, 0.043 if n % 2 else 0.049) for n in range(8)]
+    assert _copied(_file(monkeypatch, 60, _swing(0), steps=steps, group=1)) is not None
+
+
+@pytest.mark.parametrize(("by", "moved", "varies", "least", "told"), [
+    (0.5, 0.05, 0.1, 0.5, "lost"), (0.5, 0.45, 0.1, 0.5, "moved"), (-0.5, -0.5, 0.1, -0.5, "moved"),
+    # It could be hidden, and so could the shortest of several taken as one.
+    (0.25, 0.05, 0.1, 0.25, None), (0.9, 0.05, 0.1, 0.2, None), (0.9, 0.05, 0.1, -0.2, None),
+    (0.5, 0.2, 0.1, 0.5, None), (0.5, 1.5, 0.1, 0.5, "unlike"),
+    (0.14, 0.14, 0.03, 0.14, None)])
+def test_what_a_step_is_as_the_lead_moves_with_it(by: float, moved: float, varies: float,
+                                                  least: float, told: str | None) -> None:
+    assert sync._told(by, (moved, varies), least) == told
+
+
 def test_a_picture_clock_that_creeps_back_is_no_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     back = [(5 + 3 * n, -0.09) for n in range(10)]
     assert _copied(_file(monkeypatch, 40, _swing(0), picture=back)) is not None
@@ -284,6 +305,11 @@ def test_where_both_clocks_start_over_each_part_has_its_own_pictures(
     said = _copied(_file(monkeypatch, 60, _swing(0), steps=[(40, -20), (50, 0.5)],
                          picture=[(40, -20)]))
     assert said is not None and "contradict each other at 49.98 s" in said, said
+
+
+def test_a_recording_joined_has_a_lead_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    over = {"steps": [(40, -20)], "picture": [(40, -20)]}
+    assert _copied(_file(monkeypatch, 60, lambda t: 0.6 if t < 40 else 1.2, **over)) is None
 
 
 def test_a_part_without_pictures_of_its_own_can_not_be_told(

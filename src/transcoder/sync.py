@@ -355,7 +355,7 @@ def _disagree(sound: Sound, name: str, start: float, pictures: Sequence[float] =
     if not moves:
         return None
     lead = _Lead(sound, moves)
-    ends = all(m.by > 0 for m in moves) and _ends_together(sound, pictures, frame)
+    ends = _ends_together(sound, pictures, frame)
 
     def judged(first: int, last: int, by: float) -> tuple[str | None, tuple[float, float] | None]:
         """The moves `first` to `last` as one of `by` seconds (_told)."""
