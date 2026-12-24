@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable
+from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,10 @@ COUNT_TOLERANCE = 16
 # and more than this share of it.
 TAIL_BYTES = 1024 * 1024
 TAIL_SHARE = 0.03
+# Bytes that never came are zeros; fonts, an index or null packets at an end are
+# not. Looked at: so many bytes at these shares of that part.
+TAIL_LOOK = 64 * 1024
+TAIL_LOOKS = (0.25, 0.5, 0.75)
 # The containers whose reader goes through such bytes and ends well (an MP4's
 # count tells instead, and an edit list drops packets of it), and what it says
 # where it loses its place in one.
@@ -180,6 +185,21 @@ def _read_to(path: Path, reader: list[str] | None = None) -> int | None:
     return end
 
 
+def _zeros(path: Path, start: int, size: int) -> bool:
+    """Whether every look (TAIL_LOOKS) at the bytes of `path` from `start` to
+    `size`, more than TAIL_LOOK of them, finds zeros only."""
+    try:
+        with path.open("rb") as f:
+            for share in TAIL_LOOKS:
+                f.seek(start + int(share * (size - start - TAIL_LOOK)))
+                if any(f.read(TAIL_LOOK)):
+                    return False
+    except OSError as e:
+        storage.raise_if_storage("length check", e, reads=path)
+        raise TranscodeError(f"length check: {e}") from e
+    return True
+
+
 def covered(times: list[float]) -> float:
     """The seconds pictures at these times, in order, cover: the steps between
     them, a longer one than HOLE_SECONDS left out."""
@@ -197,6 +217,11 @@ class _Source:
         self.reader = _PAST_LOST_SYNC if "mpegts" in self.containers else []
         self._packets: tuple[list[float], int, str] | None = None
         self._whole = False
+
+    @cached_property
+    def last_byte(self) -> int | None:
+        """_read_to() of the source, listed once for every output."""
+        return _read_to(self.path, self.reader)
 
     def reached(self, end: float | None) -> bool:
         """Whether a picture that ends at `end` is as long as the header says
@@ -230,13 +255,16 @@ class _Source:
 
     def stops(self) -> str | None:
         """Why the source is damaged, where nothing can be read of a part at
-        its end that is more than an end may hold; None where it is not so."""
+        its end that is more than an end may hold, and that part is zeros; None
+        where it is not so."""
         if not any(c in self.containers for c in _TAILED_CONTAINERS):
             return None
-        end, size = _read_to(self.path, self.reader), self.path.stat().st_size
+        end, size = self.last_byte, self.path.stat().st_size
         if end is None or size - end <= max(TAIL_BYTES, TAIL_SHARE * size):
             return None
         self.whole()
+        if not _zeros(self.path, end, size):
+            return None
         return (f"the file is damaged: nothing of its last {100 * (size - end) / size:.0f} % "
                 f"can be read; replace it")
 

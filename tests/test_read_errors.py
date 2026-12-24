@@ -524,6 +524,83 @@ def test_a_reader_that_gives_no_positions_says_nothing_of_the_end(
     assert lengths._read_to(source) is None
 
 
+def test_the_source_is_listed_once_for_its_end_however_many_outputs_are_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 4096)
+    times, asked = _pictures(6), []
+    monkeypatch.setattr(lengths, "_made_end", lambda *_a: 6.0)
+    monkeypatch.setattr(lengths, "_listed", lambda *_a: (times, len(times), ""))
+    monkeypatch.setattr(lengths, "_read_to", lambda *_a: asked.append(1) or 4096)
+    outputs = [SimpleNamespace(partial=tmp_path / f"v{n}.partial", rung=SimpleNamespace(id=n))
+               for n in range(3)]
+    probe = {"container": "matroska,webm", "duration_ms": 12_000, "video": {}}
+    assert lengths.check_of(source, probe)(outputs, "") is None
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("where", [None, *lengths.TAIL_LOOKS])
+def test_one_byte_that_is_no_zero_says_the_bytes_came(
+    tmp_path: Path, where: float | None,
+) -> None:
+    path, data = tmp_path / "clip", bytearray(4 * MB)
+    if where is not None:
+        data[MB + int(where * (3 * MB - lengths.TAIL_LOOK)) + 10] = 1
+    path.write_bytes(data)
+    assert lengths._zeros(path, MB, 4 * MB) is (where is None)
+
+
+def test_a_look_at_the_end_the_storage_fails_is_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fails(*_a, **_kw):
+        raise OSError(errno.EIO, EIO)
+
+    monkeypatch.setattr(Path, "open", fails)
+    with pytest.raises(storage.StorageFailed):
+        lengths._zeros(tmp_path / "clip", 0, MB)
+
+
+def _padded(path: Path) -> Path:
+    """`path`, a Matroska file, with 2 MiB that are no zeros inside its segment
+    after all else: as fonts an editor moved to the end."""
+    data = bytearray(path.read_bytes())
+    at = data.index(b"\x18\x53\x80\x67") + 4
+    assert data[at] == 0x01, "a segment's size in 8 bytes"
+    void = b"\xec" + (1 << 56 | 2 * MB).to_bytes(8, "big") + b"\xa5" * (2 * MB)
+    data[at:at + 8] = (1 << 56 | len(data) - at - 8 + len(void)).to_bytes(8, "big")
+    path.write_bytes(data + void)
+    return path
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("damaged", [False, True], ids=["sound", "a stretch read past"])
+def test_fonts_at_the_end_of_a_file_are_not_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged: bool,
+) -> None:
+    real = lengths.declared_end
+    monkeypatch.setattr(lengths, "declared_end", lambda probe: real(probe) + 30)
+    source = _clip(tmp_path / "fonts.mkv", codec=MPEG2_4M)
+    if damaged:
+        _zeroed(source, 0.5, 0.52)
+    run = Run(tmp_path, _padded(source))
+    assert run() is True and run.steps[-1][0] == "done", run.steps
+
+
+@needs_ffmpeg
+def test_null_packets_after_a_clock_jump_are_not_unread(tmp_path: Path) -> None:
+    # The clock jumps by 100 s: the header says far more than there is.
+    first = _clip(tmp_path / "first.ts", codec=MPEG2_4M)
+    second = _clip(tmp_path / "second.ts", codec=MPEG2_4M, more=("-output_ts_offset", "100"))
+    null = b"\x47\x1f\xff\x10" + b"\xff" * 184
+    source = tmp_path / "jump.ts"
+    source.write_bytes(first.read_bytes() + second.read_bytes() + null * (2 * MB // 188))
+    assert lengths.declared_end(ffprobe(source)) > 100
+    run = Run(tmp_path, source)
+    assert run() is True and run.steps[-1][0] == "done", run.steps
+
+
 # ------------------------------------------------- healthy, and not as named
 @needs_ffmpeg
 @pytest.mark.parametrize(("name", "how"), [

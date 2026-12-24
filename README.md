@@ -142,16 +142,19 @@ are listed, nothing decoded, and the source is read whole.
 | they reach no further, and the reader says so (`File ended prematurely`, `partial file`), or an MP4 counts more packets than it holds | fails: `the file ends before its end: …; replace the file` |
 | the source holds more, and ffmpeg could not decode a part (`error while decoding`, say) | fails: `… the file is damaged …; replace it` |
 | the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
-| nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet) | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
+| nothing can be read of a part at the end of an MKV or TS (more than 1 MiB and 3 % of it, after its last packet), and it is zeros | fails: `the file is damaged: nothing of its last … % can be read; replace it` |
 | a read of the file fails | waits, as above |
 
-A part at the end that cannot be read comes of a file that never got all of
-its bytes: its size is there, zeros from some place on. It is asked before a
-title is called done for a header that says more. A TS's length is taken
-from what can be read, so it is asked too of a run that came out whole and
-says its reader lost its place (`could not find sync byte`, `invalid as
-first byte of an EBML number`). A damaged stretch the reader goes past is not
-this: a TS is listed past one of any length, as ffmpeg reads it.
+A part at the end that is zeros comes of a file that never got all of its
+bytes: its size is there, from some place on they never arrived. Fonts, an
+index or null packets at an end are no zeros: 64 KiB are looked at in three
+places of the part, and one byte that is not zero says nothing is amiss. So
+an end of noise passes. It is asked before a title is called done for a
+header that says more. A TS's length is taken from what can be read, so it is
+asked too of a run that came out whole and says its reader lost its place
+(`could not find sync byte`, `invalid as first byte of an EBML number`). A
+damaged stretch the reader goes past is not this: a TS is listed past one of
+any length, as ffmpeg reads it.
 
 A GPU run that comes out short is made again on the CPU first, as any GPU
 run that fails.
