@@ -205,6 +205,7 @@ def _run(tmp_path: Path, src: Path, ladder: str = "", **settings) -> tuple[bool,
     client = StubKatalog()
     item = ClaimedItem(id=ITEM_ID, type="movie", title="clip", year=None, duration_ms=None,
                        path=str(src))
+    (tmp_path / "packages").mkdir(parents=True, exist_ok=True)    # the store
     ok = _process_one(item, client, _inbox_dir(tmp_path / "packages", ITEM_ID), cfg)
     return ok, client, tmp_path / "packages" / "_inbox" / ITEM_ID
 
