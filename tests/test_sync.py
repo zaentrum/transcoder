@@ -133,13 +133,15 @@ def _why(sound: sync.Sound, **kw) -> str | None:
     # Both set back, alike and not.
     (_clock(60, (30, -30)), _clock(60, (30, -30)), None),
     (_clock(60, (30, -8)), _clock(60, (30, -3)), 5),
+    (_clock(60, (30, -8)), _clock(60, (30, -7.6)), 0.4),
     (_clock(), _clock(60, (30, -3)), 3),
     # On and back again: contradicted between the two.
     (_clock(60, (20, 4), (40, -4)), None, 4),
     # Each alone too little to say so.
     (_clock(60, (20, 0.12), (40, 0.12)), None, 0.24),
 ], ids=["steady", "on", "back", "a little on", "at the end", "12 s lost", "0.5 s lost",
-        "joined", "back unlike", "the picture's back", "there and back", "little by little"])
+        "joined", "back unlike", "a long step, a little unlike", "the picture's back",
+        "there and back", "little by little"])
 def test_whether_the_sources_clocks_agree(sound: list, picture: list | None,
                                           moves: float | None) -> None:
     # The same with the picture a while ahead of its sound in the file.
