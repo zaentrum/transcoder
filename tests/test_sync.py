@@ -276,6 +276,13 @@ def test_a_step_the_lead_could_hide_is_no_proof(monkeypatch: pytest.MonkeyPatch)
     # Without a step there is nothing to tell.
     assert _copied(_file(monkeypatch, 60, jumps)) is None
 
+    # One of over 0.15 s where the lead happens to go the other way by as much.
+    def other_way(t: float) -> float:
+        return 0.8 + 0.2 * math.sin(t) + (0.2 if t >= 30 else 0)
+
+    why = _copied(_file(monkeypatch, 60, other_way, steps=[(30, 0.2)]))
+    assert why is not None and UNTOLD in why, why
+
 
 @pytest.mark.parametrize("steps", [
     # On by 0.6 s from 8 to 32 s, and small ones there and back between.

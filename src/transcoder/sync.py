@@ -457,7 +457,7 @@ def _disagree(sound: Sound, name: str, start: float, pictures: Sequence[float] =
         total = square = 0.0
         for u in untold:
             most = max(u.furthest(), key=abs)
-            if abs(most) > AGREE_SECONDS:         # too long to be let go by itself
+            if abs(most) > AGREE_SECONDS:  # too long to be let go by itself
                 return None
             if u.swung is None and not moves[u.last].joined:
                 u.swung = swung(u.first, u.last, u.on + u.back + u.little)
