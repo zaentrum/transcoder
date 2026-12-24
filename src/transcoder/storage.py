@@ -72,6 +72,54 @@ class StorageFailed(Unavailable):
         return None
 
 
+class StoreMissing(StorageFailed):
+    """The store of the handoff to `inbox` is not there and may not be made
+    (store_missing): waited for as a storage that fails, without count."""
+
+    def __init__(self, reason: str, inbox: Path) -> None:
+        super().__init__(reason, writes=inbox)
+        self.inbox = inbox
+
+    def still(self) -> str | None:
+        return store_missing(self.inbox) or super().still()
+
+
+def store_missing(inbox: Path) -> str | None:
+    """Why nothing may be made for `inbox`, None where it may. The store is
+    the folder two above an item's inbox: `packages` of the legacy layout,
+    the work root of v2. Where it is not there it is made only where the
+    folder above it is there and holds something: the mount point of a share
+    that is gone is an empty folder, or none, and a folder made in it would
+    pass for the share."""
+    store = inbox.parents[1]
+    above = store.parent
+    try:
+        if store.exists() or (above.exists() and any(above.iterdir())):
+            return None
+    except OSError as e:
+        return f"{e.strerror}: {store}"
+    return f"folder missing: {store} (check the mount: {above} is empty or not there)"
+
+
+def raise_if_store_missing(inbox: Path) -> None:
+    if (why := store_missing(inbox)) is not None:
+        raise StoreMissing(why, inbox)
+
+
+def make_inbox(inbox: Path) -> None:
+    """Make an item's inbox where it is not there yet: the store as
+    store_missing allows, and below it one level at a time, never with
+    parents, so that a store that goes meanwhile is not made again. Raises
+    FileNotFoundError where it may not be made."""
+    store = inbox.parents[1]
+    if not store.exists():          # one that is there is never made again
+        if (why := store_missing(inbox)) is not None:
+            raise FileNotFoundError(errno.ENOENT, why, str(inbox))
+        store.mkdir(exist_ok=True)
+    for folder in (inbox.parent, inbox):
+        folder.mkdir(exist_ok=True)
+
+
 def is_storage_error(error: BaseException | None) -> bool:
     """Whether `error`, or what led to it, is an answer of a failing storage."""
     seen: set[int] = set()

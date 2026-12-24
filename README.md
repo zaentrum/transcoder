@@ -227,6 +227,27 @@ to the legacy inbox, where a v2 packager would not look. The inbox must
 be writable in the pod: mount the whole share once at `/var/lib/katalog`,
 as the platform chart does.
 
+**The store.** The folder two above an item's inbox is the handoff's
+store: `PACKAGES_ROOT` on the legacy layout, the work root on v2. Where
+it is not there, the transcoder makes it only if the folder above it is
+there and holds something. An empty folder, or none, is what the mount
+point of a share that is gone looks like: nothing is made in it, and the
+title waits as for [a storage that fails](#a-source-the-storage-fails-and-a-file-that-ends-early),
+without count (`transcoder.storage.waiting`, `folder missing:
+/var/lib/katalog/packages (check the mount: /var/lib/katalog is empty or
+not there)`). It is asked before a run, and again before a run records a
+failure: a source that went with the share is no missing file. Below the
+store folders are made one level at a time, never with parents.
+
+A new volume that holds something, the originals, say, needs nothing made
+by hand: the first run with a handoff to write makes the store (on v2
+the catalog makes the work tree itself when it starts). Only a volume that is mounted, is
+the right one and holds nothing at all does: make the store's folder on it
+once, writable for the workers' user. Where the store is itself the mount
+point, as in `k8s/deployment.yaml`, a share that is gone can't be told from
+a new one. With the originals' share alone gone, a title fails with
+`source file missing`.
+
 An encode is written to a folder in the inbox, `first/`; one made again
 ([The read-through](#the-read-through)) to `again/`. Once the title is settled
 the lower rungs are moved into the inbox, the contract is written beside them,

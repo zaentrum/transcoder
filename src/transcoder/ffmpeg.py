@@ -2954,7 +2954,7 @@ def run_encode(
     what the run said, why they must not be handed over (lengths.check_of); a
     GPU run it refuses is made again on the CPU."""
     for out in outputs:
-        out.final.parent.mkdir(parents=True, exist_ok=True)
+        out.final.parent.mkdir(exist_ok=True)
         # Clean up a stale partial from a previous crash. We never resume
         # a partial encode — the encoder state is gone with the process.
         out.partial.unlink(missing_ok=True)

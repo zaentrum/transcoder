@@ -150,6 +150,7 @@ def _run(tmp_path: Path, src: Path, ladder: str, *, item_type: str = "movie",
     client = StubKatalog()
     item = ClaimedItem(id=ITEM_ID, type=item_type, title="clip", year=None,
                        duration_ms=None, path=str(src))
+    (tmp_path / "packages").mkdir(parents=True, exist_ok=True)    # the store
     ok = _process_one(item, client, _inbox_dir(tmp_path / "packages", ITEM_ID), cfg)
     return ok, client, tmp_path / "packages" / "_inbox" / ITEM_ID
 
@@ -348,6 +349,8 @@ def _run_extra(tmp_path: Path, src: Path, *, ladder: str = DEFAULT_EXTRA_LADDER,
         x264_preset="ultrafast", x265_preset="ultrafast",
     )
     catalog, producer = StubExtrasCatalog(src, inbox), StubProducer()
+    store = inbox.parents[1] if inbox else tmp_path / "packages"
+    store.mkdir(parents=True, exist_ok=True)
     trigger = {"eventId": "9f2b", "extraId": EXTRA_ID, "parentId": PARENT_ID, "type": "extra",
                "kind": "trailer", "step": "transcode", "status": "queued", "source": "api"}
     extras._handle_extra(EXTRA_ID, trigger, catalog, producer, EXTRAS_TOPIC,  # type: ignore[arg-type]
@@ -544,6 +547,7 @@ def test_hevc_only_item_on_the_v2_layout_hands_off_into_its_records_inbox(
     tmp_path: Path, h264_clip: Path,
 ) -> None:
     work_inbox = tmp_path / "katalog" / ".work" / "inbox"
+    work_inbox.mkdir(parents=True)          # the catalog makes the work tree
     catalog, producer = StubV2Catalog(h264_clip, work_inbox / ITEM_ID), StubProducer()
     cfg = EncodeSettings(ladder=tuple(parse_ladder(HEVC_ONLY)), encoders=CPU_ENCODERS,
                          x265_preset="ultrafast")
@@ -745,6 +749,7 @@ def test_dolby_vision_5_on_the_v2_layout_writes_nothing_and_sends_no_event(
 ) -> None:
     src = _dv_clip(tmp_path, 5, 0, "dvh1")
     root = tmp_path / "katalog"
+    (root / ".work").mkdir(parents=True)
     catalog, producer = StubV2Catalog(src, root / ".work" / "inbox" / ITEM_ID), StubProducer()
     cfg = EncodeSettings(ladder=tuple(parse_ladder(HEVC_ONLY)), encoders=CPU_ENCODERS,
                          x265_preset="ultrafast")
@@ -752,7 +757,7 @@ def test_dolby_vision_5_on_the_v2_layout_writes_nothing_and_sends_no_event(
                         tmp_path / "packages", cfg)
     assert [status for status, _ in catalog.steps] == ["in_progress", "failed"]
     assert producer.produced == []
-    assert not root.exists() and not (tmp_path / "packages").exists()
+    assert _tree(root) == [".work"] and not (tmp_path / "packages").exists()
 
 
 # ----------------------------------------- Dolby Vision 5, reshaped

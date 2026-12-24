@@ -212,6 +212,7 @@ from typing import Any
 
 from .decision import Encoders, Plan
 from .ffmpeg import RungResult, fields_chain
+from .storage import make_inbox
 
 CONTRACT_VERSION = 1
 RENDITIONS_FILE = "renditions.json"
@@ -343,7 +344,7 @@ def build_contract(
 def write_contract(inbox: Path, contract: dict[str, Any]) -> Path:
     """Atomic write: `.partial` then rename, so the packager never reads
     a half-written manifest."""
-    inbox.mkdir(parents=True, exist_ok=True)
+    make_inbox(inbox)
     final = inbox / RENDITIONS_FILE
     partial = final.with_name(final.name + ".partial")
     partial.write_text(json.dumps(contract, indent=2) + "\n")

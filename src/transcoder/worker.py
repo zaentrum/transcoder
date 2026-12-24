@@ -311,6 +311,19 @@ class StepWriter(Protocol):
     ) -> None: ...
 
 
+class _NoFailureWithoutStore:
+    """A run's StepWriter: a failure is recorded only while the store of its
+    inbox is there; else the run waits (storage.StoreMissing)."""
+
+    def __init__(self, client: StepWriter, inbox: Path) -> None:
+        self._client, self._inbox = client, inbox
+
+    def upsert_step(self, id_: str, status: str, /, **said: str | None) -> None:
+        if status == "failed":
+            storage.raise_if_store_missing(self._inbox)
+        self._client.upsert_step(id_, status, **said)
+
+
 def _process_one(
     item: ClaimedItem | ClaimedExtra,
     client: StepWriter,
@@ -329,10 +342,13 @@ def _process_one(
 
     Raises storage.StorageFailed, the step left in progress, where the
     storage failed a read or a write of the run: nothing the run made is
-    kept, and its message waits (StorageWaits)."""
+    kept, and its message waits (StorageWaits). So it does where the inbox's
+    store is missing (storage.store_missing): no run is made then, and one
+    that fails with it gone says nothing about its title."""
     try:
         try:
-            return _run_one(item, client, inbox, settings)
+            storage.raise_if_store_missing(inbox)
+            return _run_one(item, _NoFailureWithoutStore(client, inbox), inbox, settings)
         except OSError as e:
             storage.raise_if_storage("transcode", e, reads=Path(item.path), writes=inbox)
             raise
@@ -781,6 +797,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     times only where those are the picture's own, which its packets tell once
     the run has ended (ffmpeg.sound_first): where they are not, it is made
     again with its frames counted (Plan.by_count)."""
+    storage.make_inbox(inbox.parent)  # `inbox` is the encode's folder in it
     _clear_inbox_files(inbox, item.id)
     verify = plan.needs_verification
     cpu_because = cuda_decode_blocker(plan, settings)
