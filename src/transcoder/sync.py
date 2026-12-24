@@ -185,8 +185,9 @@ def apart(sounds: Sequence[Sound], start: float, *, closes: bool,
         why = _disagree(sound, name, start)
         if why is None and made is None and closes:
             why = _closed(sound, name, start)
-        if why is None and by:
-            why = _moved(sound, made[n], pictures, by, frame, name, start)
+        if why is None and made is not None:
+            why = (_moved(sound, made[n], pictures, by, frame, name, start) if by
+                   else "the pictures have no times")
         if why is not None:
             return why
     return None
