@@ -424,6 +424,24 @@ def test_sound_missing_where_both_clocks_start_over(monkeypatch: pytest.MonkeyPa
     assert "1.00 s apart from the picture" in (why(1) or "")
 
 
+def test_the_last_sound_ahead_of_a_join_moved_with_what_comes_after_it(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # It lies in the file behind the new recording's first pictures, and a
+    # reader that corrects the clocks there moves it with them.
+    packets = _file(monkeypatch, 60, lambda _t: -0.3, lost=[(30, 0.9)], steps=[(30.9, -0.5)],
+                    picture=[(30, -0.5)])
+    heard = [n * PACKET for n in range(1875) if not 30 <= n * PACKET < 30.9]
+    src = SimpleNamespace(codec="mpeg2video", fps=25.0, clock_jumps=True)
+
+    def why(by: float) -> str | None:
+        sound = [t + (by if 29.7 <= t < 30 else 0) for t in heard]
+        return ff._sound_apart(src, packets, 1500, ff.MadePackets(1500, tuple(PICTURES), (sound,)),
+                               1)
+
+    assert why(0) is None
+    assert why(0.5) == "sound track 1 is 0.50 s apart from the picture at 29.73 s"
+
+
 def test_a_sound_that_begins_after_the_pictures_clock_started_over(
         monkeypatch: pytest.MonkeyPatch) -> None:
     packets = _file(monkeypatch, 60, _swing(0), lost=[(0, 35)], steps=[(30, -20)],

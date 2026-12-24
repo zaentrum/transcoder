@@ -1077,6 +1077,11 @@ And what is in step but gets no proof, the reason saying that it can't be told:
 - packets whose times lie irregularly, by some 0.01 s either way, to the
   lengths they say they have.
 
+At a join the last sound of the one recording may lie in the file behind the
+first picture of the next. ffmpeg then moves it with the next one's, and that
+moment, a fraction of a second, is apart in what is made: no proof, and the
+reason says by how much and where.
+
 It costs no read more: the source's packets are listed for the pictures'
 count, and the top rung's for theirs. Only the times of both are held, of the
 source's sound one every 0.02 s at the most.
