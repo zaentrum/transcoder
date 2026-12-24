@@ -34,6 +34,9 @@ _OF_THE_FILE = (" ", "\t", "Input #", "Output #")
 # that gives no answer has failed it.
 LOOK_BYTES = 4 * 1024 * 1024
 LOOK_SECONDS = 120.0
+# What is asked of a storage that gives all but one place of a file: its first
+# bytes, and a file of as many written.
+HEAD_BYTES = 64 * 1024
 
 
 class StorageFailed(Unavailable):
@@ -42,22 +45,27 @@ class StorageFailed(Unavailable):
     own failed at; `writes`: the folder it was writing to. `still()` says why
     the run cannot be made again yet. `moment`: the file read whole at once,
     so the storage is there again, or was never the cause: such a run is
-    made again only so often."""
+    made again only so often. `inbox`: where the run's handoff goes.
+    `unread`: the last still() could not read the file."""
 
     def __init__(self, reason: str, *, reads: Path | None = None, at: int = 0,
                  writes: Path | None = None, moment: bool = False) -> None:
         super().__init__(reason)
         self.reads, self.at, self.writes = reads, at, writes
         self.moment = moment
+        self.inbox: Path | None = None
+        self.unread = False
 
     def still(self) -> str | None:
         """Why the storage cannot be used yet, None once it can: the file is
         read from where it failed and then whole, and a file is written where
         the run writes."""
+        self.unread = False
         if self.reads is not None:
             found = look(self.reads, self.at) or (look(self.reads) if self.at else None)
             if found is not None:
                 why, self.at = found
+                self.unread = True
                 return why
         if self.writes is not None:
             return unwritable(self.writes)
@@ -137,16 +145,61 @@ def look(path: Path, start: int = 0) -> tuple[str, int] | None:
     return (f"{failed[0]}: {path} at byte {reached[0]}", reached[0]) if failed else None
 
 
+def head_reads(path: Path) -> bool:
+    """Whether the first HEAD_BYTES of the file at `path` come within
+    LOOK_SECONDS: from the storage, where the kernel can be told to forget
+    what it keeps of them."""
+    came: list[bool] = []
+
+    def read() -> None:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                if hasattr(os, "posix_fadvise"):
+                    os.posix_fadvise(fd, 0, HEAD_BYTES, os.POSIX_FADV_DONTNEED)
+                came.append(bool(os.pread(fd, HEAD_BYTES, 0)))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(LOOK_SECONDS)
+    return came == [True]
+
+
+def _write(folder: Path) -> None:
+    """Write a file in `folder`, through to the storage, and remove it. Raises
+    OSError."""
+    with tempfile.TemporaryFile(dir=folder, prefix=".transcoder-") as f:
+        f.write(b"\0" * HEAD_BYTES)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def takes_write(folder: Path) -> bool:
+    """Whether an fsynced write comes through in `folder`, or where that is not
+    there in one of the two above it (an item's inbox, its inbox root and the
+    root that holds it)."""
+    for at in (folder, *folder.parents[:2]):
+        try:
+            _write(at)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return True
+    return False
+
+
 def unwritable(folder: Path) -> str | None:
     """Why the storage takes no file in `folder`, or in the nearest folder
     above it that is there; None where it does, or where the answer is not a
     failing storage's."""
     while True:
         try:
-            with tempfile.TemporaryFile(dir=folder, prefix=".transcoder-") as f:
-                f.write(b"\0" * 65536)
-                f.flush()
-                os.fsync(f.fileno())
+            _write(folder)
             return None
         except FileNotFoundError:
             if folder.parent == folder:

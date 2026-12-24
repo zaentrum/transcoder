@@ -115,6 +115,18 @@ runs in a row the title fails (`transcoder.storage.given_up`, for an extra
 `transcoder.extra.storage.given_up`): `… 4 runs failed while the file read
 whole; check the storage and the file, then try again`.
 
+A file with one place that never reads would wait for ever, and hold the
+messages behind it on its partition. So the title fails
+(`the file can't be read at one place …; check the disk or replace the
+file`) where 20 looks in a row, over 10 minutes or more, failed at the same
+byte while the file's first 64 KiB read and a file was written and synced
+to the inbox each time. A storage that is away fails one of the two, and the
+title waits on without a count. Both are asked because a read of the first
+bytes may be answered from the kernel's memory. A place within the first
+64 KiB cannot be told from a storage that is away: such a title waits. The
+counts, this one and the four runs', are kept in memory and start again with
+the worker.
+
 **The length.** Every output, a copied rung too, is held against the
 source's video as its header says it before it takes its place: the longest
 of its `DURATION` tags (`DURATION-eng` too) and its stream's duration, else

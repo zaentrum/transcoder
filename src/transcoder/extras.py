@@ -176,12 +176,18 @@ def run_extras_worker(
 
             place = (msg.partition(), msg.offset(), raw)
             if place not in owed and (still := waits.still(place)) is not None:
-                # As in the item loop: no run until the storage gives the file.
-                log.warning("transcoder.extra.storage.waiting", extra_id=extra_id, reason=still)
-                client.upsert_extra_step(extra_id, "in_progress", details=waiting_details(still))
-                rewind(consumer, msg)
-                stop.wait(CATALOG_PAUSE_SECONDS)
-                continue
+                why = waits.unreadable(place, still)
+                if why is None:
+                    # As in the item loop: no run until the storage gives the file.
+                    log.warning("transcoder.extra.storage.waiting", extra_id=extra_id,
+                                reason=still)
+                    client.upsert_extra_step(extra_id, "in_progress",
+                                             details=waiting_details(still))
+                    rewind(consumer, msg)
+                    stop.wait(CATALOG_PAUSE_SECONDS)
+                    continue
+                log.error("transcoder.extra.storage.given_up", extra_id=extra_id, reason=why)
+                owed[place] = partial(client.upsert_extra_step, extra_id, "failed", error=why)
             try:
                 try:
                     if place in owed:

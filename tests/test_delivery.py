@@ -11,7 +11,9 @@ own, so the pauses between two tries are read, not waited.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import socket
 import threading
 from collections.abc import Callable
@@ -829,6 +831,107 @@ def test_no_run_is_made_while_the_storage_does_not_give_the_file(
     assert broker.stop.waited == [30.0] * 3
     assert loop.catalog.writes == ["in_progress"] * 3 + ["done"]
     assert broker.did("commit") == [("commit", 0)]
+
+
+def _one_bad_place(monkeypatch: pytest.MonkeyPatch, at: list[int]) -> None:
+    """One place of every file, byte at[0], never reads (None: all of it does)."""
+
+    def reads(_path: Path, start: int):
+        yield start
+        if at[0] is not None and start <= at[0]:
+            yield at[0]
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(storage, "_reads", reads)
+
+
+def test_a_place_that_never_reads_fails_its_title_and_the_next_one_runs(
+    loop: Loop, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = loop.tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 4096)
+    _one_bad_place(monkeypatch, [2000])
+
+    def run(work, steps, _inbox, _settings) -> bool:
+        loop.encodes.append(work.id)
+        if len(loop.encodes) == 1:
+            storage.judge("encode", f"{os.strerror(errno.EIO)}\n", source)
+        steps.upsert_step(work.id, "done")
+        return True
+
+    monkeypatch.setattr(loop.module, "_process_one", PROCESS_ONE)
+    monkeypatch.setattr(worker, "_run_one", run)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=loop.clock.monotonic))
+    broker = guarded(loop.broker(messages=2))
+    loop.run(broker)
+    # The run, then a look every pause: given up on the first one that is ten
+    # minutes after the first look, and nothing run for it in between.
+    waits = worker.STUCK_SECONDS // worker.CATALOG_PAUSE_SECONDS + 1
+    assert broker.stop.waited == [30.0] * int(waits)
+    assert loop.catalog.writes[: int(waits) + 1] == ["in_progress"] * int(waits) + ["failed"]
+    assert broker.did("commit") == [("commit", 0), ("commit", 1)]
+
+
+@pytest.mark.parametrize(("case", "given_up"), [
+    ("one place", True),
+    ("within ten minutes", False),
+    ("fewer than twenty looks", False),
+    ("the place moves", False),
+    ("it reads once", False),
+    ("the first bytes do not come", False),
+    ("nothing can be written", False),
+])
+def test_one_place_is_given_up_only_when_all_else_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, given_up: bool,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 4096)
+    at, now = [2000], [0.0]
+    _one_bad_place(monkeypatch, at)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    if case == "the first bytes do not come":
+        monkeypatch.setattr(storage, "head_reads", lambda _path: False)
+    if case == "nothing can be written":
+        def full(**_kw):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        monkeypatch.setattr(storage.tempfile, "TemporaryFile", full)
+    error = storage.StorageFailed("encode: …", reads=source)
+    error.inbox = tmp_path / "inbox" / "item"
+    waits, place = worker.StorageWaits(), (0, 0, b"")
+    assert waits.for_good(place, error) is None
+    looks = 19 if case == "fewer than twenty looks" else 30
+    verdict = None
+    for look in range(looks):
+        now[0] += {"within ten minutes": 10, "fewer than twenty looks": 100}.get(case, 30)
+        at[0] = {"the place moves": 2000 + look // 15, "it reads once": None if look == 15
+                 else 2000}.get(case, 2000)
+        why = waits.still(place)
+        if why is not None and (verdict := waits.unreadable(place, why)):
+            break
+    assert (verdict is not None) is given_up
+    if given_up:
+        assert verdict == (f"the file can't be read at one place ({os.strerror(errno.EIO)}: "
+                           f"{source} at byte 2000); check the disk or replace the file")
+
+
+def test_the_first_bytes_and_a_write_are_asked_of_the_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 100)
+    assert storage.head_reads(source)
+    assert not storage.head_reads(tmp_path / "gone.mkv")
+    # The inbox may not be there yet, or no more; its root must be.
+    assert storage.takes_write(tmp_path / "inbox" / "item")
+    assert not storage.takes_write(tmp_path / "gone" / "inbox" / "item")
+    assert list(tmp_path.iterdir()) == [source]
+
+    def refused(**_kw):
+        raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(storage.tempfile, "TemporaryFile", refused)
+    assert not storage.takes_write(tmp_path)
 
 
 def test_a_file_that_reads_whole_and_keeps_failing_its_run_fails_its_title(loop: Loop) -> None:

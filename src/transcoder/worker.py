@@ -328,9 +328,13 @@ def _process_one(
     storage failed a read or a write of the run: nothing the run made is
     kept, and its message waits (StorageWaits)."""
     try:
-        return _run_one(item, client, inbox, settings)
-    except OSError as e:
-        storage.raise_if_storage("transcode", e, reads=Path(item.path), writes=inbox)
+        try:
+            return _run_one(item, client, inbox, settings)
+        except OSError as e:
+            storage.raise_if_storage("transcode", e, reads=Path(item.path), writes=inbox)
+            raise
+    except StorageFailed as e:
+        e.inbox = inbox  # where StorageWaits tries a write
         raise
 
 
@@ -854,6 +858,11 @@ def waited_out(errored: dict[tuple[int, int, bytes], float],
 # How often in a row a run is made again that met a storage error when the file
 # read whole at once after it, before its title fails.
 STORAGE_MOMENT_RUNS = 4
+# And how many looks in a row, over how long, fail at one place of a file
+# while the storage gives its first bytes and takes a write, before the title
+# fails: the file's trouble then, not the storage's.
+STUCK_LOOKS = 20
+STUCK_SECONDS = 600
 
 
 def waiting_details(why: str) -> str:
@@ -867,6 +876,8 @@ class StorageWaits:
     def __init__(self) -> None:
         self._failed: dict[tuple[int, int, bytes], StorageFailed] = {}
         self._moments: dict[tuple[int, int, bytes], int] = {}
+        # The place looks fail at: (byte, since when, how many in a row).
+        self._stuck: dict[tuple[int, int, bytes], tuple[int, float, int]] = {}
 
     def for_good(self, place: tuple[int, int, bytes], error: StorageFailed) -> str | None:
         """Note that the run of the message at `place` met `error`. None where
@@ -886,13 +897,39 @@ class StorageWaits:
 
     def still(self, place: tuple[int, int, bytes]) -> str | None:
         """Why the message at `place` is not run yet: what its run met is still
-        so."""
+        so. Counts the looks in a row that fail at one place of the file while
+        the storage gives its first bytes and takes a write (a storage that is
+        away fails one of the two, and starts the count again)."""
         failed = self._failed.get(place)
-        return failed.still() if failed is not None else None
+        if failed is None:
+            return None
+        why = failed.still()
+        if not (failed.unread and failed.inbox is not None
+                and storage.head_reads(failed.reads) and storage.takes_write(failed.inbox)):
+            self._stuck.pop(place, None)
+            return why
+        now = time.monotonic()
+        at, since, looks = self._stuck.get(place, (failed.at, now, 0))
+        if at != failed.at:
+            since, looks = now, 0
+        self._stuck[place] = (failed.at, since, looks + 1)
+        return why
+
+    def unreadable(self, place: tuple[int, int, bytes], why: str) -> str | None:
+        """Why the title of the message at `place` fails although its file
+        still cannot be read (`why`): STUCK_LOOKS looks in a row, over
+        STUCK_SECONDS or more, failed at one place of it. None where it waits."""
+        _, since, looks = self._stuck.get(place, (0, 0.0, 0))
+        if looks < STUCK_LOOKS or time.monotonic() - since < STUCK_SECONDS:
+            return None
+        self.done(place)
+        return (f"the file can't be read at one place ({why[-300:]}); "
+                f"check the disk or replace the file")
 
     def done(self, place: tuple[int, int, bytes]) -> None:
         self._failed.pop(place, None)
         self._moments.pop(place, None)
+        self._stuck.pop(place, None)
 
 
 def run_worker(
@@ -980,12 +1017,16 @@ def run_worker(
             place = (msg.partition(), msg.offset(), raw)
 
             if place not in owed and (still := waits.still(place)) is not None:
-                # The storage has not given the file yet: no run is made.
-                log.warning("transcoder.storage.waiting", item_id=item_id, reason=still)
-                client.upsert_step(item_id, "in_progress", details=waiting_details(still))
-                rewind(consumer, msg)
-                stop.wait(CATALOG_PAUSE_SECONDS)
-                continue
+                why = waits.unreadable(place, still)
+                if why is None:
+                    # The storage has not given the file yet: no run is made.
+                    log.warning("transcoder.storage.waiting", item_id=item_id, reason=still)
+                    client.upsert_step(item_id, "in_progress", details=waiting_details(still))
+                    rewind(consumer, msg)
+                    stop.wait(CATALOG_PAUSE_SECONDS)
+                    continue
+                log.error("transcoder.storage.given_up", item_id=item_id, reason=why)
+                owed[place] = partial(client.upsert_step, item_id, "failed", error=why)
 
             try:
                 try:
