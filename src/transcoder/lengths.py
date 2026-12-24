@@ -213,8 +213,9 @@ def _listed(path: Path, stream: str, writes: Path | None,
             at = decoded
         if at is not None:
             times.append(at)
-            if clock is not None:
-                clock.append(at if decoded is None else decoded)
+        # A presentation time is out of order: it says nothing of the clock.
+        if clock is not None and decoded is not None:
+            clock.append(decoded)
     return sorted(times), count, result.stderr or ""
 
 

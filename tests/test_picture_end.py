@@ -185,7 +185,8 @@ def _recorded(monkeypatch: pytest.MonkeyPatch, picture: list[float], sound: list
         heard = args[args.index("-select_streams") + 1] == "a"
         decoded = sound if heard else picture
         return SimpleNamespace(stderr="", stdout="\n".join(
-            f"packet|stream_index={int(heard)}|pts_time={1.4 + p}|dts_time={1.4 + d}|flags=K__"
+            f"packet|stream_index={int(heard)}|pts_time={1.4 + p}|"
+            f"dts_time={'N/A' if d is None else 1.4 + d}|flags=K__"
             for p, d in zip(decoded if heard or shown is None else shown, decoded, strict=True)))
 
     monkeypatch.setattr(lengths, "_ffprobe", rows)
@@ -234,6 +235,15 @@ def test_pictures_out_of_order_are_no_clock_set_back(monkeypatch: pytest.MonkeyP
     decoded = [n / 25 for n in range(1500)]
     shown = [(n - n % 4 + (3, 0, 1, 2)[n % 4]) / 25 for n in range(1500)]
     title = _recorded(monkeypatch, decoded, decoded, shown=shown)
+    assert title.after(60.0, 48.0, "v0") is not None
+
+
+def test_a_picture_without_a_decoding_time_is_not_of_the_clock(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every 50th has only the time it is shown at, 0.5 s on.
+    shown = [n / 25 + (0.5 if n % 50 == 25 else 0) for n in range(1500)]
+    decoded = [None if n % 50 == 25 else n / 25 for n in range(1500)]
+    title = _recorded(monkeypatch, decoded, [n / 25 for n in range(1500)], shown=shown)
     assert title.after(60.0, 48.0, "v0") is not None
 
 
