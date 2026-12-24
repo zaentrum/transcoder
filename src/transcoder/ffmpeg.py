@@ -52,7 +52,6 @@ import tempfile
 import threading
 import time
 from array import array
-from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -536,16 +535,37 @@ def ffprobe(path: Path) -> dict[str, Any]:
 # but not one without them: the sound was heard before the first picture, and
 # the lower rungs ran ahead of it.
 #
-# An audio encoder's priming is before the start and marked so too, a few
-# packets of it (AAC's 2112 samples at most: three). More than these of a
-# track, or any beside pictures that are hidden, are of the part cut off; so
-# is any hidden subtitle.
+# An audio encoder's priming is before the start and marked so too, and how much
+# there is depends on the codec: none for FLAC, ALAC, PCM, DTS and TrueHD, two
+# packets for HE-AAC, for Opus what the stream says is skipped (its
+# initial_padding), else three (AAC's 2112 samples at most). More than that of a
+# track, or any beside pictures that are hidden, is of the part cut off; so is
+# any hidden subtitle. A stream the probe says less of gets the three.
 PRIMING_PACKETS = 3
+HE_AAC_PRIMING_PACKETS = 2
+UNPRIMED_CODECS = ("flac", "alac", "dts", "truehd", "mlp")  # and every pcm_*
+# A pre-skip is a number of samples, a packet's time rounded to the file's unit.
+PRE_SKIP_ROUNDING = 0.001
 HIDDEN_LOOK_SECONDS = 3
 # A track's packets from the output's start on, none before it: a bitstream
 # filter, which what is encoded again (MP4's captions) goes through too.
 _FROM_0 = r"noise=drop=lt(pts\,0)"
 FROM_ITS_START = ["-bsf:a", _FROM_0, "-bsf:s", _FROM_0]
+
+
+def _more_than_priming(stream: dict[str, Any], hidden: list[float], start: float) -> bool:
+    """Whether a sound `stream`'s packets before the `start`, shown at `hidden`,
+    are more than what its encoder primes with."""
+    codec = str(stream.get("codec_name") or "")
+    if codec == "opus":
+        skipped, rate = (_seconds(stream.get(k)) for k in ("initial_padding", "sample_rate"))
+        if skipped is not None and rate:
+            return start - min(hidden) > skipped / rate + PRE_SKIP_ROUNDING
+    if codec in UNPRIMED_CODECS or codec.startswith("pcm_"):
+        return True
+    if codec == "aac" and str(stream.get("profile") or "").startswith("HE-AAC"):
+        return len(hidden) > HE_AAC_PRIMING_PACKETS
+    return len(hidden) > PRIMING_PACKETS
 
 
 def hides_its_start(path: Path, probe: dict[str, Any]) -> bool:
@@ -557,10 +577,48 @@ def hides_its_start(path: Path, probe: dict[str, Any]) -> bool:
     if "mov" not in (probe.get("container") or "").split(","):
         return False
     start = probe.get("start_time") or 0.0
-    until = start + HIDDEN_LOOK_SECONDS
+    pictures = subtitles = False
+    sound: dict[str, list[float]] = {}  # when the hidden packets are, by sound stream
+    for kind, index, at in _first_packets(path, start):
+        if at >= start:
+            continue
+        if kind == "video":
+            pictures = True
+        elif kind == "subtitle":
+            subtitles = True
+        elif kind == "audio":
+            sound.setdefault(index, []).append(at)
+    streams = {str(s.get("index")): s for s in probe.get("audio") or []}
+    return subtitles or any(pictures or _more_than_priming(streams.get(i, {}), times, start)
+                            for i, times in sound.items())
+
+
+def sound_over_before_start(path: Path, probe: dict[str, Any]) -> tuple[int, ...]:
+    """The sound streams, by their index, of a file that hides its start
+    (hides_its_start) with nothing from that start on: tracks that ended before
+    the cut. Left in, such a stream comes out with no packet at all, which the
+    packager fails a title for."""
+    start = probe.get("start_time") or 0.0
+    heard = {index for kind, index, at in _first_packets(path, start)
+             if kind == "audio" and at >= start}
+    return tuple(
+        s["index"] for s in probe.get("audio") or []
+        # One not heard in the first seconds may begin later than that.
+        if str(s["index"]) not in heard and not any(
+            at >= start for _, _, at in _packets_of(path, "-select_streams", str(s["index"]))))
+
+
+def _first_packets(path: Path, start: float) -> list[tuple[str, str, float]]:
+    """_packets_of the file up to HIDDEN_LOOK_SECONDS after its `start`."""
+    return _packets_of(path, "-read_intervals", f"%{start + HIDDEN_LOOK_SECONDS:.6f}")
+
+
+def _packets_of(path: Path, *narrowed: str) -> list[tuple[str, str, float]]:
+    """(what it is of, its stream, when it is shown) for each packet of the file
+    at `path` that has a time; `narrowed`: ffprobe's arguments for which."""
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-read_intervals", f"%{until:.6f}", "-show_entries",
+            ["ffprobe", "-v", "error", *narrowed, "-show_entries",
              "packet=codec_type,stream_index,pts_time", "-of", "compact", str(path)],
             capture_output=True, text=True, errors="replace", timeout=PACKETS_TIMEOUT,
             stdin=subprocess.DEVNULL)
@@ -571,21 +629,13 @@ def hides_its_start(path: Path, probe: dict[str, Any]) -> bool:
     if result.returncode != 0:
         raise TranscodeError(f"ffprobe exited {result.returncode}: "
                              f"{(result.stderr or '').strip()[:500] or '(no stderr)'}")
-    pictures = subtitles = False
-    sound: Counter[str] = Counter()  # hidden packets, by sound stream
+    packets = []
     for line in result.stdout.splitlines():
         said = dict(p.split("=", 1) for p in line.split("|")[1:] if "=" in p)
         at = _seconds(said.get("pts_time"))
-        if at is None or at >= start:
-            continue
-        kind = said.get("codec_type")
-        if kind == "video":
-            pictures = True
-        elif kind == "subtitle":
-            subtitles = True
-        elif kind == "audio":
-            sound[said.get("stream_index", "")] += 1
-    return subtitles or any(pictures or n > PRIMING_PACKETS for n in sound.values())
+        if at is not None:
+            packets.append((said.get("codec_type", ""), said.get("stream_index", ""), at))
+    return packets
 
 
 @dataclass(frozen=True)
@@ -1365,6 +1415,7 @@ def build_encode_command(
     decoder: str = "cpu",
     verify_dir: Path | None = None,
     start_hidden: bool = False,
+    left_out: Sequence[int] = (),
 ) -> tuple[list[str], list[EncodeOutput]]:
     """Build the single ffmpeg invocation for every rung the transcoder
     writes: the encoded rungs, and a copy it writes itself (strip_dovi).
@@ -1399,6 +1450,9 @@ def build_encode_command(
     maps, the encoders and their rate control, the keyframes, the time
     base, the audio and subtitles — is the CPU command's. TranscodeError
     when the plan can't be decoded so (_plan_cuda_blocker).
+
+    `left_out`: sound streams, by their index, that an encoded top rung does
+    not carry (sound_over_before_start).
 
     A Dolby Vision 7 source's copy (RungPlan.strip_dovi) is its base layer:
     the source's video stream-copied through DOVI_STRIP_BSF, beside the
@@ -1520,6 +1574,8 @@ def build_encode_command(
             args += ["-map", f"[o{rung.id}]" if need_graph else vin]
             if carries_tracks:
                 args += ["-map", "0:a?", *sub_maps]
+                for index in left_out:
+                    args += ["-map", f"-0:{index}"]
                 if not need_graph:
                     args += ["-map", "-0:d", "-map", "-0:v:m:attached_pic"]
             # One rung's encoder takes CUDA frames; the others' come down.

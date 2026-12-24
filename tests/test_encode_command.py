@@ -739,6 +739,23 @@ def test_a_hidden_start_is_left_out_of_an_encoded_top_rungs_tracks(
     assert [[a for a in out if a not in ff.FROM_ITS_START] for out in hidden] == plain
 
 
+def test_a_left_out_sound_track_is_unmapped_from_the_top_rung_alone() -> None:
+    settings = EncodeSettings(ladder=tuple(parse_ladder("source:hevc,720p")))
+    plan = plan_renditions(_probe("h264", 1920, 1080), list(settings.ladder), NVENC_ENCODERS)
+
+    def outputs(**kw: tuple[int, ...]) -> list[list[str]]:
+        args, _ = build_encode_command(SRC, INBOX, plan, settings, probe_subtitles=SUBS,
+                                       video_index=0, **kw)
+        return _per_output(args)
+
+    plain, (top, lower) = outputs(), outputs(left_out=(2, 3))
+    # After the sound is mapped, and nothing else is other than without.
+    taken = top.index("-0:2") - 1
+    assert taken > top.index("0:a?")
+    assert top[taken:taken + 4] == ["-map", "-0:2", "-map", "-0:3"]
+    assert [top[:taken] + top[taken + 4:], lower] == plain
+
+
 def _dv7_encoder(streams: dict[str, dict], nal_types: dict[str, list[int]], runs: list,
                  from_frame: int = 1, check_exit: int = 0):
     """subprocess.run for a Dolby Vision 7 run: the run writes its partials;

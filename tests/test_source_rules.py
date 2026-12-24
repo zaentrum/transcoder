@@ -361,6 +361,18 @@ def test_dolby_vision_7_within_its_cap_is_its_base_layer_copied(
         "profile": 7, "to": "hdr10", "base_layer": ["copy"]}
 
 
+def test_a_copied_picture_has_no_sound_track_left_out(
+    dv7, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its pictures keep what the file hides, and the sound beside them too."""
+    monkeypatch.setattr(worker, "hides_its_start", lambda _p, _probe: True)
+    monkeypatch.setattr(worker, "sound_over_before_start", lambda *_a: pytest.fail("asked"))
+    inbox, steps = tmp_path / "_inbox" / ITEM, Steps()
+    assert worker._process_one(_dv5_item(dv7.path), steps, inbox, EncodeSettings())
+    [(args, _)] = dv7.runs
+    assert "-bsf:a" not in args
+
+
 def test_dolby_vision_7_above_its_cap_is_its_base_layer_encoded_on_the_gpu(
     dv7, tmp_path: Path,
 ) -> None:

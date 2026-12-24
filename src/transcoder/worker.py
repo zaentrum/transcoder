@@ -67,6 +67,7 @@ from .ffmpeg import (
     read_verification,
     run_encode,
     sound_first,
+    sound_over_before_start,
     source_packets,
     verify_copy,
 )
@@ -795,9 +796,19 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     check = check_of(Path(item.path), probe)
     hidden = hides_its_start(Path(item.path), probe)
     # What the encode leaves out of a cut file's sound the proof asks for
-    # nowhere (hides_its_start).
-    heard_from = (probe.get("start_time") or 0.0) if hidden and any(
-        r.id == "v0" and r.mode == "encode" for r in plan.rungs) else None
+    # nowhere (hides_its_start), a track that ended before the cut with it.
+    leaves_out = hidden and any(r.id == "v0" and r.mode == "encode" for r in plan.rungs)
+    heard_from = (probe.get("start_time") or 0.0) if leaves_out else None
+    over = sound_over_before_start(Path(item.path), probe) if leaves_out else ()
+    if over and len(over) == len(probe.get("audio") or []):
+        # No sound would be left: nothing is taken out, and the proof counts
+        # what was hidden as missing.
+        log.warning("transcoder.item.no_sound_from_the_start", item_id=item.id,
+                    tracks=len(over))
+        over, heard_from = (), None
+    elif over:
+        log.warning("transcoder.item.sound_left_out", item_id=item.id, streams=list(over),
+                    why="ends before the start")
     listed = None
     if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
             and not plan.by_count):
@@ -809,7 +820,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
         command = partial(build_encode_command, Path(item.path), inbox, plan, settings,
                           probe_subtitles=subtitles, video_index=video_index,
-                          verify_dir=verify_dir, start_hidden=hidden)
+                          verify_dir=verify_dir, start_hidden=hidden, left_out=over)
         args, outputs = command()
         if cpu_because is None:
             cuda_args, _ = command(decoder="cuda")

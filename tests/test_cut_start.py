@@ -17,12 +17,19 @@ from pathlib import Path
 
 import fieldcode as fc
 import pytest
+from structlog.testing import capture_logs
 from test_encode_real import _ffmpeg_has, _ffmpeg_major, _run
+from test_fields_real import _run as _run_made_up
 from test_film_times import _again
 
 from transcoder import ffmpeg as ff
 from transcoder import storage, worker
-from transcoder.ffmpeg import TranscodeError, ffprobe, hides_its_start
+from transcoder.ffmpeg import (
+    TranscodeError,
+    ffprobe,
+    hides_its_start,
+    sound_over_before_start,
+)
 
 needs_ffmpeg = pytest.mark.skipif(
     _ffmpeg_major() < 7
@@ -65,14 +72,39 @@ def _whole(path: Path, *, loud_until: float = CUT, audio: tuple[str, ...] = ("aa
     captions = ["-map", "1", "-c:s", "mov_text" if path.suffix == ".mp4" else "srt"]
     _ff("-f", "lavfi", "-i", tone, *(["-i", text] if cue else []), "-filter_complex", graph,
         "-map", "[v]", *maps, *(captions if cue else []), "-c:v", "libx264", "-preset",
-        "ultrafast", "-g", 2 * FPS, "-bf", bframes, *codecs, path)
+        "ultrafast", "-g", 2 * FPS, "-bf", bframes, "-strict", "experimental", *codecs, path)
     return path
 
 
 def _cut(whole: Path, *to: object, at: float = CUT) -> Path:
     """`whole` with its start cut off, nothing converted."""
     out = whole.with_name("cut" + whole.suffix)
-    _ff("-ss", at, "-i", whole, *to, "-map", "0", "-c", "copy", out)
+    _ff("-ss", at, "-i", whole, *to, "-map", "0", "-c", "copy", "-strict", "experimental", out)
+    return out
+
+
+def _pre_skip(whole: Path, ms: int) -> Path:
+    """An Opus MP4 whose pre-skip, and the edit that hides it, are `ms`: a whole
+    file, as an encoder with that much to prime writes one."""
+    data = bytearray(whole.read_bytes())
+    at = data.index(b"dOps") + 4
+    was = int.from_bytes(data[at + 2:at + 4], "big")
+    data[at + 2:at + 4] = (ms * 48).to_bytes(2, "big")
+    edit = 0
+    while (edit := data.find(b"elst", edit + 1)) > 0:
+        if int.from_bytes(data[edit + 16:edit + 20], "big", signed=True) == was:
+            data[edit + 16:edit + 20] = (ms * 48).to_bytes(4, "big")
+    out = whole.with_name("primed.mp4")
+    out.write_bytes(bytes(data))
+    return out
+
+
+def _and_a_track_that_ends(whole: Path, until: float, codec: str = "aac") -> Path:
+    """`whole` with one more sound track, ahead of its own, that ends at `until`."""
+    out = whole.with_name("short" + whole.suffix)
+    _ff("-i", whole, "-f", "lavfi", "-t", until, "-i", "aevalsrc=0.8*sin(2*PI*440*t):s=48000",
+        "-map", "0:v", "-map", "1:a", "-map", "0:a?", "-c", "copy", "-c:a:0", codec,
+        "-strict", "experimental", out)
     return out
 
 
@@ -217,6 +249,120 @@ def test_a_cut_of_the_sound_alone_is_left_out_too(tmp_path: Path) -> None:
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize(("codec", "first"), [("flac", 0.032), ("alac", 0.0107), ("dca", 0.0)])
+def test_a_codec_that_primes_with_nothing_has_nothing_to_spare(
+        tmp_path: Path, codec: str, first: float) -> None:
+    """Cut on a key picture, so that only sound is hidden, and less of it than
+    AAC primes with. The sound begins with its first packet at or after the
+    start, one at 0 itself included."""
+    src = _cut(_whole(tmp_path / "whole.mp4", loud_until=4.0, audio=(codec,)), at=4.0)
+    before = [p["codec_type"] for p in _packets(src) if float(p["pts_time"]) < 0]
+    assert before and set(before) == {"audio"}, before
+    assert hides_its_start(src, ffprobe(src))
+
+    ok, client, inbox = _run(tmp_path, src, LADDER)
+    assert ok, client.steps
+    assert [_picture(inbox / name)[0] for name in ("prepared.mkv", "v1.mkv")] == [(0.0, 100)] * 2
+    assert _sound_packets(inbox / "prepared.mkv", 0)[0] == pytest.approx(first, abs=0.001)
+    assert _loud_seconds(inbox / "prepared.mkv") < PICTURE
+    proof = json.loads((inbox / "renditions.json").read_text())["scan"]["verified"]
+    assert proof["ok"] is True, proof
+
+
+@needs_ffmpeg
+@pytest.mark.skipif(not _ffmpeg_has("encoders", "libopus"), reason="needs libopus")
+@pytest.mark.parametrize("ms", [80, 120])
+def test_opus_keeps_as_much_priming_as_it_says(tmp_path: Path, ms: int) -> None:
+    """More packets before the start than AAC would prime with, and all of them
+    the decoder's warm-up: nothing of the sound is lost."""
+    src = _pre_skip(_whole(tmp_path / "whole.mp4", audio=("libopus",)), ms)
+    assert len([p for p in _packets(src) if float(p["pts_time"]) < 0]) > 3
+    assert not hides_its_start(src, ffprobe(src))
+
+    ok, client, inbox = _run(tmp_path, src, LADDER)
+    assert ok, client.steps
+    top = inbox / "prepared.mkv"
+    assert len(_sound_packets(top, 0)) == len(_sound_packets(src, 0))
+
+
+MOV = "mov,mp4,m4a,3gp,3g2,mj2"
+
+
+def _told(monkeypatch: pytest.MonkeyPatch, packets: list[tuple[int, float]],
+          audio: list[dict], start: float = 0.0) -> tuple[bool, list[str]]:
+    """hides_its_start over a listing made up here, of sound packets (stream,
+    when) alone; and the listing's command."""
+    said = "".join(f"packet|codec_type=audio|stream_index={i}|pts_time={at:.6f}\n"
+                   for i, at in packets)
+    asked: list[str] = []
+
+    def run(args: list[str], **_: object) -> subprocess.CompletedProcess:
+        asked[:] = args
+        return subprocess.CompletedProcess(args, 0, said, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    probe = {"container": MOV, "start_time": start, "audio": audio}
+    return hides_its_start(Path("film.mp4"), probe), asked
+
+
+def _stream(codec: str, index: int = 1, **said: object) -> dict:
+    return {"index": index, "codec_name": codec, **said}
+
+
+@pytest.mark.parametrize(("stream", "most"), [
+    (_stream("flac"), 0),
+    (_stream("alac"), 0),
+    (_stream("dts"), 0),
+    (_stream("truehd"), 0),
+    (_stream("mlp"), 0),
+    (_stream("pcm_s24le"), 0),
+    (_stream("aac", profile="HE-AAC"), 2),
+    (_stream("aac", profile="HE-AACv2"), 2),
+    (_stream("aac", profile="LC"), 3),
+    (_stream("aac"), 3),
+    (_stream("ac3"), 3),
+    (_stream("opus"), 3),
+    (_stream("opus", initial_padding=312), 3),
+    (_stream("flac", index=2), 3),        # not this track's: the probe says nothing
+], ids=["flac", "alac", "dts", "truehd", "mlp", "pcm", "he-aac", "he-aac v2", "aac", "aac, no "
+        "profile", "ac3", "opus, no pre-skip", "opus, no rate", "not probed"])
+def test_a_tracks_priming_is_what_its_codec_has(
+        monkeypatch: pytest.MonkeyPatch, stream: dict, most: int) -> None:
+    hidden = [(1, -0.02 * n) for n in range(1, most + 2)]
+    assert not _told(monkeypatch, hidden[:most], [stream])[0]
+    assert _told(monkeypatch, hidden, [stream])[0]
+
+
+@pytest.mark.parametrize(("samples", "earliest", "told"), [
+    (3840, -0.08, False), (3840, -0.0808, False), (3840, -0.1, True),
+    (312, -0.0065, False), (312, -0.0265, True), (0, -0.02, True),
+])
+def test_opus_primes_with_as_much_as_it_says(
+        monkeypatch: pytest.MonkeyPatch, samples: int, earliest: float, told: bool) -> None:
+    """To the file's rounding of a packet's time."""
+    stream = _stream("opus", initial_padding=samples, sample_rate="48000")
+    assert _told(monkeypatch, [(1, earliest)], [stream])[0] is told
+
+
+def test_the_hidden_packets_are_counted_track_by_track(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracks = [_stream("aac"), _stream("aac", index=2)]
+    packets = [(i, -0.02 * n) for i in (1, 2) for n in (1, 2)]
+    assert not _told(monkeypatch, packets, tracks)[0]
+
+
+@pytest.mark.parametrize(("at", "told"), [(1.38, True), (1.4, False)])
+def test_what_is_hidden_lies_before_the_files_own_start(
+        monkeypatch: pytest.MonkeyPatch, at: float, told: bool) -> None:
+    assert _told(monkeypatch, [(1, at)], [_stream("flac")], start=1.4)[0] is told
+
+
+def test_the_packets_are_listed_to_three_seconds_after_the_start(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = _told(monkeypatch, [], [], start=1.4)[1]
+    assert asked[asked.index("-read_intervals") + 1] == "%4.400000"
+
+
+@needs_ffmpeg
 @pytest.mark.parametrize(("lost", "why"), [(False, None), (True, "sound track 1 has ")],
                          ids=["the hidden alone", "and more"])
 def test_the_proof_asks_for_the_sound_from_the_start_on(
@@ -235,6 +381,60 @@ def test_the_proof_asks_for_the_sound_from_the_start_on(
     assert proof["why"] is None if why is None else proof["why"].startswith(why), proof
 
 
+@needs_ffmpeg
+def test_a_sound_track_that_ended_before_the_cut_is_left_out(tmp_path: Path) -> None:
+    """Kept, it would hold no packet at all, which the packager fails a title
+    for. Cut on a key picture, so that the proof reads every picture and asks
+    after the sound."""
+    whole = _whole(tmp_path / "whole.mp4", loud_until=4.0, audio=("ac3",))
+    src = _cut(_and_a_track_that_ends(whole, 3.95), at=4.0)
+    assert sound_over_before_start(src, ffprobe(src)) == (1,)
+
+    with capture_logs() as logs:
+        ok, client, inbox = _run(tmp_path, src, LADDER)
+    assert ok, client.steps
+    top = inbox / "prepared.mkv"
+    assert [s["codec_name"] for s in ffprobe(top)["audio"]] == ["ac3"]
+    assert abs(_sound_packets(top, 0)[0]) < PICTURE and _loud_seconds(top) < PICTURE
+    proof = json.loads((inbox / "renditions.json").read_text())["scan"]["verified"]
+    assert proof["ok"] is True, proof
+    [said] = [e for e in logs if e["event"] == "transcoder.item.sound_left_out"]
+    assert said["streams"] == [1]
+
+
+@needs_ffmpeg
+def test_the_only_sound_is_not_taken_out_though_it_ended_before_the_cut(tmp_path: Path) -> None:
+    """Nothing is dropped without a word: the track is carried, empty, the log
+    says so, and the proof counts its packets as missing."""
+    whole = _whole(tmp_path / "whole.mp4", audio=())
+    src = _cut(_and_a_track_that_ends(whole, 3.95, "flac"), at=4.0)
+    assert sound_over_before_start(src, ffprobe(src)) == (1,)
+
+    with capture_logs() as logs:
+        ok, client, inbox = _run(tmp_path, src, LADDER)
+    assert ok, client.steps
+    top = inbox / "prepared.mkv"
+    assert len(ffprobe(top)["audio"]) == 1 and _sound_packets(top, 0) == []
+    proof = json.loads((inbox / "renditions.json").read_text())["scan"]["verified"]
+    assert proof["ok"] is False and "sound track" in proof["why"], proof
+    [said] = [e for e in logs if e["event"] == "transcoder.item.no_sound_from_the_start"]
+    assert said["tracks"] == 1
+
+
+@needs_ffmpeg
+def test_a_sound_track_that_begins_later_is_not_one_that_ended(tmp_path: Path) -> None:
+    """Silent through the seconds that are listed first: listed to its end."""
+    whole = _whole(tmp_path / "whole.mp4", loud_until=4.0)
+    late = tmp_path / "late.mp4"
+    _ff("-i", whole, "-itsoffset", "7.5", "-f", "lavfi", "-t", "0.4", "-i",
+        "aevalsrc=0.05*sin(2*PI*440*t):s=48000", "-map", "0", "-map", "1:a", "-c", "copy",
+        "-c:a:1", "aac", late)
+    src = _cut(late, at=4.0)
+    assert hides_its_start(src, ffprobe(src))
+    assert min(_sound_packets(src, 1)) > ff.HIDDEN_LOOK_SECONDS
+    assert sound_over_before_start(src, ffprobe(src)) == ()
+
+
 @pytest.mark.parametrize(("hidden", "heard_from"), [(True, 0.0), (False, None)])
 def test_the_listing_made_ahead_of_the_encode_leaves_out_what_the_encode_does(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: bool,
@@ -245,6 +445,7 @@ def test_the_listing_made_ahead_of_the_encode_leaves_out_what_the_encode_does(
     (src := tmp_path / "clip.ts").write_bytes(b"\0" * 4096)
     _again(monkeypatch, "ends well", tmp_path / "packages" / "_inbox")
     monkeypatch.setattr(worker, "hides_its_start", lambda *_a: hidden)
+    monkeypatch.setattr(worker, "sound_over_before_start", lambda *_a: ())
     listed: list[tuple] = []
     proved: list[tuple] = []
     monkeypatch.setattr(worker, "source_packets",
@@ -252,7 +453,7 @@ def test_the_listing_made_ahead_of_the_encode_leaves_out_what_the_encode_does(
     monkeypatch.setattr(worker, "read_verification",
                         lambda *a: proved.append(a) or ff.FieldsVerification(ok=True, frames=1439))
 
-    ok, client, _inbox = _run(tmp_path, src)
+    ok, client, _inbox = _run_made_up(tmp_path, src)
     assert ok, client.steps
     assert [a[2:] for a in listed] == [(heard_from,)]
     assert [a[-1] for a in proved] == [heard_from]
@@ -284,7 +485,9 @@ def test_only_an_mp4_is_listed_for_what_it_hides(tmp_path: Path) -> None:
     (None, "", TranscodeError, "ffprobe gave no answer in"),
     # The storage's own words, however the run ended.
     (0, "{src}: Input/output error", storage.StorageFailed, "Input/output error"),
-], ids=["failed", "no answer", "storage"])
+    # A run that gave no answer, of a file the transcoder cannot read either.
+    (None, "", storage.StorageFailed, "Input/output error"),
+], ids=["failed", "no answer", "storage", "no answer from the storage"])
 def test_a_list_of_packets_that_cannot_be_had_stops_the_transcode(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int | None, said: str,
         error: type[Exception], why: str) -> None:
@@ -298,5 +501,7 @@ def test_a_list_of_packets_that_cannot_be_had_stops_the_transcode(
         return subprocess.CompletedProcess(args, code, "", said.format(src=src) + "\n")
 
     monkeypatch.setattr(subprocess, "run", run)
+    if error is storage.StorageFailed and code is None:
+        monkeypatch.setattr(storage, "look", lambda *_a: ("Input/output error", 0))
     with pytest.raises(error, match=why):
-        hides_its_start(src, {"container": "mov,mp4,m4a,3gp,3g2,mj2", "start_time": 0.0})
+        hides_its_start(src, {"container": MOV, "start_time": 0.0})
