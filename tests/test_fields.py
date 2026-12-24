@@ -621,14 +621,20 @@ def test_a_ladder_splits_after_the_deinterlace() -> None:
 def test_a_telecined_film_is_field_matched_and_decimated() -> None:
     _, args, _ = _cmd(_probe("mpeg2video", 720, 480, NTSC, field_order="tb"), "",
                       TELECINE, encoders=CPU_ENCODERS)
-    # decimate's frames lose their captions; every frame's go ahead of the
-    # film frame at four fifths of its number, and fps keeps them for it; on
-    # a timeline from 0, put back at the source's first picture.
+    # Ahead of decimate, which numbers by count, the frames are put on the
+    # grid of their own rate by their times, a gap held. decimate's frames
+    # lose their captions; every frame's go ahead of the film frame at four
+    # fifths of its number, and fps keeps them for it; on a timeline from 0,
+    # put back at the source's first picture.
     rate = "24000/1001"
     assert _after(args, "-filter_complex") == (
         "[0:0]fieldmatch=order=tff:combmatch=full,"
         "bwdif=mode=send_frame:parity=tff:deint=interlaced,copy,idet=intl_thres=1.25,"
-        "bwdif=mode=send_frame:parity=tff:deint=interlaced[fitm];"
+        "bwdif=mode=send_frame:parity=tff:deint=interlaced,settb=AVTB,"
+        "setpts='(st(1,if(N,ld(1),min(0.000000,PTS*TB)))*0"
+        "+st(0,if(N*lte(abs((PTS*TB-ld(1))*30000/1001-ld(0)-1),0.75),ld(0)+1,"
+        "round((PTS*TB-ld(1))*30000/1001))))/(30000/1001)/TB',"
+        "fps=30000/1001:start_time=0,settb=AVTB[fitm];"
         "[fitm]split=2[ccc][ccp];"
         "[ccp]decimate=dupthresh=4,sidedata=mode=delete:type=A53_CC,tpad=stop=1:stop_mode=clone,"
         f"setpts=round(N/({rate})/TB)[ccd];"

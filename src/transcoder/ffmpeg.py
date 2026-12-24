@@ -214,7 +214,9 @@ DOVI_STRIP_BSF = "filter_units=remove_types=62|63,dovi_rpu=strip=1"
 #     film frame under a ticker in fields (51 dB to 40);
 #   * inverse telecine (a 3:2 film whose cadence holds): the same, and
 #     decimate drops the one duplicate in every 5 (29.97 -> 23.976), its
-#     closed captions carried to the frames it keeps (CARRY_CAPTIONS_GRAPH);
+#     closed captions carried to the frames it keeps (CARRY_CAPTIONS_GRAPH).
+#     decimate numbers what it keeps by count, as the captions' graph does
+#     again, so the times are used up ahead of it (ON_THE_GRID);
 #   * as found (whole frames, marked as fields or not marked): setfield=prog,
 #     so that the encode is not marked as fields where its frames are whole.
 DEINTERLACE_CHAIN = "bwdif=mode=send_{rate}:parity={order}:deint=all"
@@ -230,8 +232,46 @@ FIELDMATCH_CHAIN = (FIELDMATCH_FILTER + ","
 # made clips' least: 21). The encode's decimate and its twin
 # (DECIMATE_TWIN) take the same, so that they drop alike.
 DECIMATE_DUPTHRESH = 4
-INVERSE_TELECINE_CHAIN = FIELDMATCH_CHAIN + f",decimate=dupthresh={DECIMATE_DUPTHRESH}"
+# The frames of a film that is decimated, put on the grid of the source's rate
+# by their times, one frame a slot: after decimate a gap in the picture's times
+# is gone, and the picture would run ahead of the sound by its length from
+# there on. Over a gap the frame before is held (fps), so the rungs keep a
+# steady rate, their keyframes on the grid and nothing for a player to jump.
+# A frame takes the slot after the one before it while its time is within
+# GRID_SLACK slots of that (a time written to the millisecond, or a clock a
+# little off, moves nothing), else the slot of its time: a frame lost is a
+# slot held, and a time that falls back, frames dropped up to it. Slot 0 is
+# the video's first time (`{first}`, seconds: SourceInfo.video_offset_s), or
+# the first frame's where that comes earlier; where it comes later (a
+# recording begun inside a group of pictures) it is held from slot 0 on. On a
+# source without any of that, every frame passes as it is. `{rate}`: the
+# source's, five fourths of the film's.
+GRID_SLACK = 0.75
+# What a proof allows of it (off_the_grid).
+GRID_PROOF_SLACK = 0.7
+ON_THE_GRID = (
+    "settb=AVTB,"
+    "setpts='(st(1,if(N,ld(1),min({first},PTS*TB)))*0"
+    "+st(0,if(N*lte(abs((PTS*TB-ld(1))*{rate}-ld(0)-1),{slack}),"
+    "ld(0)+1,round((PTS*TB-ld(1))*{rate}))))/({rate})/TB',"
+    # fps leaves a time base of one frame, in which decimate's four fifths of
+    # them have no times of their own (CARRY_CAPTIONS_GRAPH).
+    "fps={rate}:start_time=0,settb=AVTB")
+INVERSE_TELECINE_CHAIN = (FIELDMATCH_CHAIN + "," + ON_THE_GRID
+                          + f",decimate=dupthresh={DECIMATE_DUPTHRESH}")
 FIELDS_PROGRESSIVE_CHAIN = "setfield=prog"
+
+# ffmpeg closes a jump of an MPEG stream's clock (more than 10 s) for every
+# frame but the one it meets it at, which keeps its own time, far ahead of all
+# that follow: a deinterlace lost the picture after it, and the grid would
+# too. So that one frame is left out, ahead of all else that reads the times:
+# one far from the frame before it and from the one before it that was kept,
+# so that a step ffmpeg leaves takes one frame and no more. A little under
+# 10 s is asked: no smaller step is closed. `select`, since `setpts` would
+# leave the filters behind it without the frame rate. `{jump}`: seconds.
+CLOCK_JUMP_SECONDS = 9.5
+LONE_CLOCK_JUMP = ("select='not(gt(abs(t-prev_t),{jump})"
+                   "*gt(abs(t-prev_selected_t),{jump}))'")
 
 # Closed captions (A53 cc_data, which the decoder hands on with each frame)
 # through the fields chains, pair for pair. fieldmatch keeps one frame for
@@ -980,10 +1020,65 @@ def fields_chain(plan: Plan) -> str | None:
     if done == "field_matched":
         return FIELDMATCH_CHAIN.format(order=order)
     if done == "inverse_telecine":
-        return INVERSE_TELECINE_CHAIN.format(order=order)
+        return INVERSE_TELECINE_CHAIN.format(order=order, **_grid(plan))
     if done == "as_found":
         return FIELDS_PROGRESSIVE_CHAIN
     return None
+
+
+def lone_jump_chain(plan: Plan) -> str | None:
+    """LONE_CLOCK_JUMP for a plan whose source is an MPEG stream, else None."""
+    if not plan.source.clock_jumps:
+        return None
+    return LONE_CLOCK_JUMP.format(jump=CLOCK_JUMP_SECONDS)
+
+
+def _grid_rate(plan: Plan) -> Fraction:
+    """The rate of the frames a decimated plan takes (ON_THE_GRID): five
+    fourths of the film's."""
+    return Fraction(plan.frame_rate) * 5 / 4
+
+
+def _grid(plan: Plan) -> dict[str, Any]:
+    """ON_THE_GRID's values for a decimated plan."""
+    rate = _grid_rate(plan)
+    return {"rate": f"{rate.numerator}/{rate.denominator}",
+            "first": f"{plan.source.video_offset_s:.6f}", "slack": GRID_SLACK}
+
+
+def film_frames_chain(plan: Plan) -> str:
+    """What a decimated plan does to its frames ahead of decimate: the fields
+    put back, then the frames on the grid of their rate."""
+    return (FIELDMATCH_CHAIN.format(order=plan.fields.order) + ","
+            + ON_THE_GRID.format(**_grid(plan)))
+
+
+def grid_slots(times: list[float], plan: Plan) -> list[int]:
+    """The slot ON_THE_GRID gives each frame of a decimated plan's source, of
+    the times the frames were read at."""
+    rate, first = float(_grid_rate(plan)), min(plan.source.video_offset_s, times[0])
+    slots: list[int] = []
+    for n, at in enumerate((t - first) * rate for t in times):
+        next_one = n and abs(at - slots[-1] - 1) <= GRID_SLACK
+        slots.append(slots[-1] + 1 if next_one else math.floor(at + 0.5))
+    return slots
+
+
+def off_the_grid(times: list[float], plan: Plan) -> str:
+    """Why the frames of a decimated plan's source, read at these times, did
+    not pass ON_THE_GRID as they are, "" where each did: a picture was held
+    or dropped for its time, and the package is no proof of the original.
+    Judged a little more strictly than the grid itself (GRID_PROOF_SLACK),
+    for the times are read off a print. The first frame's slot is not
+    judged: whether all of the picture was read is _not_read's."""
+    if not times:
+        return "the frames read have no times"
+    rate, first = float(_grid_rate(plan)), min(plan.source.video_offset_s, times[0])
+    head = math.floor((times[0] - first) * rate + 0.5)
+    for n, t in enumerate(times):
+        if abs((t - first) * rate - head - n) > GRID_PROOF_SLACK:
+            return f"a gap or a jump in the picture's times at {t:.2f} s"
+    return ""
 
 
 def captions_at_field_rate(plan: Plan) -> bool:
@@ -1009,8 +1104,7 @@ def fields_graph(plan: Plan, inp: str, out: str) -> list[str]:
         return [f"[{inp}]null[{out}]"]
     if plan.made_progressive != "inverse_telecine":
         return [f"[{inp}]{chain}[{out}]"]
-    matched = FIELDMATCH_CHAIN.format(order=plan.fields.order)
-    return [f"[{inp}]{matched}[fitm]",
+    return [f"[{inp}]{film_frames_chain(plan)}[fitm]",
             *carry_captions("fitm", out, plan.frame_rate, start=plan.source.video_offset_s)]
 
 
@@ -1258,9 +1352,12 @@ def build_encode_command(
 
     # A source in fields is made progressive first, on the CPU (fields_chain).
     progressive = fields_chain(plan) if encoded else None
+    # An MPEG stream's frames first lose a jump's lone time.
+    unjumped = lone_jump_chain(plan) if encoded else None
+    fed = "vclock" if unjumped else vin
     verify = bool(encoded) and verify_dir is not None and plan.needs_verification
     need_graph = bool(encoded) and (cuda or reshape or progressive is not None or verify
-                                    or len(encoded) > 1
+                                    or unjumped is not None or len(encoded) > 1
                                     or any(_filters(r) != ["format=yuv420p"] for r in encoded))
 
     args = [
@@ -1290,16 +1387,18 @@ def build_encode_command(
         reshaping = ([DOVI_RESHAPE_CHAIN.format(fmt=_reshape_format(encoded[0]))] if reshape
                      else [])
         head = [*([progressive] if progressive else []), *reshaping]
-        graph_in = vin
+        graph_in = fed
         if plan.made_progressive == "inverse_telecine" and progressive:
             # Captions carried around decimate: chains of their own.
-            pre = fields_graph(plan, vin, "fout")
+            pre = fields_graph(plan, fed, "fout")
             head, graph_in = reshaping, "fout"
         if verify:
             assert verify_dir is not None
             verify_dir.mkdir(parents=True, exist_ok=True)
-            pre, beside = _verify_graph(plan, vin, verify_dir, progressive, cuda)
+            pre, beside = _verify_graph(plan, vin, verify_dir, progressive, cuda, fed=fed)
             head, graph_in = reshaping, "fout"
+        if unjumped:
+            pre = [f"[{vin}]{unjumped}[{fed}]", *pre]
         if len(encoded) > 1:
             branches = [f"[b{r.id}]" for r in encoded]
             chains = [*pre,
@@ -1855,7 +1954,8 @@ def _source_readings(plan: Plan, vin: str, verify_dir: Path, whole: bool,
 
 
 def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
-                  cuda: bool = False) -> tuple[list[str], list[str]]:
+                  cuda: bool = False, fed: str | None = None,
+                  ) -> tuple[list[str], list[str]]:
     """What reads the whole title through during the encode: the chains of
     the encode's own filter graph, and the graphs beside it. idet reads every
     decoded frame as it is (raw, beside it: _source_readings), after
@@ -1869,7 +1969,10 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
     for both (read_verification).
 
     `cuda`: the source's frames are NVDEC's, in GPU memory (whole frames
-    only, _plan_cuda_blocker), and stay there for the rungs."""
+    only, _plan_cuda_blocker), and stay there for the rungs. `fed`: the label
+    the encode's own chains take their frames from, where it is not `vin`
+    (LONE_CLOCK_JUMP); the graphs beside them read `vin`, the decoded frames."""
+    fed = fed or vin
     files = {k: verify_dir / v for k, v in VERIFY_FILES.items()}
 
     def check(label: str, kind: str) -> str:
@@ -1877,17 +1980,17 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
 
     if plan.says_whole:
         # Found "progressive" rests on all of the picture.
-        return ([f"[{vin}]{chain or 'null'}[fout]"],
+        return ([f"[{fed}]{chain or 'null'}[fout]"],
                 _source_readings(plan, vin, verify_dir, True, cuda))
     beside = _source_readings(plan, vin, verify_dir, False)
     if chain and chain.startswith("fieldmatch="):
         first, _, rest = chain.partition(",")
-        chains = [f"[{vin}]{first},split=2[ffm][ffmc]", check("ffmc", "matched")]
+        chains = [f"[{fed}]{first},split=2[ffm][ffmc]", check("ffmc", "matched")]
         if plan.made_progressive == "inverse_telecine":
-            # The rest of the field matching, then decimate, its captions
-            # carried (fields_graph), and decimate's twin in mixed mode on
-            # the same frames (DECIMATE_TWIN).
-            matched_rest = FIELDMATCH_CHAIN.format(order=plan.fields.order).partition(",")[2]
+            # The rest of the field matching and the grid (film_frames_chain),
+            # then decimate, its captions carried (fields_graph), and
+            # decimate's twin in mixed mode on the same frames (DECIMATE_TWIN).
+            matched_rest = film_frames_chain(plan).partition(",")[2]
             chains += [f"[ffm]{matched_rest},split=3[fitm][fdtw][fdmd]",
                        f"[fdtw]{DECIMATE_TWIN.format(file=files['kept'], dup=DECIMATE_DUPTHRESH)}"
                        "[vck_kept]",
@@ -1898,7 +2001,7 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
         else:
             chains.append(f"[ffm]{rest},split=2[fout][fpost]")
     else:
-        chains = [f"[{vin}]{chain},split=2[fout][fpost]"]
+        chains = [f"[{fed}]{chain},split=2[fout][fpost]"]
     chains.append(check("fpost", "out"))
     return chains, beside
 
@@ -2097,12 +2200,20 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     matched = None
     if (verify_dir / VERIFY_FILES["matched"]).exists():
         matched = _idet_lines(verify_dir / VERIFY_FILES["matched"], ORDER_RUN_MADE)[0]
+    # The frames that went into decimate: those read, and where the grid held
+    # or dropped one for its time (ON_THE_GRID), what that made of them.
+    into = len(raw)
     if source is not None:
         why, unjudged = _not_read(plan.source, _source_packets(source, video_index), len(raw),
                                   _first_time(verify_dir / VERIFY_FILES["raw"]))
         if unjudged:
             return FieldsVerification(ok=False, frames=len(raw), complete=False, why=why, **said)
         failed = failed or why
+        if plan.made_progressive == "inverse_telecine":
+            times = frame_times(verify_dir / VERIFY_FILES["raw"])
+            if len(times) == len(raw):
+                into = grid_slots(times, plan)[-1] + 1
+            failed = failed or off_the_grid(times if len(times) == len(raw) else [], plan)
     else:
         # As many as the video's own duration holds (not the container's:
         # audio may run on past the picture).
@@ -2138,8 +2249,11 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
             return FieldsVerification(ok=False, frames=len(raw), complete=False,
                                       why=f"{len(out)} frames read of an output of {packets}",
                                       **said)
-        ratio = plan.fps / (plan.source.fps or plan.fps)
-        if abs(len(raw) * ratio - len(out)) > max(5, 0.01 * len(out)):
+        # decimate keeps four of five, whatever the source's average rate
+        # says (one with gaps in it has a lower one).
+        ratio = (4 / 5 if plan.made_progressive == "inverse_telecine"
+                 else plan.fps / (plan.source.fps or plan.fps))
+        if abs(into * ratio - len(out)) > max(5, 0.01 * len(out)):
             return FieldsVerification(ok=False, frames=len(raw), complete=False,
                                       why=f"{len(raw)} source frames read for {len(out)} out",
                                       **said)

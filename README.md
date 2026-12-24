@@ -621,7 +621,7 @@ is safe for what it holds.
 | --- | --- | --- | --- |
 | video in fields throughout | `bwdif=mode=send_frame:parity=<order>:deint=all`, one frame of every two fields (`DEINTERLACE=frame`, the default) | 25 or 29.97 | `deinterlaced-frame`, read through |
 | the same, `DEINTERLACE=field`, in the order idet saw | `bwdif=mode=send_field:parity=<order>:deint=all`, one frame a field | 50 or 59.94 | `deinterlaced-field`, read through |
-| a 3:2 film at 29.97 or 30 whose cadence holds in every block, no whole window beside it | the field-matched chain (below), then `decimate=dupthresh=4`, the closed captions carried around it ([Closed captions](#closed-captions)); kept only where every frame it dropped was a near-duplicate | 23.976 or 24 | `inverse-telecine`, read through |
+| a 3:2 film at 29.97 or 30 whose cadence holds in every block, no whole window beside it | the field-matched chain (below), the frames put on the grid of their times (below), then `decimate=dupthresh=4`, the closed captions carried around it ([Closed captions](#closed-captions)); kept only where every frame it dropped was a near-duplicate | 23.976 or 24 | `inverse-telecine`, read through |
 | a film at its own rate (2:2, shifted by a field), no repeated fields, mostly determined | the field-matched chain | the source's | `inverse-telecine`, read through |
 | film and video mixed; a film whose cadence breaks, repeats fields, has whole parts or is mostly undetermined | the field-matched chain | the source's | `field-matched` |
 | whole frames, marked as fields | none: copied where its codec allows (read through once), else encoded with `setfield=prog` | the source's | `progressive`, read through |
@@ -646,6 +646,27 @@ a film, left combed in 69 frames of 240 (`mixed`, field-matched, never found
 progressive). Whole frames pass through as they are but where `fieldmatch`
 itself marks one (the finest detail); a 3:2 film comes out at 29.97, every
 film frame kept and one in five shown twice (a little judder, nothing lost).
+
+**A decimated film keeps its picture's times.** `decimate` numbers the frames
+it keeps by count, so a gap in the picture's times (a recording with
+drop-outs, a clock that jumps) would be gone after it, the sound, copied, late
+by its length from there on. So the frames go onto the grid of the source's
+rate first: each takes the slot after the one before it while its time is
+within three quarters of a slot of that, else the slot of its time
+(`setpts`), and `fps` shows the frame before over a gap. The rungs stay at a
+steady 23.976 or 24, their keyframes on the grid; a frame that is lost is one
+slot held, a time that falls back drops frames up to it, and a recording
+begun inside a group of pictures shows its first decoded picture from the
+video's first time. A film without any of that passes as it is. The other
+chains keep the frames' own times, as does a plain encode: a gap stays a gap.
+A package whose frames had a gap is no proof of the original (`verified.ok`
+false).
+
+**A jump of an MPEG stream's clock.** ffmpeg closes a jump of more than 10 s,
+but the frame it meets the jump at keeps its own time, far ahead of all that
+follow. Every encode of an MPEG stream leaves that one frame out ahead of all
+else (`select`): a deinterlace would else drop every frame behind it, and the
+grid above would do the same.
 
 `fieldmatch` reads 8 bits a sample: ffmpeg cuts a deeper picture down ahead of
 it without a word, and the package's 10 bits would hold 8. So no source of
@@ -862,6 +883,10 @@ middle, the whole frame and the strips). It was read whole
   So a source whose pictures come at no fixed rate is not called whole;
 - the last picture ends where the video's length says, to half a second and a
   frame;
+- of a decimated film, every frame read within 0.7 of a slot of its place on
+  the grid of the source's rate (`verified.why`: `a gap or a jump in the
+  picture's times at … s`): where one is not, a picture was held or dropped
+  for its time, and the package is no copy of the original;
 - as many output frames as the top rung has packets, and as many of each
   reading as of the others: a print that failed to write (a full disk) is
   short;

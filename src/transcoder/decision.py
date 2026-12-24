@@ -478,6 +478,8 @@ def _positive(raw: object) -> int | None:
 STATISTICS_TAGS = ("BPS", "BPS-eng")
 STATISTICS_BYTES_TAGS = {"BPS": "NUMBER_OF_BYTES", "BPS-eng": "NUMBER_OF_BYTES-eng"}
 STATISTICS_DURATION_TAGS = ("DURATION", "DURATION-eng")
+# The containers whose clock may jump, and whose jumps ffmpeg closes.
+JUMPING_CONTAINERS = ("mpeg", "mpegts")
 
 # A statistics tag is only true of the stream it was written for. A tool
 # that re-encodes or remuxes a file and keeps its tags leaves the old
@@ -929,6 +931,9 @@ class SourceInfo:
     # start at 0 (its start less the file's): a timeline made from 0 is put
     # back there (ffmpeg.carry_captions).
     video_offset_s: float = 0.0
+    # An MPEG stream (JUMPING_CONTAINERS): a jump of its clock is closed, but
+    # for the frame it is met at (ffmpeg.LONE_CLOCK_JUMP).
+    clock_jumps: bool = False
     video_bit_rate: int | None = None
     video_bit_rate_from: str = "unknown"
     stale_tags: tuple[str, ...] = ()
@@ -1001,6 +1006,8 @@ class SourceInfo:
             video_duration_s=((video_duration_ms(probe) or _positive(probe.get("duration_ms"))
                                or 0) / 1000 or None),
             video_offset_s=max(0.0, (start_time or 0.0) - _float(probe.get("start_time"))),
+            clock_jumps=any(c in JUMPING_CONTAINERS
+                            for c in (probe.get("container") or "").split(",")),
             video_bit_rate=video_rate,
             video_bit_rate_from=video_rate_from,
             stale_tags=stale_tags,
