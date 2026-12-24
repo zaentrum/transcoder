@@ -38,7 +38,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Protocol
 
@@ -55,6 +55,7 @@ from .decision import (
 )
 from .ffmpeg import (
     EncodeSettings,
+    PictureTimesMoved,
     TranscodeError,
     build_encode_command,
     cuda_decode_blocker,
@@ -64,6 +65,8 @@ from .ffmpeg import (
     ffprobe,
     read_verification,
     run_encode,
+    sound_first,
+    source_packets,
     verify_copy,
 )
 from .kafka import (
@@ -772,7 +775,12 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     (Plan.needs_verification) is read through in the same run, whichever
     decodes it (a GPU run made again on the CPU writes the read-through's
     files anew), and comes back with its verification. (The results, the
-    plan, why the source was decoded on the CPU.)"""
+    plan, why the source was decoded on the CPU.)
+
+    A decimated title whose clock may jump is put on the grid of its frames'
+    times only where those are the picture's own, which its packets tell once
+    the run has ended (ffmpeg.sound_first): where they are not, it is made
+    again with its frames counted (Plan.by_count)."""
     _clear_inbox_files(inbox, item.id)
     verify = plan.needs_verification
     cpu_because = cuda_decode_blocker(plan, settings)
@@ -783,7 +791,14 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     verify_dir = _verify_dir(item.id) if verify else None
     # What run_encode judges a finished run by: the file it read, and whether
     # what it made is as long as it.
-    judged = {"source": Path(item.path), "check": check_of(Path(item.path), probe)}
+    check = check_of(Path(item.path), probe)
+    listed = None
+    if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
+            and not plan.by_count):
+        listed = cache(partial(source_packets, Path(item.path), probe.get("video_index"),
+                               sound=True))
+        check = sound_first(listed, check)
+    judged = {"source": Path(item.path), "check": check}
     try:
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
         args, outputs = build_encode_command(Path(item.path), inbox, plan, settings,
@@ -804,11 +819,16 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
             top = next((r.path for r in results if r.rung.id == "v0"), None)
             plan = replace(plan, verification=read_verification(
                 plan, verify_dir, top, Path(item.path), video_index,
-                next((r.decode_error for r in results if r.decode_error), "")))
+                next((r.decode_error for r in results if r.decode_error), ""),
+                listed() if listed else None))
             _log_verification(item.id, plan)
         elif verify:
             plan = _not_read_through(plan)
         return results, plan, cpu_because
+    except PictureTimesMoved as e:
+        log.warning("transcoder.item.picture_times_moved", item_id=item.id, why=str(e),
+                    then="frames counted")
+        return _encode(item, inbox, replace(plan, by_count=True), settings, probe)
     finally:
         if verify_dir is not None:
             shutil.rmtree(verify_dir, ignore_errors=True)

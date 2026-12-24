@@ -478,8 +478,13 @@ def _positive(raw: object) -> int | None:
 STATISTICS_TAGS = ("BPS", "BPS-eng")
 STATISTICS_BYTES_TAGS = {"BPS": "NUMBER_OF_BYTES", "BPS-eng": "NUMBER_OF_BYTES-eng"}
 STATISTICS_DURATION_TAGS = ("DURATION", "DURATION-eng")
-# The containers whose clock may jump, and whose jumps ffmpeg closes.
+# The containers whose clock may jump, and whose jumps ffmpeg closes: a step of
+# one stream's times forward by more than TS_JUMP_SECONDS (its
+# dts_delta_threshold), or back by more than TS_BACK_SECONDS. It keeps one
+# correction for the input file and adds it to every stream of it.
 JUMPING_CONTAINERS = ("mpeg", "mpegts")
+TS_JUMP_SECONDS = 10.0
+TS_BACK_SECONDS = 0.1
 
 # A statistics tag is only true of the stream it was written for. A tool
 # that re-encodes or remuxes a file and keeps its tags leaves the old
@@ -1930,6 +1935,10 @@ class Plan:
     # fields is deinterlaced at (DEINTERLACE_RATES).
     fields: Fields = NO_FIELDS
     deinterlace: str = DEFAULT_DEINTERLACE
+    # A decimated title whose frames are numbered by count, as decimate numbers
+    # them, and not put on the grid of their times (ffmpeg.ON_THE_GRID): where
+    # the times ffmpeg hands on are not to be trusted (ffmpeg.sound_first).
+    by_count: bool = False
     # What the whole title said once it was read through (the encode's
     # branches, or a read of its own for a copy); None: not verified.
     verification: FieldsVerification | None = None

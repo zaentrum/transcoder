@@ -56,6 +56,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from itertools import groupby, pairwise
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import structlog
@@ -80,6 +81,8 @@ from .decision import (
     NVENC_ENCODERS,
     ROLL_LINES,
     ROLL_MAX_LEFT,
+    TS_BACK_SECONDS,
+    TS_JUMP_SECONDS,
     Caps,
     Encoders,
     Fields,
@@ -259,6 +262,8 @@ ON_THE_GRID = (
     "fps={rate}:start_time=0,settb=AVTB")
 INVERSE_TELECINE_CHAIN = (FIELDMATCH_CHAIN + "," + ON_THE_GRID
                           + f",decimate=dupthresh={DECIMATE_DUPTHRESH}")
+# The same with the frames numbered by count (Plan.by_count).
+COUNTED_TELECINE_CHAIN = FIELDMATCH_CHAIN + f",decimate=dupthresh={DECIMATE_DUPTHRESH}"
 FIELDS_PROGRESSIVE_CHAIN = "setfield=prog"
 
 # ffmpeg closes a jump of an MPEG stream's clock (more than 10 s) for every
@@ -270,6 +275,9 @@ FIELDS_PROGRESSIVE_CHAIN = "setfield=prog"
 # 10 s is asked: no smaller step is closed. `select`, since `setpts` would
 # leave the filters behind it without the frame rate. `{jump}`: seconds.
 CLOCK_JUMP_SECONDS = 9.5
+# How much further a sound's clock may step back than the picture's (sound_back)
+# before the picture's times are not trusted: about a frame.
+SOUND_BACK_SECONDS = 0.05
 LONE_CLOCK_JUMP = ("select='not(gt(abs(t-prev_t),{jump})"
                    "*gt(abs(t-prev_selected_t),{jump}))'")
 
@@ -422,6 +430,11 @@ PROBE_TIMEOUT = 300
 class TranscodeError(RuntimeError):
     """Raised when ffprobe/ffmpeg fail. Message is captured into the
     transcode step's `error` column for operator triage."""
+
+
+class PictureTimesMoved(TranscodeError):
+    """A decimated title whose frames went on the grid of times that are not
+    the picture's own (sound_first): made again with them counted."""
 
 
 def ffprobe(path: Path) -> dict[str, Any]:
@@ -1005,8 +1018,9 @@ def cuda_frame_blocker(src: Path, plan: Plan, video_index: int | None) -> str | 
 def fields_chain(plan: Plan) -> str | None:
     """The filters that make the plan's source progressive, ahead of
     everything else in the graph (DEINTERLACE_CHAIN, MARKED_CHAIN, FIELDMATCH_CHAIN,
-    INVERSE_TELECINE_CHAIN, FIELDS_PROGRESSIVE_CHAIN), or None when it needs
-    none: what is done to its pictures, as the package's record names it.
+    INVERSE_TELECINE_CHAIN or COUNTED_TELECINE_CHAIN, FIELDS_PROGRESSIVE_CHAIN), or None
+    when it needs none: what is done to its pictures, as the package's record
+    names it.
     The inverse telecine's graph carries the captions around decimate
     (fields_graph)."""
     done, order = plan.made_progressive, plan.fields.order
@@ -1020,6 +1034,8 @@ def fields_chain(plan: Plan) -> str | None:
     if done == "field_matched":
         return FIELDMATCH_CHAIN.format(order=order)
     if done == "inverse_telecine":
+        if plan.by_count:
+            return COUNTED_TELECINE_CHAIN.format(order=order)
         return INVERSE_TELECINE_CHAIN.format(order=order, **_grid(plan))
     if done == "as_found":
         return FIELDS_PROGRESSIVE_CHAIN
@@ -1048,9 +1064,12 @@ def _grid(plan: Plan) -> dict[str, Any]:
 
 def film_frames_chain(plan: Plan) -> str:
     """What a decimated plan does to its frames ahead of decimate: the fields
-    put back, then the frames on the grid of their rate."""
-    return (FIELDMATCH_CHAIN.format(order=plan.fields.order) + ","
-            + ON_THE_GRID.format(**_grid(plan)))
+    put back, then the frames on the grid of their rate (not where they are
+    counted: Plan.by_count)."""
+    matched = FIELDMATCH_CHAIN.format(order=plan.fields.order)
+    if plan.by_count:
+        return matched
+    return matched + "," + ON_THE_GRID.format(**_grid(plan))
 
 
 def grid_slots(times: list[float], plan: Plan) -> list[int]:
@@ -2027,12 +2046,15 @@ class SourcePackets:
     shown, in seconds (its decoding time where any has no other; none at all
     where one has neither), and the time of the first keyframe. `start`: the
     file's own start; `early`: the packets that lie ahead of that keyframe,
-    which no decoder makes a picture of."""
+    which no decoder makes a picture of. `sound_back`: where the sound was
+    listed too, the seconds a sound stream's clock is set back further than
+    the picture's in steps ffmpeg corrects (steps_back)."""
     count: int
     times: tuple[float, ...] = ()
     keyframe: float | None = None
     start: float = 0.0
     early: int = 0
+    sound_back: float = 0.0
 
     def pictures(self, step: float) -> list[float]:
         """When each picture is shown, in that order, `step` seconds a frame:
@@ -2044,14 +2066,30 @@ class SourcePackets:
         return shown
 
 
-def _source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
+def steps_back(times: list[float], most: float = math.inf) -> float:
+    """The seconds a stream's clock, its packets' decoding times in the file's
+    order, is set back in the steps ffmpeg corrects (TS_BACK_SECONDS), one of
+    more than `most` left out."""
+    steps = [b - a for a, b in pairwise(times)]
+    forward = [s for s in steps if s > 0]
+    usual = median(forward) if forward else 0.0
+    return sum(usual - s for s in steps if s < -TS_BACK_SECONDS and usual - s <= most)
+
+
+def source_packets(path: Path, video_index: int | None,
+                   sound: bool = False) -> SourcePackets | None:
     """The packets of the source's video (ffprobe reads them all, nothing
-    decoded); None when they cannot be listed."""
+    decoded), and with `sound` what its sound's say of their clock
+    (SourcePackets.sound_back), of the same one read; None when they cannot be
+    listed."""
     stream = str(video_index) if video_index is not None else "v:0"
+    select = [] if sound else ["-select_streams", stream]
+    entries = ("packet=" + ("stream_index,codec_type," if sound else "")
+               + "pts_time,dts_time,flags:format=start_time")
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries",
-             "packet=pts_time,dts_time,flags:format=start_time", "-of", "compact", str(path)],
+            ["ffprobe", "-v", "error", *select, "-show_entries", entries, "-of", "compact",
+             str(path)],
             capture_output=True, text=True, errors="replace", timeout=PACKETS_TIMEOUT,
             stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
@@ -2064,12 +2102,22 @@ def _source_packets(path: Path, video_index: int | None) -> SourcePackets | None
     shown: list[float | None] = []
     decoded: list[float | None] = []
     first_key, start = None, 0.0
+    video = None if video_index is None else str(video_index)
+    heard: dict[str, list[float]] = {}     # each sound stream's decoding times
     for line in result.stdout.splitlines():
         kind, *pairs = line.split("|")
         said = dict(p.split("=", 1) for p in pairs if "=" in p)
         if kind == "format":
             start = _seconds(said.get("start_time")) or 0.0
         elif kind == "packet":
+            if sound:
+                index, what = said.get("stream_index", ""), said.get("codec_type")
+                if what == "audio" and (at := _seconds(said.get("dts_time"))) is not None:
+                    heard.setdefault(index, []).append(at)
+                if what == "video" and video is None:
+                    video = index
+                if what != "video" or index != video:
+                    continue
             if first_key is None and "K" in said.get("flags", ""):
                 first_key = len(shown)
             shown.append(_seconds(said.get("pts_time")))
@@ -2077,8 +2125,36 @@ def _source_packets(path: Path, video_index: int | None) -> SourcePackets | None
     if not shown:
         return None
     times = next((t for t in (shown, decoded) if None not in t), [])
+    # A step of more than TS_JUMP_SECONDS either way is corrected back by the
+    # other stream's next packet: it moves nothing.
+    back = 0.0
+    if heard:
+        further = max(steps_back(t, TS_JUMP_SECONDS) for t in heard.values())
+        back = max(0.0, further - steps_back([t for t in decoded if t is not None],
+                                             TS_JUMP_SECONDS))
     return SourcePackets(len(shown), tuple(times), times[first_key]
-                         if times and first_key is not None else None, start, first_key or 0)
+                         if times and first_key is not None else None, start, first_key or 0,
+                         back)
+
+
+def sound_first(packets: Callable[[], SourcePackets | None],
+                check: Callable[[list[EncodeOutput], str], str | None],
+                ) -> Callable[[list[EncodeOutput], str], str | None]:
+    """run_encode's `check` of a run that put a decimated MPEG stream's frames
+    on the grid: PictureTimesMoved where the times it put them there by may not
+    be the picture's, else `check`. ffmpeg keeps one correction for the input
+    file, so a sound clock set back moves the picture's times along; where it
+    is, or the packets cannot be listed, the frames are to be counted.
+    `packets`: the source's, sound listed, once (source_packets)."""
+    def asked(outputs: list[EncodeOutput], stderr: str) -> str | None:
+        listed = packets()
+        if listed is None:
+            raise PictureTimesMoved("the source's packets could not be listed")
+        if listed.sound_back > SOUND_BACK_SECONDS:
+            raise PictureTimesMoved(f"the sound's clock is set back {listed.sound_back:.2f} s")
+        return check(outputs, stderr)
+
+    return asked
 
 
 def _seconds(said: object) -> float | None:
@@ -2180,7 +2256,8 @@ def frame_times(path: Path) -> list[float]:
 
 def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
                       source: Path | None = None, video_index: int | None = None,
-                      failed: str = "") -> FieldsVerification:
+                      failed: str = "", packets: SourcePackets | None = None,
+                      ) -> FieldsVerification:
     """The whole title's verdict from the files the encode's branches (or a
     copy's read-through) printed: verify_title on them, once they are known
     to cover the whole of it. `top` is the top rung's file (its video packets
@@ -2191,7 +2268,8 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     cover, is no verdict (ok False, complete False): a print that failed to
     write is short, so it counts. `failed`: what the run said of a picture its
     decoder could not read whole (decode_error), "" for nothing: the word does
-    not stand then, whatever the frames that were read say."""
+    not stand then, whatever the frames that were read say. `packets`: the
+    source's, where they are listed already (sound_first)."""
     said = dict(sample_done=plan.sample_done, sample_found=plan.sample_found)
     raw, repeated, own = _source_lines(verify_dir / VERIFY_FILES["raw"])
     if not raw:
@@ -2204,12 +2282,12 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     # or dropped one for its time (ON_THE_GRID), what that made of them.
     into = len(raw)
     if source is not None:
-        why, unjudged = _not_read(plan.source, _source_packets(source, video_index), len(raw),
-                                  _first_time(verify_dir / VERIFY_FILES["raw"]))
+        why, unjudged = _not_read(plan.source, packets or source_packets(source, video_index),
+                                  len(raw), _first_time(verify_dir / VERIFY_FILES["raw"]))
         if unjudged:
             return FieldsVerification(ok=False, frames=len(raw), complete=False, why=why, **said)
         failed = failed or why
-        if plan.made_progressive == "inverse_telecine":
+        if plan.made_progressive == "inverse_telecine" and not plan.by_count:
             times = frame_times(verify_dir / VERIFY_FILES["raw"])
             if len(times) == len(raw):
                 into = grid_slots(times, plan)[-1] + 1

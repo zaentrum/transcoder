@@ -701,7 +701,7 @@ def test_a_probe_the_storage_failed_is_no_answer(
 @pytest.mark.parametrize("run", [
     lambda p: ff.hevc_field_pictures(p, "0:v:0"),
     lambda p: ff.dovi_metadata_frames(p, 0),
-    lambda p: ff._source_packets(p, 0),
+    lambda p: ff.source_packets(p, 0),
     lambda p: ff._probe_colours(p),
     lambda p: ff.cuda_frame_blocker(
         p, SimpleNamespace(source=SimpleNamespace(bit_depth=8)), 0),
