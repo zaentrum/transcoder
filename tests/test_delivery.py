@@ -931,6 +931,26 @@ def test_one_place_is_given_up_only_when_all_else_works(
                            f"{source} at byte 2000); check the disk or replace the file")
 
 
+def test_a_write_that_does_not_come_back_is_no_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release, said = threading.Event(), []
+
+    def hangs(**_kw):
+        release.wait(30)
+        raise OSError(errno.EIO, "late")
+
+    monkeypatch.setattr(storage, "LOOK_SECONDS", 0.05)
+    monkeypatch.setattr(storage.tempfile, "TemporaryFile", hangs)
+    asked = threading.Thread(target=lambda: said.append(storage.takes_write(tmp_path)),
+                             daemon=True)
+    asked.start()
+    asked.join(5)
+    held = asked.is_alive()
+    release.set()
+    assert not held and said == [False]
+
+
 def test_the_first_bytes_and_a_write_are_asked_of_the_storage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

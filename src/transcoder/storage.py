@@ -15,7 +15,7 @@ import errno
 import os
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from .katalog import Unavailable
@@ -149,23 +149,33 @@ def head_reads(path: Path) -> bool:
     """Whether the first HEAD_BYTES of the file at `path` come within
     LOOK_SECONDS: from the storage, where the kernel can be told to forget
     what it keeps of them."""
+
+    def read() -> bool:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(fd, 0, HEAD_BYTES, os.POSIX_FADV_DONTNEED)
+            return bool(os.pread(fd, HEAD_BYTES, 0))
+        finally:
+            os.close(fd)
+
+    return _comes(read)
+
+
+def _comes(ask: Callable[[], bool]) -> bool:
+    """`ask`'s answer, in a thread of its own: False where it raises OSError or
+    gives none within LOOK_SECONDS."""
     came: list[bool] = []
 
-    def read() -> None:
+    def run() -> None:
         try:
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                if hasattr(os, "posix_fadvise"):
-                    os.posix_fadvise(fd, 0, HEAD_BYTES, os.POSIX_FADV_DONTNEED)
-                came.append(bool(os.pread(fd, HEAD_BYTES, 0)))
-            finally:
-                os.close(fd)
+            came.append(ask())
         except OSError:
             pass
 
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
-    reader.join(LOOK_SECONDS)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(LOOK_SECONDS)
     return came == [True]
 
 
@@ -179,18 +189,20 @@ def _write(folder: Path) -> None:
 
 
 def takes_write(folder: Path) -> bool:
-    """Whether an fsynced write comes through in `folder`, or where that is not
-    there in one of the two above it (an item's inbox, its inbox root and the
-    root that holds it)."""
-    for at in (folder, *folder.parents[:2]):
-        try:
-            _write(at)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        return True
-    return False
+    """Whether an fsynced write comes through within LOOK_SECONDS in `folder`,
+    or where that is not there in one of the two above it (an item's inbox, its
+    inbox root and the root that holds it)."""
+
+    def write() -> bool:
+        for at in (folder, *folder.parents[:2]):
+            try:
+                _write(at)
+            except FileNotFoundError:
+                continue
+            return True
+        return False
+
+    return _comes(write)
 
 
 def unwritable(folder: Path) -> str | None:
