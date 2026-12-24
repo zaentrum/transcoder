@@ -719,8 +719,11 @@ are listed once its run has ended (the read of the source that the
 read-through makes anyway), and where the sound's clock is set back further
 than the picture's, the title is made again with its frames counted, as
 `decimate` numbers them: the sound's steps move nothing then, and a gap in the
-picture's times is closed. A plain encode keeps the times ffmpeg gives it, and
-the check above fails one that would come out late.
+picture's times is closed. Its two clocks contradict each other all the same:
+set back by more than 0.15 s, its package is no proof ([Sound and
+picture](#sound-and-picture)); by 0.1 to 0.15 s it may be one. A plain
+encode keeps the times ffmpeg gives it, and the check above fails one that
+would come out late.
 
 `fieldmatch` reads 8 bits a sample: ffmpeg cuts a deeper picture down ahead of
 it without a word, and the package's 10 bits would hold 8. So no source of
@@ -783,7 +786,7 @@ says that it is left out; `null` stands only where it is named.
 | `idet.matchedCombed`, `.matchedDetermined`, `.matchedRun` | number | | left out: a window was not read after `fieldmatch` |
 | `idet.windows` | object | `film`, `video`, `whole`, `unsure`, `detail`: how many of five | – |
 | `verified` | object or null | the read-through | `null`: none ran |
-| `verified.ok` | boolean | `sampleDone` stands | – |
+| `verified.ok` | boolean | `sampleDone` stands, and the sound lies to the picture as in the source | – |
 | `verified.why` | string or null | why it does not | `null`: it does |
 | `verified.sampleDone`, `.sampleFound` | string | `done` and `found` as the sample alone said them (`mixed` for fields it left as they are; `progressive` for whole frames, which `found` says only of a title read whole) | – |
 | `verified.complete` | boolean | every picture was read | – |
@@ -954,6 +957,7 @@ first keyframe on, but for those 16. The word stands when:
 
 | Word | The whole title must show |
 | --- | --- |
+| every word | every sound track in step with the picture, as in the source ([Sound and picture](#sound-and-picture)) |
 | every word | every source frame read, every output frame read (the source's as many as the rate change makes them) |
 | every word | no more combed output frames than 0.2 % of those determined (and 2), however far apart (whole frames: else found `mixed`, nothing made again) |
 | every word but those of whole frames | never 2 of them in a row |
@@ -999,6 +1003,88 @@ read-through logs
 `transcoder.item.fields_remade`, a second encode that failed
 `transcoder.encode.again_failed`. With no room in the temporary folder a title
 is made all the same, not read through (`transcoder.fields.no_room`).
+
+#### Sound and picture
+
+A title whose pictures bear its word out is asked one more thing: whether each
+of its sound tracks lies to the picture as it does in the source, over the
+whole length (`src/transcoder/sync.py`). Where one does not, the package is
+handed over as made, `verified.ok` false and `why` the reason,
+`verified.complete` as it was (every picture was read); whole frames are found
+`unexamined`, as with any read-through that proves nothing.
+
+| What is asked | `verified.why` |
+| --- | --- |
+| Do the source's own clocks agree? A track's clock that steps alone (a packet that starts elsewhere than the one before it ended, or the picture's clock set back) may do so by 0.15 s in all, from the start on, small steps added up | `the source's clocks contradict each other at … s: sound track … moves … s against the picture` |
+| Where it steps by more: is it sure that sound is missing there? | `sound track …'s clock steps by … s up to … s, and it can't be told whether sound is missing there or lies apart from the picture` |
+| Was every sound packet moved in time as the picture beside it was, one of the same recording where several are joined? By no more than 0.1 s, or 2.5 frames of the source | `sound track … is … s apart from the picture at … s`; `sound track …'s clock starts over at … s, and it can't be told which pictures belong to it` |
+| Is every track there, with every packet, and are there times? | `… of the source's … sound tracks`; `sound track … has … packets, the source's …`; `sound track … has no times`; `the pictures have no times` |
+| Where the top rung is a copy, whose sound the packager reads off the source: is there a gap of more than 10 s in the sound of an MPEG stream, which its reader closes? | `sound track … lacks … s after … s, which a reader of the file closes` |
+| Could all of that be asked? | `whether sound and picture lie together could not be judged: …` (a fault of the check, logged as `transcoder.fields.sound_unjudged`) |
+
+Places are given in seconds from the file's start, on a clock that goes on
+where the file's own starts over.
+
+In the sound's clock alone, sound that is missing and a clock that stepped look
+the same, and where it stepped, nobody knows where the sound belongs. The place
+in the file tells them apart: how far the sound's clock lies from the
+picture's beside it stays as it was where sound is missing, and moves by the
+step where the clock stepped. But a file writes the one stream ahead of the
+other by a length that varies. So how much it varies between two places where
+nothing steps is measured in the file itself (nearly the most of 200 places,
+0.03 s at the least), over windows of 0.5 to 8 s; the window that varies least
+decides. Sound is missing, and the proof is kept, where the step is at least
+three times that, and the lead moved by twice it at the most and stays one and
+a half times it short of the step. Steps too short for that, of 0.15 s at the
+most, a few packets lost here and there, are asked together: how far the lead
+moved at each is added up, and the proof is kept while that sum and one and a
+half times what it varies (the root of the squares) come to no more than
+0.15 s. Lost sound leaves it near nothing; with a clock that creeps it is all
+of the way. What could be either is no proof. Ahead of the first picture in the
+file and behind the last there is nothing beside the sound, and close to them
+the lead is another than in between: within 2 s of them sound is missing where
+the two streams begin and end alike, to 0.08 s.
+
+Sound that is missing stays a gap of the same length. A track that starts late
+or ends early keeps the proof too, as does a file whose sound never steps,
+however its streams are interleaved.
+
+What this does not see:
+
+- a Matroska or MP4 file remuxed from a recording whose clocks had stepped: its
+  writer has sorted both streams by those times, which say that the sound
+  belongs there, and it is taken at its word;
+- clocks that drift apart without a step, steps of 0.01 s or less (the lengths
+  of packets in whole milliseconds make such), and one of up to 0.05 s that is
+  the same from each packet to the next: that is how some streams write their
+  times;
+- where recordings are joined, up to 0.05 s at each join;
+- a step in the first or last 2 s of a track that ends as if there were none;
+- a clock set back at a gap in the sound by as much as is missing there, to
+  0.05 s: the two leave no step;
+- a real step beside a longer loss of sound that is smaller than what the lead
+  varies there, and now and then small ones among as many short losses, where
+  both fall together or the lead happens to move the other way.
+
+And what is in step but gets no proof, the reason saying that it can't be told:
+
+- many short losses, or several at once, in a file whose lead wanders by some
+  0.1 s from one second to the next;
+- sound missing in the last seconds before a join, more sound missing at a join
+  than the clocks go back by while the lead varies, and recordings joined each
+  of whose sound is longer than its picture by more than 0.05 s, once that
+  comes to more than 0.15 s in all;
+- packets whose times lie irregularly, by some 0.01 s either way, to the
+  lengths they say they have.
+
+At a join the last sound of the one recording may lie in the file behind the
+first picture of the next. ffmpeg then moves it with the next one's, and that
+moment, a fraction of a second, is apart in what is made: no proof, and the
+reason says by how much and where.
+
+It costs no read more: the source's packets are listed for the pictures'
+count, and the top rung's for theirs. Only the times of both are held, of the
+source's sound one every 0.02 s at the most.
 
 The output check allows two things by rule, both at a title's edges: a
 moment shown in one field of the title's first or last frame only, which no

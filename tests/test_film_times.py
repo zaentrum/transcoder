@@ -291,6 +291,36 @@ def test_every_caption_pair_comes_through_a_gap(tmp_path: Path) -> None:
 PICTURE, SOUND = 0x100, 0x101
 
 
+def _pes_times(data: bytearray, i: int) -> tuple[list[int], list[int]]:
+    """Where the TS packet at `i` holds the times (PTS, DTS) of a PES that
+    starts in it, and those; none where none does."""
+    # Its payload lies after any adaptation field.
+    at = i + 4 + (1 + data[i + 4] if data[i + 3] & 0x20 else 0)
+    if not data[i + 1] & 0x40 or data[at:at + 3] != b"\x00\x00\x01":
+        return [], []
+    fields = [at + 9] if data[at + 7] & 0x80 else []
+    fields += [at + 14] if data[at + 7] & 0x40 else []
+    return fields, [(data[f] >> 1 & 7) << 30 | data[f + 1] << 22 | data[f + 2] >> 1 << 15
+                    | data[f + 3] << 7 | data[f + 4] >> 1 for f in fields]
+
+
+def _packets_dropped(ts: Path, pid: int, start: float, end: float) -> Path:
+    """`ts` without what the stream on `pid` holds between `start` and `end`
+    seconds past its first time."""
+    data, kept = bytearray(ts.read_bytes()), bytearray()
+    first, dropping = None, False
+    for i in range(0, len(data) - 187, 188):
+        mine = (data[i + 1] & 0x1F) << 8 | data[i + 2] == pid
+        if mine and (values := _pes_times(data, i)[1]):
+            first = values[-1] if first is None else first
+            dropping = start * 90000 <= values[-1] - first < end * 90000
+        if not (mine and dropping):
+            kept += data[i:i + 188]
+    path = ts.with_name(f"dropped-{ts.name}")
+    path.write_bytes(bytes(kept))
+    return path
+
+
 def _stepped(ts: Path, pid: int, after: float, seconds: float) -> Path:
     """`ts` with `seconds` added to the PES times (PTS, DTS) of the stream on
     `pid` from `after` seconds past its first on: that stream's clock alone."""
@@ -299,14 +329,7 @@ def _stepped(ts: Path, pid: int, after: float, seconds: float) -> Path:
     for i in range(0, len(data) - 187, 188):
         if (data[i + 1] & 0x1F) << 8 | data[i + 2] != pid:
             continue
-        # A packet that starts a PES, its payload after any adaptation field.
-        at = i + 4 + (1 + data[i + 4] if data[i + 3] & 0x20 else 0)
-        if not data[i + 1] & 0x40 or data[at:at + 3] != b"\x00\x00\x01":
-            continue
-        fields = [at + 9] if data[at + 7] & 0x80 else []
-        fields += [at + 14] if data[at + 7] & 0x40 else []
-        values = [(data[f] >> 1 & 7) << 30 | data[f + 1] << 22 | data[f + 2] >> 1 << 15
-                  | data[f + 3] << 7 | data[f + 4] >> 1 for f in fields]
+        fields, values = _pes_times(data, i)
         if not values:
             continue
         first = values[-1] if first is None else first
@@ -324,44 +347,45 @@ def _stepped(ts: Path, pid: int, after: float, seconds: float) -> Path:
 @needs_ffmpeg
 def test_a_sound_clock_set_back_leaves_the_picture_with_the_sound(tmp_path: Path) -> None:
     # ffmpeg corrects the step for the whole file, the picture's times move 3 s
-    # on: the frames are counted instead, and the proof is the one they had.
+    # on: the frames are counted instead. The clocks contradict each other all
+    # the same, and no proof rests on them (sync.apart).
     whole = _film(tmp_path / "whole.ts", seconds=20)
     ok, client, inbox = _run(tmp_path, _stepped(whole, SOUND, 10, -3), ladder=LADDER)
     assert ok, client.steps
     times = _in_step(whole, inbox)
     assert len(times) == 480, len(times)
-    assert _scan(inbox)[:2] == ("inverse-telecine", True)
+    assert _scan(inbox)[:2] == ("inverse-telecine", False)
     # The record names what was done: no grid.
     assert "fps=" not in _contract(inbox)["scan"]["filter"]
 
 
 @needs_ffmpeg
 @pytest.mark.parametrize("ext", ["ts", "mkv"])
-def test_the_sound_is_listed_only_where_a_clock_may_jump(tmp_path: Path, ext: str,
-                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_packets_of_source_and_output_are_listed_once(tmp_path: Path, ext: str,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     src = _film(tmp_path / "clip.ts")
     if ext == "mkv":
         src = _matroska(src)
-    asked: list[bool] = []
+    real, listed = ff._listed_lines, []
 
-    def listed(path: Path, index: int | None, sound: bool = False) -> ff.SourcePackets | None:
-        asked.append(sound)
-        return ff.source_packets(path, index, sound)
+    def lines(path: Path, *args: str):
+        listed.append(path.name)
+        return real(path, *args)
 
-    monkeypatch.setattr(worker, "source_packets", listed)
+    monkeypatch.setattr(ff, "_listed_lines", lines)
     ok, client, _inbox = _run(tmp_path, src, ladder=LADDER)
     assert ok, client.steps
-    assert asked == ([True] if ext == "ts" else [])
+    assert listed == [src.name, "prepared.mkv"]
 
 
 def _lines(monkeypatch: pytest.MonkeyPatch, video: list[float], *sounds: list[float]) -> None:
     """ffprobe says these decoding times, of the video and of sound streams."""
-    rows = [f"packet|codec_type={kind}|stream_index={n}|pts_time={t}|dts_time={t}|flags=K__"
+    rows = [("packet", {"codec_type": kind, "stream_index": str(n), "pts_time": str(t),
+                        "dts_time": str(t), "flags": "K__"})
             for n, (kind, times) in enumerate(
                 [("video", video), *(("audio", sound) for sound in sounds)])
             for t in times]
-    said = SimpleNamespace(stdout="\n".join(rows), stderr="", returncode=0)
-    monkeypatch.setattr(ff.subprocess, "run", lambda *a, **k: said)
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter(rows))
 
 
 def _clock(*steps: tuple[float, float]) -> list[float]:
@@ -379,7 +403,7 @@ def _clock(*steps: tuple[float, float]) -> list[float]:
 def test_how_far_the_sounds_clock_is_set_back(monkeypatch: pytest.MonkeyPatch,
                                               video: tuple, sound: tuple, back: float) -> None:
     _lines(monkeypatch, _clock(*video), _clock(*sound))
-    listed = ff.source_packets(Path("x"), 0, sound=True)
+    listed = ff.source_packets(Path("x"), 0)
     assert listed is not None and listed.count == 500
     assert listed.sound_back == pytest.approx(back, abs=0.001)
 
@@ -389,8 +413,49 @@ def test_of_the_sound_streams_the_one_set_back_furthest_counts(
         monkeypatch: pytest.MonkeyPatch, first: int) -> None:
     sounds = [_clock((10, -3)), _clock()]
     _lines(monkeypatch, _clock(), sounds[first], sounds[1 - first])
-    listed = ff.source_packets(Path("x"), 0, sound=True)
+    listed = ff.source_packets(Path("x"), 0)
     assert listed is not None and listed.sound_back == pytest.approx(3.0, abs=0.001)
+
+
+def test_a_sound_of_many_packets_a_second_is_set_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    # By 0.105 s, of which only 0.09 s lies between the packets sync keeps.
+    sound = [round(n / 1200 - (0.105 if n >= 12_013 else 0), 6) for n in range(24_000)]
+    _lines(monkeypatch, _clock(), sound)
+    listed = ff.source_packets(Path("x"), 0)
+    assert listed is not None and listed.sound_back == pytest.approx(0.105, abs=0.001)
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.5, 10.0])
+def test_a_picture_set_back_behind_a_gap_is_set_back_no_further(
+        monkeypatch: pytest.MonkeyPatch, gap: float) -> None:
+    times = [n * 0.04 + (gap if n >= 100 else 0) for n in range(500)]
+    times[101:] = [t - 0.081 for t in times[101:]]
+    sound = [n * 0.04 for n in range(100)]
+    rows = [("video", 0, t) for t in times[:100]] + [("audio", 1, t) for t in sound]
+    rows += [("video", 0, t) for t in times[100:]] + [("audio", 1, 4.0)]
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter([
+        ("packet", {"codec_type": kind, "stream_index": str(n), "pts_time": str(round(t, 6)),
+                    "dts_time": str(round(t, 6)), "duration_time": "0.04", "flags": "K__"})
+        for kind, n, t in rows]))
+    listed = ff.source_packets(Path("x"), 0)
+    assert listed is not None
+    assert [round(s.by, 3) for s in listed.sounds[0].steps] == [0.081]
+
+
+def test_first_pictures_without_a_decoding_time_are_no_step(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # B pictures in Matroska: shown at 0.04, 0.2 and 0.12 s, and only the third
+    # says when it is decoded, 0.04 s.
+    said = [("0.04", "N/A"), ("0.2", "N/A"), ("0.12", "0.04"), ("0.08", "0.08")]
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter([
+        ("packet", {"codec_type": kind, "stream_index": str(n), "pts_time": pts, "dts_time": dts,
+                    "duration_time": "0.04", "flags": "K__"})
+        for i, (shown, decoded) in enumerate(said)
+        for n, kind, pts, dts in [(0, "video", shown, decoded),
+                                  (1, "audio", str(i * 0.04), str(i * 0.04))]]))
+    listed = ff.source_packets(Path("x"), 0)
+    assert listed is not None and listed.laid == (0.04, 0.2, 0.12, 0.08)
+    assert listed.sounds[0].steps == []
 
 
 def _again(monkeypatch: pytest.MonkeyPatch, second: str,
@@ -570,7 +635,7 @@ def test_a_gaps_frames_are_counted_as_the_grid_leaves_them(tmp_path: Path,
     monkeypatch.setattr(ff, "frame_times", lambda _path: times)
     monkeypatch.setattr(ff, "_not_read", lambda *a: ("", False))
     monkeypatch.setattr(ff, "source_packets", lambda *a: None)
-    monkeypatch.setattr(ff, "_count_video_packets", lambda _path: 120)
+    monkeypatch.setattr(ff, "made_packets", lambda _path: ff.MadePackets(120))
     monkeypatch.setattr(ff, "verify_title",
                         lambda *a: ff.FieldsVerification(ok=True, frames=100))
     v = ff.read_verification(plan, tmp_path, Path("top.mkv"), Path("x.mkv"), 0)

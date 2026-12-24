@@ -51,17 +51,18 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from array import array
+from collections import Counter
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from itertools import groupby, pairwise
+from itertools import accumulate, groupby, pairwise
 from pathlib import Path
-from statistics import median
 from typing import Any
 
 import structlog
 
-from . import storage
+from . import storage, sync
 from .decision import (
     CPU_ENCODERS,
     DEFAULT_CAPS,
@@ -279,6 +280,9 @@ CLOCK_JUMP_SECONDS = TS_JUMP_SECONDS
 # How much further a sound's clock may step back than the picture's (sound_back)
 # before the picture's times are not trusted: about a frame.
 SOUND_BACK_SECONDS = 0.05
+# A picture this many times as long after the one before it as is usual follows
+# a gap; with a film's fields repeated it is 1.5 times.
+GAP_STEPS = 1.6
 LONE_CLOCK_JUMP = ("select='not(gt(abs(t-prev_t),{jump})"
                    "*gt(abs(t-prev_selected_t),{jump}))'")
 
@@ -2027,19 +2031,70 @@ def _verify_graph(plan: Plan, vin: str, verify_dir: Path, chain: str | None,
     return chains, beside
 
 
-def _count_video_packets(path: Path) -> int | None:
-    """The packets of an output's first video stream (ffprobe -count_packets:
-    read, nothing decoded); None when it cannot be read."""
+def _listed_lines(path: Path, entries: str, what: str) -> Iterator[tuple[str, dict[str, str]]]:
+    """Each line ffprobe writes of the file at `path` for `entries`, as it
+    comes (a film's packets are too many to hold): what it is of, and its
+    values. The file is read, nothing decoded. After the last one the run,
+    `what` its name, is judged (storage.judge); subprocess.TimeoutExpired where
+    it was killed, or a line is not whole: the last, or a packet's that doesn't
+    say which stream it is of."""
+    args = ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "compact", str(path)]
+    whole = True
+    with tempfile.TemporaryFile() as stderr:
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=stderr, text=True,
+                              errors="replace", stdin=subprocess.DEVNULL) as run:
+            killer = threading.Timer(PACKETS_TIMEOUT, run.kill)
+            killer.start()
+            try:
+                for line in run.stdout or ():
+                    if not line.endswith("\n"):
+                        whole = False             # it ends in the middle of a line
+                        break
+                    kind, *pairs = line.rstrip("\n").split("|")
+                    said = dict(p.split("=", 1) for p in pairs if "=" in p)
+                    if kind == "packet" and not (said.get("stream_index", "").isdecimal()
+                                                 and "codec_type" in said):
+                        whole = False             # nor is this one, whosever packet it is
+                        continue
+                    yield kind, said
+            finally:
+                killer.cancel()
+        stderr.seek(0)
+        storage.judge(what, stderr.read(), path, failed=run.returncode != 0)
+    if run.returncode < 0 or not whole:
+        raise subprocess.TimeoutExpired(args, PACKETS_TIMEOUT)
+
+
+@dataclass(frozen=True)
+class MadePackets:
+    """An output's packets: how many its video has (`count`), when its pictures
+    are `shown`, in order, and when each packet of each sound stream is."""
+    count: int
+    shown: tuple[float, ...] = ()
+    sounds: tuple[Sequence[float], ...] = ()
+
+
+def made_packets(path: Path) -> MadePackets | None:
+    """The packets of an output's video and sound; None when they cannot be
+    listed."""
+    count, shown = 0, []
+    heard: dict[int, array] = {}
     try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
-             "-show_entries", "stream=nb_read_packets", "-of", "json", str(path)],
-            capture_output=True, text=True, timeout=PACKETS_TIMEOUT,
-            stdin=subprocess.DEVNULL)
-        storage.judge("output check", result.stderr, path, failed=result.returncode != 0)
-        return int(json.loads(result.stdout)["streams"][0]["nb_read_packets"])
-    except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError):
+        for kind, said in _listed_lines(path, "packet=codec_type,stream_index,pts_time",
+                                        "output check"):
+            if kind != "packet":
+                continue
+            at = _seconds(said.get("pts_time"))
+            if said.get("codec_type") == "video":
+                count += 1
+                if at is not None:
+                    shown.append(at)
+            elif said.get("codec_type") == "audio":
+                heard.setdefault(int(said["stream_index"]), array("f")).append(
+                    math.nan if at is None else at)
+    except (OSError, subprocess.TimeoutExpired):
         return None
+    return MadePackets(count, tuple(sorted(shown)), tuple(heard[i] for i in sorted(heard)))
 
 
 @dataclass(frozen=True)
@@ -2048,95 +2103,128 @@ class SourcePackets:
     shown, in seconds (its decoding time where any has no other; none at all
     where one has neither), and the time of the first keyframe. `start`: the
     file's own start; `early`: the packets that lie ahead of that keyframe,
-    which no decoder makes a picture of. `sound_back`: where the sound was
-    listed too, the seconds a sound stream's clock is set back further than
-    the picture's in steps ffmpeg corrects (steps_back)."""
+    which no decoder makes a picture of. `sound_back`: the seconds a sound
+    stream's clock is set back further than the picture's in steps ffmpeg
+    corrects (steps_back). `sounds`: the sound streams' own packets; `laid`:
+    the video's times on the timeline those are laid out on (sync.Sound)."""
     count: int
     times: tuple[float, ...] = ()
     keyframe: float | None = None
     start: float = 0.0
     early: int = 0
     sound_back: float = 0.0
+    sounds: tuple[sync.Sound, ...] = ()
+    laid: tuple[float, ...] = ()
 
     def pictures(self, step: float) -> list[float]:
         """When each picture is shown, in that order, `step` seconds a frame:
         of a picture coded as two fields, each a packet, the first."""
-        shown: list[float] = []
-        for at in sorted(self.times):
-            if not shown or at - shown[-1] > FIELD_STEP * step:
-                shown.append(at)
-        return shown
+        return _a_step_apart(self.times, step)
+
+
+def _a_step_apart(times: Sequence[float], step: float) -> list[float]:
+    """`times` in order, without those nearer to the one before than FIELD_STEP
+    of `step`."""
+    shown: list[float] = []
+    for at in sorted(times):
+        if not shown or at - shown[-1] > FIELD_STEP * step:
+            shown.append(at)
+    return shown
 
 
 def steps_back(times: list[float], most: float = math.inf) -> float:
     """The seconds a stream's clock, its packets' decoding times in the file's
     order, is set back in the steps ffmpeg corrects (TS_BACK_SECONDS), one of
     more than `most` left out."""
-    steps = [b - a for a, b in pairwise(times)]
-    forward = [s for s in steps if s > 0]
-    usual = median(forward) if forward else 0.0
-    return sum(usual - s for s in steps if s < -TS_BACK_SECONDS and usual - s <= most)
+    return _set_back(Counter(b - a for a, b in pairwise(times)), most)
 
 
-def source_packets(path: Path, video_index: int | None,
-                   sound: bool = False) -> SourcePackets | None:
-    """The packets of the source's video (ffprobe reads them all, nothing
-    decoded), and with `sound` what its sound's say of their clock
-    (SourcePackets.sound_back), of the same one read; None when they cannot be
-    listed."""
-    stream = str(video_index) if video_index is not None else "v:0"
-    select = [] if sound else ["-select_streams", stream]
-    entries = ("packet=" + ("stream_index,codec_type," if sound else "")
-               + "pts_time,dts_time,flags:format=start_time")
+def _set_back(steps: Counter[float], most: float) -> float:
+    """steps_back, of how often a stream's clock takes which step."""
+    forward = sorted(s for s in steps if s > 0)
+    half = sum(steps[s] for s in forward) / 2
+    usual = next((s for s, seen in zip(forward, accumulate(steps[s] for s in forward), strict=True)
+                  if seen >= half), 0.0)
+    return sum(n * (usual - s) for s, n in steps.items()
+               if s < -TS_BACK_SECONDS and usual - s <= most)
+
+
+def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
+    """The packets of the source's video and sound (ffprobe reads them all,
+    nothing decoded), of one read; None when they cannot be listed."""
+    shown: list[float | None] = []
+    decoded: list[float | None] = []
+    parts: list[int] = []                  # how often the clock was set back before each
+    clock: float | None = None             # the picture's, at this place of the file
+    last: float | None = None              # its last decoding time,
+    usual = on = 0.0                       # how long after the one before one is, and it was
+    first_key, start = None, 0.0
+    heard: dict[int, sync.Sound] = {}
+    # Of each sound, its last decoding time, and how often it went on by what.
+    before: dict[int, float] = {}
+    went: dict[int, Counter[float]] = {}
     try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "error", *select, "-show_entries", entries, "-of", "compact",
-             str(path)],
-            capture_output=True, text=True, errors="replace", timeout=PACKETS_TIMEOUT,
-            stdin=subprocess.DEVNULL)
+        for kind, said in _listed_lines(
+                path, "packet=stream_index,codec_type,pts_time,dts_time,duration_time,flags"
+                ":format=start_time", "read-through"):
+            if kind == "format":
+                start = _seconds(said.get("start_time")) or 0.0
+            if kind != "packet":
+                continue
+            index, what = int(said["stream_index"]), said.get("codec_type")
+            at, dts = _seconds(said.get("pts_time")), _seconds(said.get("dts_time"))
+            if what == "audio":
+                heard.setdefault(index, sync.Sound(ahead=parts[-1] if parts else 0)).add(
+                    at if dts is None else dts, _seconds(said.get("duration_time")) or 0.0, clock)
+                if dts is not None:
+                    if index in before:
+                        went.setdefault(index, Counter())[round(dts - before[index], 6)] += 1
+                    before[index] = dts
+            if what == "video" and video_index is None:
+                video_index = index
+            if what != "video" or index != video_index:
+                continue
+            if first_key is None and "K" in said.get("flags", ""):
+                first_key = len(shown)
+            part = parts[-1] if parts else 0
+            if dts is not None:
+                if last is not None and dts < last:
+                    back = dts < last - TS_BACK_SECONDS
+                    part += back
+                    for sound in heard.values():
+                        sound.picture_stepped(dts - last - usual, back)
+                elif last is not None and dts > last:
+                    # A gap is not, unless one as long follows it.
+                    step, on = on, dts - last
+                    if not usual or on <= max(GAP_STEPS * usual, step + sync.ROUNDING_SECONDS):
+                        usual = on
+                clock = last = dts
+            elif at is not None and last is None:
+                # When a picture is shown is out of order, and tells no step.
+                clock = at if clock is None else max(clock, at)
+            shown.append(at)
+            decoded.append(dts)
+            parts.append(part)
     except subprocess.TimeoutExpired:
-        storage.judge("read-through", None, path, failed=True)
         return None
     except OSError as e:
         storage.raise_if_storage("read-through", e, reads=path)
         return None
-    storage.judge("read-through", result.stderr, path, failed=result.returncode != 0)
-    shown: list[float | None] = []
-    decoded: list[float | None] = []
-    first_key, start = None, 0.0
-    video = None if video_index is None else str(video_index)
-    heard: dict[str, list[float]] = {}     # each sound stream's decoding times
-    for line in result.stdout.splitlines():
-        kind, *pairs = line.split("|")
-        said = dict(p.split("=", 1) for p in pairs if "=" in p)
-        if kind == "format":
-            start = _seconds(said.get("start_time")) or 0.0
-        elif kind == "packet":
-            if sound:
-                index, what = said.get("stream_index", ""), said.get("codec_type")
-                if what == "audio" and (at := _seconds(said.get("dts_time"))) is not None:
-                    heard.setdefault(index, []).append(at)
-                if what == "video" and video is None:
-                    video = index
-                if what != "video" or index != video:
-                    continue
-            if first_key is None and "K" in said.get("flags", ""):
-                first_key = len(shown)
-            shown.append(_seconds(said.get("pts_time")))
-            decoded.append(_seconds(said.get("dts_time")))
     if not shown:
         return None
     times = next((t for t in (shown, decoded) if None not in t), [])
     # A step of more than TS_JUMP_SECONDS either way is corrected back by the
     # other stream's next packet: it moves nothing.
     back = 0.0
-    if heard:
-        further = max(steps_back(t, TS_JUMP_SECONDS) for t in heard.values())
+    sounds = tuple(heard[i] for i in sorted(heard))
+    if went:
+        further = max(_set_back(steps, TS_JUMP_SECONDS) for steps in went.values())
         back = max(0.0, further - steps_back([t for t in decoded if t is not None],
                                              TS_JUMP_SECONDS))
     return SourcePackets(len(shown), tuple(times), times[first_key]
                          if times and first_key is not None else None, start, first_key or 0,
-                         back)
+                         back, sounds, tuple(p * sync.PART_SECONDS + t for p, t in
+                                             zip(parts, times, strict=False)))
 
 
 def sound_first(packets: Callable[[], SourcePackets | None],
@@ -2284,8 +2372,9 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     # or dropped one for its time (ON_THE_GRID), what that made of them.
     into = len(raw)
     if source is not None:
-        why, unjudged = _not_read(plan.source, packets or source_packets(source, video_index),
-                                  len(raw), _first_time(verify_dir / VERIFY_FILES["raw"]))
+        packets = packets or source_packets(source, video_index)
+        why, unjudged = _not_read(plan.source, packets, len(raw),
+                                  _first_time(verify_dir / VERIFY_FILES["raw"]))
         if unjudged:
             return FieldsVerification(ok=False, frames=len(raw), complete=False, why=why, **said)
         failed = failed or why
@@ -2317,18 +2406,19 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
                 return FieldsVerification(ok=False, frames=len(raw), complete=False,
                                           why=f"{len(read)} frames read of {len(raw)} ({name})",
                                           **said)
-    kept = None
+    kept = made = None
+    ratio = 1.0
     if top is None:
         out = raw
     else:
         # Whole frames go to the rungs as they are read (_verify_graph).
         out = raw if plan.says_whole else _idet_lines(verify_dir / VERIFY_FILES["out"],
                                                       ORDER_RUN_MADE)[0]
-        packets = _count_video_packets(top)
-        if packets is None or len(out) != packets:
+        made = made_packets(top)
+        if made is None or len(out) != made.count:
             return FieldsVerification(ok=False, frames=len(raw), complete=False,
-                                      why=f"{len(out)} frames read of an output of {packets}",
-                                      **said)
+                                      why=f"{len(out)} frames read of an output of "
+                                          f"{made and made.count}", **said)
         # decimate keeps four of five, whatever the source's average rate
         # says (one with gaps in it has a lower one).
         ratio = (4 / 5 if plan.made_progressive == "inverse_telecine"
@@ -2344,11 +2434,36 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     v = verify_title(plan, raw, repeated, matched, out, kept, full, black, mafd, strips or (), own,
                      side, rolled)
     if not failed:
+        if v.ok and packets is not None and packets.sounds:
+            # The pictures bear the word out; the sound must lie to them as it did.
+            why = _sound_apart(plan.source, packets, len(raw), made, ratio)
+            if why is not None:
+                return replace(v, ok=False, why=why, remake=False)
         return v
     if v.ok:
         # What was read bears the word out: nothing to make again for it.
         v = replace(v, ok=False, why=f"not read whole: {failed}", remake=False)
     return replace(v, undecoded=True)
+
+
+def _sound_apart(src: SourceInfo, packets: SourcePackets, read: int, made: MadePackets | None,
+                 ratio: float) -> str | None:
+    """Why the sound of a title whose `read` frames were all read does not lie
+    to its picture as in the source (sync.apart), None where it does. `made`:
+    the top rung's packets, None for a copy; `ratio`: its frames to one of the
+    source's."""
+    pictures = sorted(packets.laid)
+    if src.codec == "h264" and read < len(pictures):
+        pictures = _a_step_apart(pictures, 1 / src.fps)
+    # What was not read is an open GOP's leading pictures.
+    pictures = pictures[max(0, len(pictures) - read):]
+    try:
+        return sync.apart(packets.sounds, packets.start, closes=src.clock_jumps,
+                          made=made and made.sounds, pictures=pictures,
+                          shown=made.shown if made else (), rate=1 / ratio, frame=1 / src.fps)
+    except Exception as e:                        # what can't be judged is no proof, and no failure
+        log.exception("transcoder.fields.sound_unjudged")
+        return f"whether sound and picture lie together could not be judged: {e!r}"
 
 
 def _frames_printed(path: Path) -> Iterator[dict[str, str]]:

@@ -812,8 +812,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     listed = None
     if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
             and not plan.by_count):
-        listed = cache(partial(source_packets, Path(item.path), probe.get("video_index"),
-                               sound=True))
+        listed = cache(partial(source_packets, Path(item.path), probe.get("video_index")))
         check = sound_first(listed, check)
     judged = {"source": Path(item.path), "check": check}
     try:

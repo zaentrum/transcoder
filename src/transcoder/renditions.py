@@ -117,7 +117,8 @@ them):
     after fieldmatch. The strips over the picture's height are read too, and
     have no count here.
   * `verified`: what the read-through of the whole title found, null where
-    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands;
+    none ran (READ_THROUGH off, too). `ok`: whether `sampleDone` stands and
+    every sound track lies to the picture as in the source (sync.apart);
     `why`: the reason it does not; `sampleDone`, `sampleFound`: `done` and
     `found` as the sample alone said them ("mixed" for fields it left as they
     are, "progressive" for whole frames, which `found` says only of a title
