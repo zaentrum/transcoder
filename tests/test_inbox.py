@@ -10,6 +10,7 @@ encodes into a v2 inbox are in test_encode_real.py.
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from transcoder import extras, worker
-from transcoder.ffmpeg import EncodeSettings
+from transcoder.ffmpeg import EncodeSettings, RungResult
 from transcoder.katalog import KatalogClient, LibraryRecord
 from transcoder.worker import InboxError, handoff_inbox
 
@@ -309,3 +310,31 @@ def test_a_finished_extra_passes_the_chain_on_whatever_its_library_block(
     assert inboxes == []
     assert catalog.writes == []
     assert producer.produced == [(EXTRA_TOPIC, EXTRA)]
+
+
+def test_a_move_that_fails_leaves_no_contract_whatever_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made = tmp_path / "first"
+    made.mkdir()
+    results = [RungResult(rung=None, path=made / name, size_bytes=1, width=2, height=2)
+               for name in ("prepared.mkv", "v1.mkv")]
+    for r in results:
+        r.path.write_bytes(b"new")
+    replace, unlink = Path.replace, Path.unlink
+
+    def busy_replace(self: Path, target: Path) -> Path:
+        if self == made / "prepared.mkv":
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return replace(self, target)
+
+    def busy_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == tmp_path / "v1.mkv":
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "replace", busy_replace)
+    monkeypatch.setattr(Path, "unlink", busy_unlink)
+    with pytest.raises(OSError, match="busy"):
+        worker._placed(results, tmp_path, lambda _placed: {"version": 1})
+    assert not (tmp_path / "renditions.json").exists()

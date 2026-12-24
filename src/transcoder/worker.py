@@ -205,7 +205,7 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
                 error=str(e),
             )
             if child.name == TOP_FILE:
-                break
+                return
     if inbox.name not in (FIRST_DIR, AGAIN_DIR):
         for folder in (FIRST_DIR, AGAIN_DIR):
             _drop_inbox(inbox / folder, item_id)
