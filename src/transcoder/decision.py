@@ -1944,8 +1944,10 @@ class Plan:
     verification: FieldsVerification | None = None
     # Whether it is read through at all (READ_THROUGH).
     read_through: bool = True
-    # Why the proof of this encode is not ok, whatever a read-through says and
-    # where none ran: it was made without any sound (worker._encode).
+    # The source's sound streams, by index, that the encode's top rung does not
+    # carry (worker._encode), and why its proof is not ok whatever a
+    # read-through says and where none ran: it was made without any sound.
+    sound_left_out: tuple[int, ...] = ()
     unproven: str = ""
 
     @property

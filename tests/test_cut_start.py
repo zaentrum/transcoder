@@ -179,6 +179,7 @@ def _starts_together(inbox: Path, *, sounds: int, shown: float) -> None:
         assert abs(heard[0] - first) < PICTURE, (n, heard[:3], first)
         assert _loud_seconds(top, n) < PICTURE, (n, _loud_seconds(top, n))
     contract = json.loads((inbox / "renditions.json").read_text())
+    assert "soundLeftOut" not in contract, contract["soundLeftOut"]
     assert contract["source"]["durationMs"] / 1000 == pytest.approx(shown, abs=2 * PICTURE)
     for rung in contract["video"]:
         assert rung["videoStart"] < PICTURE, rung
@@ -417,6 +418,7 @@ def test_a_sound_track_that_ended_before_the_cut_is_left_out(tmp_path: Path) -> 
     contract = json.loads((inbox / "renditions.json").read_text())
     proof = contract["scan"]["verified"]
     assert proof["ok"] is True, proof
+    assert contract["soundLeftOut"] == [1]
     [said] = [e for e in logs if e["event"] == "transcoder.item.sound_left_out"]
     assert said["streams"] == [1] and said["sound_left"] is True
 
@@ -447,6 +449,7 @@ def test_a_title_whose_sound_all_ended_before_the_cut_is_made_without_and_not_pr
     shown = SECONDS - at
     assert len(_picture(top)) == pytest.approx(shown * FPS, abs=1)
     contract = json.loads((inbox / "renditions.json").read_text())
+    assert contract["soundLeftOut"] == list(over)
     scan = contract["scan"]
     proof = scan["verified"]
     assert proof["ok"] is False, proof

@@ -335,7 +335,8 @@ Per item, in its [inbox](#inbox):
   ended before the cut, inside the group of pictures the cut falls into, it
   can read as shown from the start, and that one is carried.
   A sound track with nothing at or after the start (it ended before the cut)
-  is not carried, and the log says which (`transcoder.item.sound_left_out`).
+  is not carried; the log says which (`transcoder.item.sound_left_out`), and so
+  does `renditions.json` (`soundLeftOut`, their stream indexes in the source).
   Where that leaves no track, the picture is made without sound, as a player
   shows such a file, and `scan.verified` is not ok and says `sound ended before
   the start; left out`, so the original is kept.

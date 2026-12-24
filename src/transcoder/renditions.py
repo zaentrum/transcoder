@@ -34,6 +34,10 @@ the title's source asset. Its `sizeBytes` and `qh1` are the packager's
 alone: they name the file the run read, as it was before the run
 (sourcefile.py), and it refuses the handoff for any other.
 
+`soundLeftOut`, only where there are any: the source's sound streams, by
+ffprobe's stream index, that `prepared.mkv` does not carry because they ended
+before the start of a cut file.
+
 `timestampOffset` is the shift (seconds) ffmpeg applied to every source
 timestamp before encoding (minus the source's earliest timestamp — e.g.
 +0.021 for an AAC-primed source whose audio starts at -0.021 s). Every
@@ -347,6 +351,7 @@ def build_contract(
         },
         "video": video,
         "scan": scan_record(plan),
+        **({"soundLeftOut": list(plan.sound_left_out)} if plan.sound_left_out else {}),
     }
 
 

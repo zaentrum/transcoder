@@ -808,7 +808,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     if over:
         log.warning("transcoder.item.sound_left_out", item_id=item.id, streams=list(over),
                     why="ends before the start", sound_left=not no_sound)
-    plan = replace(plan, unproven=NO_SOUND if no_sound else "")
+    plan = replace(plan, sound_left_out=over, unproven=NO_SOUND if no_sound else "")
     listed = None
     if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
             and not plan.by_count):
