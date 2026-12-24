@@ -524,6 +524,18 @@ def test_a_reader_that_gives_no_positions_says_nothing_of_the_end(
     assert lengths._read_to(source) is None
 
 
+def test_a_whole_output_whose_reader_kept_its_place_is_not_held_to_the_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * (4 * MB))
+    monkeypatch.setattr(lengths, "_made_end", lambda *_a: 20.0)
+    monkeypatch.setattr(lengths, "_read_to", lambda *_a: MB)
+    probe = {"container": "matroska,webm", "duration_ms": 20_000, "video": {}}
+    out = SimpleNamespace(partial=tmp_path / "v0.partial", rung=SimpleNamespace(id="v0"))
+    assert lengths.check_of(source, probe)([out], "") is None
+
+
 def test_the_source_is_listed_once_for_its_end_however_many_outputs_are_short(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

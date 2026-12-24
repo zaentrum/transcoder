@@ -931,6 +931,29 @@ def test_one_place_is_given_up_only_when_all_else_works(
                            f"{source} at byte 2000); check the disk or replace the file")
 
 
+def test_the_ten_minutes_start_again_at_another_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 4096)
+    at, now = [2000], [0.0]
+    _one_bad_place(monkeypatch, at)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    error = storage.StorageFailed("encode: …", reads=source)
+    error.inbox = tmp_path
+    waits, place = worker.StorageWaits(), (0, 0, b"")
+    waits.for_good(place, error)
+    # 900 s of few looks at one place, then twenty looks in 200 s at another.
+    for _ in range(10):
+        now[0] += 90
+        waits.still(place)
+    at[0] = 3000
+    for _ in range(worker.STUCK_LOOKS):
+        now[0] += 10
+        why = waits.still(place)
+    assert waits.unreadable(place, why) is None
+
+
 def test_a_write_that_does_not_come_back_is_no_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
