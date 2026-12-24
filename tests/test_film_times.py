@@ -417,6 +417,31 @@ def test_of_the_sound_streams_the_one_set_back_furthest_counts(
     assert listed is not None and listed.sound_back == pytest.approx(3.0, abs=0.001)
 
 
+def test_a_sound_of_many_packets_a_second_is_set_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    # By 0.105 s, of which only 0.09 s lies between the packets sync keeps.
+    sound = [round(n / 1200 - (0.105 if n >= 12_013 else 0), 6) for n in range(24_000)]
+    _lines(monkeypatch, _clock(), sound)
+    listed = ff.source_packets(Path("x"), 0)
+    assert listed is not None and listed.sound_back == pytest.approx(0.105, abs=0.001)
+
+
+@pytest.mark.parametrize("gap", [0.0, 0.5, 10.0])
+def test_a_picture_set_back_behind_a_gap_is_set_back_no_further(
+        monkeypatch: pytest.MonkeyPatch, gap: float) -> None:
+    times = [n * 0.04 + (gap if n >= 100 else 0) for n in range(500)]
+    times[101:] = [t - 0.081 for t in times[101:]]
+    sound = [n * 0.04 for n in range(100)]
+    rows = [("video", 0, t) for t in times[:100]] + [("audio", 1, t) for t in sound]
+    rows += [("video", 0, t) for t in times[100:]] + [("audio", 1, 4.0)]
+    monkeypatch.setattr(ff, "_listed_lines", lambda *_a: iter([
+        ("packet", {"codec_type": kind, "stream_index": str(n), "pts_time": str(round(t, 6)),
+                    "dts_time": str(round(t, 6)), "duration_time": "0.04", "flags": "K__"})
+        for kind, n, t in rows]))
+    listed = ff.source_packets(Path("x"), 0)
+    assert listed is not None
+    assert [round(s.by, 3) for s in listed.sounds[0].steps] == [0.081]
+
+
 def test_first_pictures_without_a_decoding_time_are_no_step(
         monkeypatch: pytest.MonkeyPatch) -> None:
     # B pictures in Matroska: shown at 0.04, 0.2 and 0.12 s, and only the third

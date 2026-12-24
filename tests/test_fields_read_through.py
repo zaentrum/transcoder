@@ -362,6 +362,22 @@ def test_a_listing_cut_off_in_a_line_is_none(tmp_path: Path, monkeypatch: pytest
     assert ff.made_packets(tmp_path / "x.ts") is None
 
 
+@pytest.mark.parametrize("damaged", [
+    "packet|codec_type=audio|pts_time=0.04", "packet|codec_type=audio|stream_index=N/A",
+    "packet|codec_type=audio|stream_index=", "packet|stream_index=1|pts_time=0.04", "packet",
+    "packet|codec_type=audio|stream_in"])
+def test_a_listing_with_a_damaged_line_is_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               damaged: str) -> None:
+    line = "packet|codec_type=video|stream_index=0|pts_time=0.00|dts_time=0.00|flags=K__"
+    (tmp_path / "ffprobe").write_text(
+        f"#!/bin/sh\necho '{line}'\necho '{damaged}'\necho '{line}'\n")
+    (tmp_path / "ffprobe").chmod(0o755)
+    (tmp_path / "x.ts").write_bytes(b"\0")
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert ff.source_packets(tmp_path / "x.ts", 0) is None
+    assert ff.made_packets(tmp_path / "x.ts") is None
+
+
 @pytest.mark.parametrize("said", [
     "[matroska,webm @ 0x1] File ended prematurely at pos. 100 (0x64)",
     "[mov,mp4 @ 0x1] stream 0, offset 0x30: partial file",

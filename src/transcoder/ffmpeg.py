@@ -52,12 +52,12 @@ import tempfile
 import threading
 import time
 from array import array
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from itertools import groupby, pairwise
+from itertools import accumulate, groupby, pairwise
 from pathlib import Path
-from statistics import median
 from typing import Any
 
 import structlog
@@ -280,6 +280,9 @@ CLOCK_JUMP_SECONDS = TS_JUMP_SECONDS
 # How much further a sound's clock may step back than the picture's (sound_back)
 # before the picture's times are not trusted: about a frame.
 SOUND_BACK_SECONDS = 0.05
+# A picture this many times as long after the one before it as is usual follows
+# a gap; with a film's fields repeated it is 1.5 times.
+GAP_STEPS = 1.6
 LONE_CLOCK_JUMP = ("select='not(gt(abs(t-prev_t),{jump})"
                    "*gt(abs(t-prev_selected_t),{jump}))'")
 
@@ -2033,7 +2036,8 @@ def _listed_lines(path: Path, entries: str, what: str) -> Iterator[tuple[str, di
     comes (a film's packets are too many to hold): what it is of, and its
     values. The file is read, nothing decoded. After the last one the run,
     `what` its name, is judged (storage.judge); subprocess.TimeoutExpired where
-    it was killed, or its last line is not whole."""
+    it was killed, or a line is not whole: the last, or a packet's that doesn't
+    say which stream it is of."""
     args = ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "compact", str(path)]
     whole = True
     with tempfile.TemporaryFile() as stderr:
@@ -2047,7 +2051,12 @@ def _listed_lines(path: Path, entries: str, what: str) -> Iterator[tuple[str, di
                         whole = False             # it ends in the middle of a line
                         break
                     kind, *pairs = line.rstrip("\n").split("|")
-                    yield kind, dict(p.split("=", 1) for p in pairs if "=" in p)
+                    said = dict(p.split("=", 1) for p in pairs if "=" in p)
+                    if kind == "packet" and not (said.get("stream_index", "").isdecimal()
+                                                 and "codec_type" in said):
+                        whole = False             # nor is this one, whosever packet it is
+                        continue
+                    yield kind, said
             finally:
                 killer.cancel()
         stderr.seek(0)
@@ -2127,10 +2136,17 @@ def steps_back(times: list[float], most: float = math.inf) -> float:
     """The seconds a stream's clock, its packets' decoding times in the file's
     order, is set back in the steps ffmpeg corrects (TS_BACK_SECONDS), one of
     more than `most` left out."""
-    steps = [b - a for a, b in pairwise(times)]
-    forward = [s for s in steps if s > 0]
-    usual = median(forward) if forward else 0.0
-    return sum(usual - s for s in steps if s < -TS_BACK_SECONDS and usual - s <= most)
+    return _set_back(Counter(b - a for a, b in pairwise(times)), most)
+
+
+def _set_back(steps: Counter[float], most: float) -> float:
+    """steps_back, of how often a stream's clock takes which step."""
+    forward = sorted(s for s in steps if s > 0)
+    half = sum(steps[s] for s in forward) / 2
+    usual = next((s for s, seen in zip(forward, accumulate(steps[s] for s in forward), strict=True)
+                  if seen >= half), 0.0)
+    return sum(n * (usual - s) for s, n in steps.items()
+               if s < -TS_BACK_SECONDS and usual - s <= most)
 
 
 def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
@@ -2141,9 +2157,12 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
     parts: list[int] = []                  # how often the clock was set back before each
     clock: float | None = None             # the picture's, at this place of the file
     last: float | None = None              # its last decoding time,
-    usual = 0.0                            # and how long after the one before it was
+    usual = on = 0.0                       # how long after the one before one is, and it was
     first_key, start = None, 0.0
     heard: dict[int, sync.Sound] = {}
+    # Of each sound, its last decoding time, and how often it went on by what.
+    before: dict[int, float] = {}
+    went: dict[int, Counter[float]] = {}
     try:
         for kind, said in _listed_lines(
                 path, "packet=stream_index,codec_type,pts_time,dts_time,duration_time,flags"
@@ -2157,6 +2176,10 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
             if what == "audio":
                 heard.setdefault(index, sync.Sound()).add(
                     at if dts is None else dts, _seconds(said.get("duration_time")) or 0.0, clock)
+                if dts is not None:
+                    if index in before:
+                        went.setdefault(index, Counter())[round(dts - before[index], 6)] += 1
+                    before[index] = dts
             if what == "video" and video_index is None:
                 video_index = index
             if what != "video" or index != video_index:
@@ -2171,7 +2194,10 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
                     for sound in heard.values():
                         sound.picture_stepped(dts - last - usual, back)
                 elif last is not None and dts > last:
-                    usual = dts - last
+                    # A gap is not, unless one as long follows it.
+                    step, on = on, dts - last
+                    if not usual or on <= max(GAP_STEPS * usual, step + sync.ROUNDING_SECONDS):
+                        usual = on
                 clock = last = dts
             elif at is not None and last is None:
                 # When a picture is shown is out of order, and tells no step.
@@ -2191,9 +2217,8 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
     # other stream's next packet: it moves nothing.
     back = 0.0
     sounds = tuple(heard[i] for i in sorted(heard))
-    if sounds:
-        further = max(steps_back([sync.clock_time(t) for t in s.at], TS_JUMP_SECONDS)
-                      for s in sounds)
+    if went:
+        further = max(_set_back(steps, TS_JUMP_SECONDS) for steps in went.values())
         back = max(0.0, further - steps_back([t for t in decoded if t is not None],
                                              TS_JUMP_SECONDS))
     return SourcePackets(len(shown), tuple(times), times[first_key]
