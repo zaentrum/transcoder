@@ -203,7 +203,7 @@ UNTOLD = "can't be told whether sound is missing there or lies apart"
 @pytest.mark.parametrize(("seconds", "lead", "lost"), [
     (60, _swing(0.2), [(30, 0.3)]), (60, _swing(0.2, 2), [(41, 0.4)]),
     (600, _swing(0.2), [(31 + 57 * n, 0.3) for n in range(10)]),
-    (60, _swing(0.05), [(31 + 0.5 * n, 0.3) for n in range(3)]),
+    (60, _swing(0.05), [*((31 + 0.5 * n, 0.3) for n in range(3)), (45, 0.06)]),
     (60, _swing(0), [(1.5, 0.3)]), (60, _swing(0), [(58, 0.3)]),
     # Each too short to be told, and all of them not.
     (60, _swing(0), [(20 + 4 * n, 0.06) for n in range(3)]),
@@ -240,6 +240,18 @@ def test_a_few_packets_missing_here_and_there_keep_the_proof(
                          group=1)) is not None
     back = [(at + seconds / 20, -0.1) for at in places[::3]]
     assert _copied(_file(monkeypatch, seconds, lead, steps=back, lost=lost, group=1)) is not None
+
+
+@pytest.mark.parametrize(("steps", "lost"), [
+    # On by 0.17 s in all, with a loss between that has the first one asked.
+    ([(10, 0.09), (30, 0.08)], [(20, 0.064)]),
+    # Back by 0.18 s, and as much sound missing: the sound's clock ends where it was.
+    ([(20, -0.09), (40, -0.09)], [(10, 0.064), (30, 0.064), (50, 0.064)])],
+    ids=["what was let go counts on", "on and back"])
+def test_short_losses_hide_no_steps(monkeypatch: pytest.MonkeyPatch, steps: list,
+                                    lost: list) -> None:
+    why = _copied(_file(monkeypatch, 60, _swing(0), steps=steps, lost=lost, group=1))
+    assert why is not None and UNTOLD in why, why
 
 
 def test_sound_missing_ahead_of_the_first_picture_in_the_file(
@@ -382,6 +394,10 @@ def test_a_recording_joined_has_a_lead_of_its_own(monkeypatch: pytest.MonkeyPatc
     # Its sound may end 0.1 s after its picture.
     over = {"steps": [(40, -20 + by)], "picture": [(40, -20)]}
     assert _copied(_file(monkeypatch, 60, lambda t: 0.6 if t < 40 else 1.2, **over)) is None
+    # Nor does a lead that is longer by as much say that nothing moved there.
+    over = {"steps": [(20, -19.92), (40, -19.92)], "picture": [(20, -20), (40, -20)]}
+    why = _copied(_file(monkeypatch, 60, lambda t: 0.6 + 0.08 * (t // 20), **over))
+    assert why is not None and UNTOLD in why, why
 
 
 @pytest.mark.parametrize(("back", "lost"), [(0.5, 0.4), (0.5, 0.7), (8, 8.5), (8, 1), (8, 8)])
