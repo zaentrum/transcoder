@@ -86,11 +86,11 @@ def _listings(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 # --------------------------------------------------------------- made clips
 def _clip(path: Path, *, codec: tuple[str, ...] = ("-c:v", "mpeg2video", "-q:v", "4"),
           video: int = SECONDS, audio: int = SECONDS, late: float = 0,
-          vf: str = "null", more: tuple[str, ...] = ()) -> Path:
+          vf: str = "null", more: tuple[str, ...] = (), shows: str | None = None) -> Path:
     args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
     if late:
         args += ["-itsoffset", str(late)]
-    args += ["-f", "lavfi", "-i", picture(320, 180, "25", video), "-f", "lavfi", "-i",
+    args += ["-f", "lavfi", "-i", shows or picture(320, 180, "25", video), "-f", "lavfi", "-i",
              f"sine=frequency=440:sample_rate=48000:duration={audio}", "-map", "0:v", "-map",
              "1:a", "-vf", vf, *codec, "-c:a", "ac3", *more, str(path)]
     subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
@@ -222,8 +222,11 @@ def test_a_file_cut_short_fails_with_its_reason(
 # ------------------------------------------------------ language-tagged lengths
 def _tagged(path: Path, claim: int = SECONDS) -> Path:
     """A clip whose picture says its length in a DURATION-eng tag as well, as
-    older Matroska muxers wrote it; ffmpeg copies it onto what it makes."""
-    return _clip(path, more=("-metadata:s:v:0", f"DURATION-eng=00:00:{claim:02d}.000000000"))
+    older Matroska muxers wrote it. Its pictures are no case for a read-through,
+    so it is encoded without a filter graph, and ffmpeg copies the tag onto what
+    it makes."""
+    return _clip(path, shows=f"testsrc2=s=320x180:r=25:d={SECONDS}",
+                 more=("-metadata:s:v:0", f"DURATION-eng=00:00:{claim:02d}.000000000"))
 
 
 @needs_ffmpeg
@@ -461,6 +464,26 @@ def test_what_a_file_holds_after_its_last_packet(
     why = _reader_at(monkeypatch, tmp_path, size=size, last=f"size=100|pos={end - 100}",
                      container=container)
     assert (why is not None) is damaged
+
+
+@pytest.mark.parametrize("down", [False, True], ids=["reads", "a read fails"])
+def test_a_read_that_came_out_whole_and_lost_its_place_is_asked_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, down: bool,
+) -> None:
+    source = tmp_path / "clip.ts"
+    source.write_bytes(b"\0" * (4 * MB))
+    monkeypatch.setattr(lengths, "_read_to", lambda _path: MB)
+    if down:
+        _down(monkeypatch)
+    reached = lengths.read_of(source, {"container": "mpegts", "duration_ms": 6_000}, 25.0)
+    said = "[mpegts @ 0x1] max resync size reached, could not find sync byte"
+    assert reached(_pictures(6), "") is None
+    # A listing that a failed read cut short would look the same.
+    if down:
+        with pytest.raises(storage.StorageFailed):
+            reached(_pictures(6), said)
+    else:
+        assert "nothing of its last 75 % can be read" in reached(_pictures(6), said)
 
 
 def test_a_reader_that_gives_no_positions_says_nothing_of_the_end(
