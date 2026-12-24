@@ -44,6 +44,7 @@ from typing import Protocol
 
 import structlog
 
+from . import storage
 from .decision import (
     INTERLACED_FIELD_ORDERS,
     Fields,
@@ -86,8 +87,10 @@ from .katalog import (
     Unavailable,
     Unrecorded,
 )
+from .lengths import check_of, read_of
 from .renditions import RENDITIONS_FILE, build_contract, write_contract
 from .sourcefile import read_source_file
+from .storage import StorageFailed
 
 log = structlog.get_logger(__name__)
 
@@ -318,7 +321,25 @@ def _process_one(
     Heartbeats the transcode step at start (in_progress) and end (the
     appropriate terminal status: done | not_applicable | failed). The
     step rows are the state the Activity monitor reads — kept unchanged
-    from the claim-poller version."""
+    from the claim-poller version.
+
+    Raises storage.StorageFailed, the step left in progress, where the
+    storage failed a read or a write of the run: nothing the run made is
+    kept, and its message waits (StorageWaits)."""
+    try:
+        return _run_one(item, client, inbox, settings)
+    except OSError as e:
+        storage.raise_if_storage("transcode", e, reads=Path(item.path), writes=inbox)
+        raise
+
+
+def _run_one(
+    item: ClaimedItem | ClaimedExtra,
+    client: StepWriter,
+    inbox: Path,
+    settings: EncodeSettings,
+) -> bool:
+    """_process_one."""
     log.info(
         "transcoder.item.start",
         item_id=item.id,
@@ -329,6 +350,11 @@ def _process_one(
     )
 
     if not os.path.exists(item.path):
+        # A storage that fails the question has not said the file is gone.
+        try:
+            os.stat(item.path)
+        except OSError as e:
+            storage.raise_if_storage("source file", e, reads=Path(item.path))
         # Source file vanished between scan and encode. Don't keep
         # retrying — flag it so an operator can re-scan the library.
         # The chain stops here (no next event).
@@ -344,6 +370,7 @@ def _process_one(
         # The file as it is before anything reads it: the handoff names it.
         source_file = read_source_file(Path(item.path))
     except OSError as e:
+        storage.raise_if_storage("source file", e, reads=Path(item.path))
         log.exception("transcoder.source.unreadable", item_id=item.id, error=str(e)[:300])
         client.upsert_step(item.id, "failed", error=f"source file: {e}"[:500])
         return False
@@ -466,8 +493,19 @@ def _process_one(
             # Whole frames marked as fields: the copy (the source as it is)
             # is read through first, every frame of it, and made as an
             # encode where it holds fields.
-            plan = _copy_read_through(item, plan, probe)
-            plan, made = _made_again(item, inbox, plan, settings, probe, contract)
+            try:
+                plan = _copy_read_through(item, plan, probe)
+                plan, made = _made_again(item, inbox, plan, settings, probe, contract)
+            except StorageFailed:
+                _drop_inbox(inbox, item.id)
+                raise
+            except (TranscodeError, OSError) as e:
+                _drop_inbox(inbox, item.id)
+                storage.raise_if_storage("read-through", e, reads=Path(item.path), writes=inbox)
+                log.exception("transcoder.read_through.failed", item_id=item.id,
+                              error=str(e)[:300])
+                client.upsert_step(item.id, "failed", error=str(e)[:500])
+                return False
     if plan.all_copy:
         try:
             _remove_old_top(inbox)
@@ -481,6 +519,7 @@ def _process_one(
                 write_contract(inbox, contract(plan, []))
         except (TranscodeError, OSError) as e:
             _drop_inbox(inbox, item.id)
+            storage.raise_if_storage("handoff", e, reads=Path(item.path), writes=inbox)
             log.exception("transcoder.handoff.failed", item_id=item.id, error=str(e)[:300])
             client.upsert_step(item.id, "failed", error=f"handoff: {e}"[:500])
             return False
@@ -516,11 +555,15 @@ def _process_one(
             if made is None:
                 made = _placed(first, inbox, partial(contract, plan)), because
         results, cpu_because = made
+    except StorageFailed:
+        _drop_inbox(inbox, item.id)
+        raise
     except (TranscodeError, OSError) as e:
         # Drop the inbox dir entirely so the packager doesn't get half a
         # handoff. run_encode already nukes the .partials, but finished
         # rungs and the directory itself might still exist.
         _drop_inbox(inbox, item.id)
+        storage.raise_if_storage("encode", e, reads=Path(item.path), writes=inbox)
         log.exception("transcoder.encode.failed", item_id=item.id, error=str(e)[:300])
         client.upsert_step(item.id, "failed", error=str(e)[:500])
         return False
@@ -643,6 +686,8 @@ def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
         return remade, (_placed(results, inbox, partial(contract, remade)), cpu_because)
     except (TranscodeError, OSError) as e:
         _drop_inbox(again, item.id)
+        # A storage that failed it is no word on the title: nothing stands.
+        storage.raise_if_storage("made again", e, reads=Path(item.path), writes=inbox)
         log.exception("transcoder.encode.again_failed", item_id=item.id, error=str(e)[:300],
                       then="the first package stands")
         v = plan.verification
@@ -707,7 +752,8 @@ def _copy_read_through(item: ClaimedItem | ClaimedExtra, plan: Plan, probe: dict
         return _not_read_through(plan)
     try:
         plan = replace(plan, verification=verify_copy(
-            Path(item.path), probe.get("video_index"), verify_dir, plan))
+            Path(item.path), probe.get("video_index"), verify_dir, plan,
+            read_of(Path(item.path), probe, plan.source.fps)))
     finally:
         shutil.rmtree(verify_dir, ignore_errors=True)
     _log_verification(item.id, plan)
@@ -730,6 +776,9 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
         # left crop, which libavutil leaves on a hardware frame).
         cpu_because = cuda_frame_blocker(Path(item.path), plan, probe.get("video_index"))
     verify_dir = _verify_dir(item.id) if verify else None
+    # What run_encode judges a finished run by: the file it read, and whether
+    # what it made is as long as it.
+    judged = {"source": Path(item.path), "check": check_of(Path(item.path), probe)}
     try:
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
         args, outputs = build_encode_command(Path(item.path), inbox, plan, settings,
@@ -741,9 +790,9 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
                                                 video_index=video_index, decoder="cuda",
                                                 verify_dir=verify_dir)
             results, _elapsed = run_encode(cuda_args, outputs, log_label=item.id,
-                                           cpu_fallback=args)
+                                           cpu_fallback=args, **judged)
         else:
-            results, _elapsed = run_encode(args, outputs, log_label=item.id)
+            results, _elapsed = run_encode(args, outputs, log_label=item.id, **judged)
         if verify_dir is not None:
             # The whole title, as the encode read it and made it: the
             # sample's word stands only where it bears it out.
@@ -801,6 +850,51 @@ def waited_out(errored: dict[tuple[int, int, bytes], float],
     return False
 
 
+# How often in a row a run is made again that met a storage error when the file
+# read whole at once after it, before its title fails.
+STORAGE_MOMENT_RUNS = 4
+
+
+def waiting_details(why: str) -> str:
+    """The step details of a title that waits for the storage."""
+    return f"waiting=storage why={why}"[:500]
+
+
+class StorageWaits:
+    """The messages of a loop that wait for the storage, by their place."""
+
+    def __init__(self) -> None:
+        self._failed: dict[tuple[int, int, bytes], StorageFailed] = {}
+        self._moments: dict[tuple[int, int, bytes], int] = {}
+
+    def for_good(self, place: tuple[int, int, bytes], error: StorageFailed) -> str | None:
+        """Note that the run of the message at `place` met `error`. None where
+        it waits, which it does however often the storage fails it; why its
+        title fails, after STORAGE_MOMENT_RUNS runs in a row that failed while
+        the file could be read whole right after: such a file fails for a
+        reason of its own."""
+        self._failed[place] = error
+        if not error.moment:
+            self._moments.pop(place, None)
+            return None
+        self._moments[place] = self._moments.get(place, 0) + 1
+        if self._moments[place] < STORAGE_MOMENT_RUNS:
+            return None
+        self.done(place)
+        return (f"{error.reason}; {STORAGE_MOMENT_RUNS} runs ended so, the file is damaged "
+                f"or ends early: replace it")[-500:]
+
+    def still(self, place: tuple[int, int, bytes]) -> str | None:
+        """Why the message at `place` is not run yet: what its run met is still
+        so."""
+        failed = self._failed.get(place)
+        return failed.still() if failed is not None else None
+
+    def done(self, place: tuple[int, int, bytes]) -> None:
+        self._failed.pop(place, None)
+        self._moments.pop(place, None)
+
+
 def run_worker(
     client: KatalogClient,
     packages_root: Path,
@@ -825,6 +919,10 @@ def run_worker(
          What became of a title (done, not_applicable, failed) is sent
          until the catalog takes it (katalog.Unrecorded), and the message
          stays uncommitted until then; nothing else is redone for it.
+         A storage that fails a read or a write of the run
+         (storage.StorageFailed) is waited for the same way, the step in
+         progress: nothing of that run is kept, and the title is run again
+         once the storage gives the file (StorageWaits).
       3. Non-video type -> log + commit + skip (no event).
       4. Idempotency guard: if transcode is already finished (`done`,
          `not_applicable` or `skipped`), skip the encode but STILL
@@ -852,6 +950,8 @@ def run_worker(
     owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
     # And how long a message has been waited on for a catalog's 500.
     errored: dict[tuple[int, int, bytes], float] = {}
+    # And the messages that wait for the storage.
+    waits = StorageWaits()
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -878,6 +978,14 @@ def run_worker(
             envelope = parse_envelope(raw)
             upstream_type = envelope.get("type") or None
             place = (msg.partition(), msg.offset(), raw)
+
+            if place not in owed and (still := waits.still(place)) is not None:
+                # The storage has not given the file yet: no run is made.
+                log.warning("transcoder.storage.waiting", item_id=item_id, reason=still)
+                client.upsert_step(item_id, "in_progress", details=waiting_details(still))
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
 
             try:
                 try:
@@ -924,6 +1032,18 @@ def run_worker(
                 owed[place] = e.again
                 rewind(consumer, msg)
                 continue
+            except StorageFailed as e:
+                why = waits.for_good(place, e)
+                if why is not None:
+                    log.error("transcoder.storage.given_up", item_id=item_id, reason=why)
+                    owed[place] = partial(client.upsert_step, item_id, "failed", error=why)
+                    rewind(consumer, msg)
+                    continue
+                log.error("transcoder.storage.waiting", item_id=item_id, reason=e.reason)
+                client.upsert_step(item_id, "in_progress", details=waiting_details(e.reason))
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
             except Unavailable as e:
                 log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)
                 rewind(consumer, msg)
@@ -943,6 +1063,7 @@ def run_worker(
             # step row is the durable record for operator triage.
             owed.pop(place, None)
             errored.pop(place, None)
+            waits.done(place)
             consumer.commit(message=msg)
     finally:
         # flush any buffered produce before we tear the consumer down.

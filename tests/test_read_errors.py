@@ -1,0 +1,356 @@
+"""A storage that fails a read, and a file that ends before its end (README
+"A source the storage fails").
+
+A failed read is made up here: ffmpeg is given only the first seconds of the
+clip (`-t` before `-i`), which ends it with exit code 0, and says what it says
+of a failed read, or nothing; the transcoder's own reads fail where a test says
+the storage is still down. A file that ends early is a made clip cut short.
+
+The tests that run the worker over a clip need ffmpeg 7 with libx264 and
+libx265, and are skipped without."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_fields_real import _ffmpeg_major, _has, picture
+
+from transcoder import ffmpeg as ff
+from transcoder import lengths, storage, worker
+from transcoder.decision import CPU_ENCODERS, RungPlan, parse_ladder
+from transcoder.ffmpeg import EncodeSettings, ffprobe
+from transcoder.katalog import ClaimedItem
+from transcoder.sourcefile import read_source_file
+
+needs_ffmpeg = pytest.mark.skipif(
+    _ffmpeg_major() < 7 or not all(_has("encoders", e) for e in ("libx264", "libx265", "aac")),
+    reason="needs ffmpeg >= 7 with libx264 and libx265")
+
+EIO = os.strerror(errno.EIO)
+SECONDS = 12
+
+
+def _down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The storage gives no byte to the transcoder's own reads."""
+
+    def reads(_path: Path, start: int):
+        yield start
+        raise OSError(errno.EIO, EIO)
+
+    monkeypatch.setattr(storage, "_reads", reads)
+
+
+def _short_reads(monkeypatch: pytest.MonkeyPatch, said: str = "", at: str = "5") -> list[int]:
+    """Every watched ffmpeg run gets no more than the first `at` seconds of its
+    input, exits as it would, and says `said` of it. Answers the runs made."""
+    real, runs = ff._run_watched, []
+
+    def run(args: list[str], *more, **kw):
+        i = args.index("-i")
+        result, stalled = real([*args[:i], "-t", at, *args[i:]], *more, **kw)
+        runs.append(result.returncode)
+        if said:
+            result.stderr += f"[in#0/matroska,webm @ 0x1] Error during demuxing: {said}\n"
+        return result, stalled
+
+    monkeypatch.setattr(ff, "_run_watched", run)
+    return runs
+
+
+def _listings(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """The files the length check lists packet by packet."""
+    real, listed = lengths._listed, []
+
+    def spy(path: Path, *a):
+        listed.append(path)
+        return real(path, *a)
+
+    monkeypatch.setattr(lengths, "_listed", spy)
+    return listed
+
+
+# --------------------------------------------------------------- made clips
+def _clip(path: Path, *, codec: tuple[str, ...] = ("-c:v", "mpeg2video", "-q:v", "4"),
+          video: int = SECONDS, audio: int = SECONDS, late: float = 0,
+          vf: str = "null", more: tuple[str, ...] = ()) -> Path:
+    args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    if late:
+        args += ["-itsoffset", str(late)]
+    args += ["-f", "lavfi", "-i", picture(320, 180, "25", video), "-f", "lavfi", "-i",
+             f"sine=frequency=440:sample_rate=48000:duration={audio}", "-map", "0:v", "-map",
+             "1:a", "-vf", vf, *codec, "-c:a", "ac3", *more, str(path)]
+    subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
+    return path
+
+
+@pytest.fixture(scope="module")
+def clip(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _clip(tmp_path_factory.mktemp("read_errors") / "clip.mkv")
+
+
+class Run:
+    """One run of the worker over `source`."""
+
+    def __init__(self, tmp_path: Path, source: Path, ladder: str = "source:h264") -> None:
+        self.source, self.inbox = source, tmp_path / "inbox"
+        self.steps: list[tuple[str, str]] = []
+        self.item = ClaimedItem(id="0f1e2d3c-0000-4000-8000-0000000000f5", type="movie",
+                                title="t", year=None, duration_ms=None, path=str(source))
+        self.settings = EncodeSettings(encoders=CPU_ENCODERS, ladder=tuple(parse_ladder(ladder)))
+
+    def upsert_step(self, _id: str, status: str, *, error: str | None = None,
+                    details: str | None = None) -> None:
+        self.steps.append((status, error or details or ""))
+
+    def __call__(self) -> bool:
+        return worker._process_one(self.item, self, self.inbox, self.settings)
+
+    def failure(self) -> str:
+        assert self() is False
+        status, why = self.steps[-1]
+        assert status == "failed", self.steps
+        assert not self.files(), "a handoff of a failed run stays"
+        return why
+
+    def waits(self) -> storage.StorageFailed:
+        with pytest.raises(storage.StorageFailed) as raised:
+            self()
+        # No result, and nothing of the run kept.
+        assert [status for status, _ in self.steps] == ["in_progress"]
+        assert not self.files()
+        return raised.value
+
+    def files(self) -> list[str]:
+        return sorted(str(p.relative_to(self.inbox))
+                      for p in self.inbox.rglob("*") if p.is_file())
+
+    def seconds(self) -> float:
+        return ffprobe(self.inbox / "prepared.mkv")["duration_ms"] / 1000
+
+
+# --------------------------------------------- a storage that fails the encode
+@needs_ffmpeg
+@pytest.mark.parametrize(("said", "down", "moment"), [
+    (EIO, True, False),
+    (EIO, False, True),
+    ("", True, False),
+    ("", False, True),
+], ids=["said, still down", "said, back at once", "silent, still down", "silent, back at once"])
+def test_a_read_that_fails_halfway_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clip: Path, said: str, down: bool,
+    moment: bool,
+) -> None:
+    runs = _short_reads(monkeypatch, said)
+    if down:
+        _down(monkeypatch)
+    error = Run(tmp_path, clip).waits()
+    assert runs == [0], "the encode itself ended well"
+    assert error.moment is moment
+    assert error.reads == clip
+    assert (error.still() is not None) is down
+
+
+@needs_ffmpeg
+def test_a_healthy_title_costs_no_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clip: Path,
+) -> None:
+    listed = _listings(monkeypatch)
+    run = Run(tmp_path, clip)
+    assert run() is True and run.steps[-1][0] == "done"
+    assert run.seconds() == pytest.approx(SECONDS, abs=0.1)
+    assert listed == []
+
+
+@needs_ffmpeg
+def test_a_damaged_picture_that_ends_the_encode_early_fails_for_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clip: Path,
+) -> None:
+    real = ff._run_watched
+
+    def run(args: list[str], *more, **kw):
+        i = args.index("-i")
+        result, stalled = real([*args[:i], "-t", "5", *args[i:]], *more, **kw)
+        result.stderr += "[h264 @ 0x1] error while decoding MB 3 4\n"
+        return result, stalled
+
+    monkeypatch.setattr(ff, "_run_watched", run)
+    why = Run(tmp_path, clip).failure()
+    assert "v0 holds 5.0 of 12.0 s" in why
+    assert "the file is damaged (error while decoding); replace it" in why
+
+
+# --------------------------------------------------- a file that ends early
+@needs_ffmpeg
+@pytest.mark.parametrize(("name", "more"), [
+    ("cut.mkv", ()),
+    ("cut.mp4", ("-movflags", "+faststart")),
+])
+def test_a_file_cut_short_fails_with_its_reason(
+    tmp_path: Path, name: str, more: tuple[str, ...],
+) -> None:
+    source = _clip(tmp_path / name, more=more)
+    os.truncate(source, source.stat().st_size // 2)
+    why = Run(tmp_path, source).failure()
+    assert "the file ends before its end" in why
+    assert f"of {SECONDS}.0 s; replace the file" in why
+
+
+# ------------------------------------------------- healthy, and not as named
+@needs_ffmpeg
+@pytest.mark.parametrize(("name", "how"), [
+    ("sound_longer.mkv", {"video": 8}),
+    ("sound_longer.mp4", {"video": 8}),
+    ("starts_late.mkv", {"late": 3}),
+    ("starts_late.mp4", {"late": 3}),
+    # A picture held for 4 s in the middle, and one at the end.
+    ("held.mkv", {"vf": "setpts=PTS+gte(T\\,6)*4/TB", "more": ("-fps_mode", "passthrough")}),
+    ("held_end.mkv", {"video": 8, "vf": "tpad=stop_mode=clone:stop_duration=4",
+                      "more": ("-fps_mode", "passthrough")}),
+    ("sound_shorter.mkv", {"audio": 4}),
+])
+def test_healthy_titles_are_not_refused(tmp_path: Path, name: str, how: dict) -> None:
+    run = Run(tmp_path, _clip(tmp_path / name, **how))
+    assert run() is True, run.steps
+    assert run.steps[-1][0] == "done"
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", ["wrong.mkv", "wrong.mp4"])
+def test_a_header_that_says_more_than_the_file_holds_is_not_a_cut_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    real = lengths.declared_end
+    monkeypatch.setattr(lengths, "declared_end", lambda probe: real(probe) + 30)
+    listed = _listings(monkeypatch)
+    source = _clip(tmp_path / name)
+    run = Run(tmp_path, source)
+    assert run() is True, run.steps
+    # Told apart from a cut file by reading both, packet by packet.
+    assert sorted(p.name for p in listed) == sorted([name, "prepared.mkv.partial"])
+
+
+# ------------------------------------------------------------ a copy's read
+HEVC = ("-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error",
+        "-field_order", "tb")
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(("said", "down"), [(EIO, True), ("", False)],
+                         ids=["said, still down", "silent, back at once"])
+def test_a_read_through_that_stops_halfway_is_not_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str, down: bool,
+) -> None:
+    source = _clip(tmp_path / "marked.mkv", codec=HEVC, vf="setfield=tff")
+    run = Run(tmp_path, source, "source:hevc")
+    assert run() is True and run.steps[-1][0] == "not_applicable", run.steps
+    assert json.loads((run.inbox / "renditions.json").read_text())["verified"]["ok"]
+    runs = _short_reads(monkeypatch, said)
+    if down:
+        _down(monkeypatch)
+    again = Run(tmp_path / "again", source, "source:hevc")
+    error = again.waits()
+    assert runs == [0]
+    assert error.moment is not down
+
+
+# --------------------------------------------- probes, and the file itself
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_a_probe_the_storage_failed_is_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returncode: int,
+) -> None:
+    monkeypatch.setattr(ff.subprocess, "run", lambda args, **_kw: subprocess.CompletedProcess(
+        args, returncode, "{}", f"{tmp_path / 'clip.mkv'}: {EIO}\n"))
+    with pytest.raises(storage.StorageFailed):
+        ffprobe(tmp_path / "clip.mkv")
+
+
+def test_a_title_is_not_judged_by_its_name_or_its_tags(tmp_path: Path) -> None:
+    path = tmp_path / f"{EIO}.mkv"
+    said = (f"Input #0, matroska,webm, from '{path}':\n  Metadata:\n    title           : {EIO}\n"
+            f"{path}: Invalid data found when processing input\n")
+    assert storage.said_failed(said, path) is None
+    assert storage.said_failed(f"{path}: {EIO}\n", path) == f": {EIO}"
+
+
+@pytest.mark.parametrize("where", ["stat", "read_source_file"])
+def test_a_source_the_storage_fails_is_not_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 100)
+
+    def fails(*_a, **_k):
+        raise OSError(errno.ESTALE, os.strerror(errno.ESTALE))
+
+    if where == "stat":
+        real = os.stat
+        monkeypatch.setattr(worker.os.path, "exists", lambda p: str(p) != str(source))
+        monkeypatch.setattr(worker.os, "stat",
+                            lambda p, *a, **k: fails() if str(p) == str(source) else real(p))
+    else:
+        monkeypatch.setattr(worker, "read_source_file", fails)
+    run = Run(tmp_path, source)
+    with pytest.raises(storage.StorageFailed):
+        run()
+    assert "failed" not in [status for status, _ in run.steps]
+
+
+def test_a_missing_source_fails_as_before(tmp_path: Path) -> None:
+    run = Run(tmp_path, tmp_path / "gone.mkv")
+    assert run() is False
+    assert run.steps == [("failed", f"source file missing: {tmp_path / 'gone.mkv'}")]
+
+
+def test_a_source_the_storage_fails_at_the_end_is_not_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"\0" * 100)
+    named = read_source_file(source)
+
+    def fails(*_a):
+        raise OSError(errno.EIO, EIO)
+
+    monkeypatch.setattr("transcoder.sourcefile.read_source_file", fails)
+    with pytest.raises(storage.StorageFailed):
+        named.named_if_unchanged()
+
+
+# ------------------------------------------------------------- the GPU path
+def test_a_gpu_run_that_comes_out_short_is_made_again_on_the_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = ff.EncodeOutput(rung=_rung(), final=tmp_path / "prepared.mkv",
+                          partial=tmp_path / "prepared.mkv.partial")
+    ran: list[str] = []
+
+    def watched(args: list[str], *_a, **_kw):
+        ran.append(args[-1])
+        out.partial.write_bytes(args[-1].encode())
+        return subprocess.CompletedProcess(args, 0, "", ""), False
+
+    monkeypatch.setattr(ff, "_run_watched", watched)
+    monkeypatch.setattr(ff, "_nvenc_failure", lambda *_a, **_k: None)
+    monkeypatch.setattr(ff, "_probe_video", lambda _p: (1280, 720, 0.0))
+
+    def check(outputs: list, _stderr: str) -> str | None:
+        return "too short" if outputs[0].partial.read_bytes() == b"gpu" else None
+
+    results, _ = ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["cpu"], check=check)
+    assert ran == ["gpu", "cpu"] and results[0].decoder == "cpu"
+    assert out.final.read_bytes() == b"cpu"
+    # And the CPU's run is refused for good.
+    with pytest.raises(ff.TranscodeError, match="too short; nothing handed off"):
+        ff.run_encode(["gpu"], [out], log_label="t", cpu_fallback=["gpu"], check=check)
+    assert not out.partial.exists()
+
+
+def _rung() -> RungPlan:
+    return RungPlan(id="v0", name="source", codec="h264", mode="encode", encoder="h264_nvenc",
+                    width=1280, height=720, scaled=False, box_width=1280, box_height=720,
+                    maxrate_bps=None, tonemap=False, ten_bit=False, reason="")

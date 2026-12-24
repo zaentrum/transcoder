@@ -51,7 +51,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from itertools import groupby, pairwise
@@ -60,6 +60,7 @@ from typing import Any
 
 import structlog
 
+from . import storage
 from .decision import (
     CPU_ENCODERS,
     DEFAULT_CAPS,
@@ -426,8 +427,10 @@ def ffprobe(path: Path) -> dict[str, Any]:
         )
     except subprocess.TimeoutExpired:
         # A probe that does not answer plans nothing: the step fails, and the
-        # original is kept.
+        # original is kept. Where the file cannot be read either, it waits.
+        storage.judge("ffprobe", None, path, failed=True)
         raise TranscodeError(f"ffprobe gave no answer in {PROBE_TIMEOUT} s") from None
+    storage.judge("ffprobe", result.stderr, path, failed=result.returncode != 0)
     if result.returncode != 0:
         raise TranscodeError(
             f"ffprobe exited {result.returncode}: "
@@ -949,6 +952,7 @@ def cuda_frame_blocker(src: Path, plan: Plan, video_index: int | None) -> str | 
         )
     except (OSError, subprocess.TimeoutExpired):
         return "nvdec_preflight_failed"
+    storage.judge("GPU preflight", result.stderr, src)
     header = re.match(rb"P5\s+(\d+)\s+(\d+)\s", result.stdout or b"")
     if result.returncode != 0 or header is None:
         return "nvdec_preflight_failed"
@@ -1378,6 +1382,7 @@ def _probe_video(path: Path) -> tuple[int, int, float | None]:
         text=True,
         stdin=subprocess.DEVNULL,
     )
+    storage.judge("output check", result.stderr, path, failed=result.returncode != 0)
     try:
         stream = json.loads(result.stdout or "{}").get("streams", [{}])[0]
         start = stream.get("start_time")
@@ -1410,15 +1415,17 @@ def dovi_metadata_frames(path: Path, video_index: int | None,
         timeout=300,
         stdin=subprocess.DEVNULL,
     )
+    try:
+        decoded = json.loads(result.stdout or "{}").get("frames") or []
+    except ValueError:
+        decoded = []
+    storage.judge("Dolby Vision metadata", result.stderr, path,
+                  failed=result.returncode != 0 or len(decoded) < frames)
     if result.returncode != 0:
         raise TranscodeError(
             f"ffprobe (Dolby Vision metadata) exited {result.returncode}: "
             f"{(result.stderr or '').strip()[:500] or '(no stderr)'}"
         )
-    try:
-        decoded = json.loads(result.stdout or "{}").get("frames") or []
-    except ValueError:
-        decoded = []
     with_rpu = sum(
         1 for f in decoded
         if any(sd.get("side_data_type") == DOVI_FRAME_METADATA
@@ -1683,6 +1690,7 @@ def _read_window(tmp: Path, path: Path, vin: str, start: float | None,
         args += ["-map", f"[o{kind}]", "-frames:v", str(frames), "-f", "null", "-"]
     result = subprocess.run(args, capture_output=True, text=True, errors="replace",
                             timeout=FIELDS_WINDOW_TIMEOUT, stdin=subprocess.DEVNULL)
+    storage.judge("fields examination", result.stderr, path)
 
     single, repeated, own = map(tuple, _source_lines(files["raw"], frames))
     side, _, side_own = map(tuple, _source_lines(files["side"], frames))
@@ -1733,9 +1741,12 @@ def hevc_field_pictures(path: Path, vin: str) -> bool | None:
             capture_output=True, text=True, errors="replace", timeout=FIELD_PICTURES_TIMEOUT,
             stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
+        storage.judge("field pictures", None, path, failed=True)
         log.warning("transcoder.fields.field_pictures_unknown", path=str(path), why=str(e)[:300])
         return None
     text = result.stderr or ""
+    storage.judge("field pictures", text, path,
+                  failed=result.returncode != 0 or not _HEVC_SPS.search(text))
     flags = _FIELD_SEQ.findall(text)
     if result.returncode != 0 or not _HEVC_SPS.search(text) or not flags:
         why = (f"exit {result.returncode}: {text.strip()[-300:]}" if result.returncode
@@ -1890,6 +1901,7 @@ def _count_video_packets(path: Path) -> int | None:
              "-show_entries", "stream=nb_read_packets", "-of", "json", str(path)],
             capture_output=True, text=True, timeout=PACKETS_TIMEOUT,
             stdin=subprocess.DEVNULL)
+        storage.judge("output check", result.stderr, path, failed=result.returncode != 0)
         return int(json.loads(result.stdout)["streams"][0]["nb_read_packets"])
     except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError):
         return None
@@ -1928,8 +1940,13 @@ def _source_packets(path: Path, video_index: int | None) -> SourcePackets | None
              "packet=pts_time,dts_time,flags:format=start_time", "-of", "compact", str(path)],
             capture_output=True, text=True, errors="replace", timeout=PACKETS_TIMEOUT,
             stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        storage.judge("read-through", None, path, failed=True)
         return None
+    except OSError as e:
+        storage.raise_if_storage("read-through", e, reads=path)
+        return None
+    storage.judge("read-through", result.stderr, path, failed=result.returncode != 0)
     shown: list[float | None] = []
     decoded: list[float | None] = []
     first_key, start = None, 0.0
@@ -2034,6 +2051,17 @@ def _first_time(path: Path) -> float | None:
         return float(found.group(1)) if found else None
     except (OSError, ValueError):
         return None
+
+
+def frame_times(path: Path) -> list[float]:
+    """When each frame of a metadata print is shown, seconds; [] where there
+    is none."""
+    times = []
+    for line in _print_lines(path):
+        if line.startswith("frame:") and (found := re.search(r"\bpts_time:(\S+)", line)):
+            if (at := _seconds(found.group(1))) is not None:
+                times.append(at)
+    return times
 
 
 def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
@@ -2160,12 +2188,18 @@ def _count_printed(path: Path) -> int:
     return sum(1 for line in _print_lines(path) if line.startswith("frame:"))
 
 
-def verify_copy(path: Path, video_index: int | None, verify_dir: Path,
-                plan: Plan) -> FieldsVerification:
+def verify_copy(path: Path, video_index: int | None, verify_dir: Path, plan: Plan,
+                reached: Callable[[list[float], str], str | None] | None = None,
+                ) -> FieldsVerification:
     """Read a copy's whole title through (its output is the source: every
     frame decoded on the CPU, idet on the middle of each) and give its
     verdict (read_verification). A read that fails or stands still is no
-    verdict."""
+    verdict.
+
+    A storage that failed the read raises storage.StorageFailed. `reached`:
+    asked of the times of the frames read and what the run said, why the title
+    was not read to its end (lengths.read_of): TranscodeError then, however
+    the run ended."""
     vin = f"0:{video_index}" if video_index is not None else "0:v:0"
     verify_dir.mkdir(parents=True, exist_ok=True)
     args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-i", str(path)]
@@ -2180,6 +2214,12 @@ def verify_copy(path: Path, video_index: int | None, verify_dir: Path,
         return FieldsVerification(ok=False, why=str(e)[:300], complete=False,
                                   sample_done=plan.sample_done,
                                   sample_found=plan.sample_found)
+    storage.judge("read-through", result.stderr, path,
+                  failed=stalled or result.returncode != 0)
+    if reached is not None:
+        times = frame_times(verify_dir / VERIFY_FILES["raw"])
+        if (why := reached(times, result.stderr or "")) is not None:
+            raise TranscodeError(f"{why}; nothing handed off")
     if stalled or result.returncode != 0:
         why = "stood still" if stalled else f"exit {result.returncode}"
         return FieldsVerification(ok=False, why=f"the read-through {why}", complete=False,
@@ -2268,6 +2308,11 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
             log.warning("transcoder.fields.window_failed", path=str(path), start=start, why=why,
                         frames=len(window.single))
         windows.append(window)
+    # A window that failed or came out short may be the storage's doing, which
+    # a tool need not say: the file is read once, and a title the storage fails
+    # is not judged.
+    if any(w.failed for w in windows):
+        storage.judge("fields examination", None, path, failed=True)
     return untold(judge_fields(mark, windows, src.frame_rate))
 
 
@@ -2297,6 +2342,7 @@ def _probe_colours(path: Path) -> tuple[dict[str, str | None], bool]:
         text=True,
         stdin=subprocess.DEVNULL,
     )
+    storage.judge("output check", result.stderr, path, failed=result.returncode != 0)
     try:
         stream = (json.loads(result.stdout or "{}").get("streams") or [{}])[0]
     except ValueError:
@@ -2359,6 +2405,7 @@ def _stream_facts(path: Path) -> dict[str, Any]:
          "-of", "json", str(path)],
         capture_output=True, text=True, stdin=subprocess.DEVNULL,
     )
+    storage.judge("output check", result.stderr, path, failed=result.returncode != 0)
     try:
         facts.update((json.loads(result.stdout or "{}").get("streams") or [{}])[0])
     except ValueError:
@@ -2371,6 +2418,7 @@ def _stream_facts(path: Path) -> dict[str, Any]:
              "-f", "null", "-"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
+        storage.judge("output check", trace.stderr, path, failed=trace.returncode != 0)
         text = trace.stderr or ""
 
         def field(name: str) -> int:
@@ -2514,6 +2562,35 @@ def _watched(args: list[str],
         raise
 
 
+def _judge_run(result: subprocess.CompletedProcess, stalled: bool,
+               outputs: list[EncodeOutput], source: Path | None) -> None:
+    """Raise storage.StorageFailed, the partials removed, where the storage
+    failed this run of the file at `source`: it says so, whatever its exit
+    code, or it failed or stood still and the file cannot be read."""
+    if source is None:
+        return
+    try:
+        storage.judge("encode", result.stderr, source,
+                      failed=stalled or result.returncode != 0,
+                      writes=outputs[0].partial.parent if outputs else None)
+    except storage.StorageFailed:
+        for out in outputs:
+            out.partial.unlink(missing_ok=True)
+        raise
+
+
+def _checked(check: Callable[[list[EncodeOutput], str], str | None],
+             outputs: list[EncodeOutput], stderr: str) -> str | None:
+    """run_encode's `check` of a finished run, the partials removed where it
+    raises."""
+    try:
+        return check(outputs, stderr or "")
+    except Exception:
+        for out in outputs:
+            out.partial.unlink(missing_ok=True)
+        raise
+
+
 def _gpu_failure(result: subprocess.CompletedProcess, stalled: bool,
                  outputs: list[EncodeOutput]) -> str | None:
     """Why a GPU run must be made again on the CPU, or None: it stood still
@@ -2617,6 +2694,8 @@ def run_encode(
     *,
     log_label: str,
     cpu_fallback: list[str] | None = None,
+    source: Path | None = None,
+    check: Callable[[list[EncodeOutput], str], str | None] | None = None,
 ) -> tuple[list[RungResult], float]:
     """Run the encode. Every output lands as `.partial` first; on
     success the lower rungs are renamed into place before v0
@@ -2649,7 +2728,13 @@ def run_encode(
     (_reshape_failure). So do those of a Dolby Vision 7 source
     (`base_layer`) when one is not tagged as it must be, claims Dolby
     Vision, or still carries an enhancement layer or an RPU in its first
-    frames (_base_layer_failure)."""
+    frames (_base_layer_failure).
+
+    `source`: the file `args` read. What each run said is judged for a storage
+    that failed it (_judge_run), whatever its exit code: StorageFailed then,
+    and no run is made in its place. `check`: asked of the finished outputs and
+    what the run said, why they must not be handed over (lengths.check_of); a
+    GPU run it refuses is made again on the CPU."""
     for out in outputs:
         out.final.parent.mkdir(parents=True, exist_ok=True)
         # Clean up a stale partial from a previous crash. We never resume
@@ -2668,8 +2753,12 @@ def run_encode(
     )
     t0 = time.monotonic()
     result, stalled = _watched(args, outputs)
+    _judge_run(result, stalled, outputs, source)
     if cpu_fallback is not None:
-        if (why := _gpu_failure(result, stalled, outputs)) is not None:
+        why = _gpu_failure(result, stalled, outputs)
+        if why is None and check is not None:
+            why = _checked(check, outputs, result.stderr)
+        if why is not None:
             for out in outputs:
                 out.partial.unlink(missing_ok=True)
             log.warning(
@@ -2683,6 +2772,7 @@ def run_encode(
             )
             decoder = "cpu"
             result, stalled = _watched(cpu_fallback, outputs)
+            _judge_run(result, stalled, outputs, source)
     elapsed = round(time.monotonic() - t0, 1)
     if stalled:
         for out in outputs:
@@ -2713,6 +2803,12 @@ def run_encode(
         for out in outputs:
             out.partial.unlink(missing_ok=True)
         raise TranscodeError(f"Dolby Vision 7 to its HDR10 base layer: {why}; nothing handed off")
+    # A GPU run that is kept was asked above.
+    if check is not None and decoder != "cuda":
+        if (why := _checked(check, outputs, result.stderr)) is not None:
+            for out in outputs:
+                out.partial.unlink(missing_ok=True)
+            raise TranscodeError(f"{why}; nothing handed off")
     results: list[RungResult] = []
     for out in sorted(outputs, key=lambda o: o.rung.id == "v0"):
         os.replace(out.partial, out.final)

@@ -72,15 +72,18 @@ from .kafka import (
     rewind,
 )
 from .katalog import ClaimedExtra, KatalogClient, Unavailable, Unrecorded
+from .storage import StorageFailed
 from .worker import (
     CATALOG_PAUSE_SECONDS,
     EVENT_SOURCE,
     NEXT_STEP,
     POLL_TIMEOUT_SECONDS,
     InboxError,
+    StorageWaits,
     _process_one,
     handoff_inbox,
     waited_out,
+    waiting_details,
 )
 
 log = structlog.get_logger(__name__)
@@ -150,6 +153,7 @@ def run_extras_worker(
     # As in the item loop: what a message is still owed, event or record.
     owed: dict[tuple[int, int, bytes], Callable[[], None]] = {}
     errored: dict[tuple[int, int, bytes], float] = {}
+    waits = StorageWaits()
     try:
         while not stop.is_set():
             msg = consumer.poll(POLL_TIMEOUT_SECONDS)
@@ -171,6 +175,13 @@ def run_extras_worker(
                 continue
 
             place = (msg.partition(), msg.offset(), raw)
+            if place not in owed and (still := waits.still(place)) is not None:
+                # As in the item loop: no run until the storage gives the file.
+                log.warning("transcoder.extra.storage.waiting", extra_id=extra_id, reason=still)
+                client.upsert_extra_step(extra_id, "in_progress", details=waiting_details(still))
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
             try:
                 try:
                     if place in owed:
@@ -213,6 +224,19 @@ def run_extras_worker(
                 owed[place] = e.again
                 rewind(consumer, msg)
                 continue
+            except StorageFailed as e:
+                why = waits.for_good(place, e)
+                if why is not None:
+                    log.error("transcoder.extra.storage.given_up", extra_id=extra_id, reason=why)
+                    owed[place] = partial(client.upsert_extra_step, extra_id, "failed", error=why)
+                    rewind(consumer, msg)
+                    continue
+                log.error("transcoder.extra.storage.waiting", extra_id=extra_id, reason=e.reason)
+                client.upsert_extra_step(extra_id, "in_progress",
+                                         details=waiting_details(e.reason))
+                rewind(consumer, msg)
+                stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
             except Unavailable as e:
                 log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
                           reason=e.reason)
@@ -229,6 +253,7 @@ def run_extras_worker(
 
             owed.pop(place, None)
             errored.pop(place, None)
+            waits.done(place)
             consumer.commit(message=msg)
     finally:
         try:

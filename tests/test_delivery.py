@@ -23,7 +23,7 @@ import pytest
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 from structlog.testing import capture_logs
 
-from transcoder import extras, kafka, worker
+from transcoder import extras, kafka, storage, worker
 from transcoder.decision import Fields, FieldsVerification
 from transcoder.ffmpeg import EncodeSettings, RungResult
 from transcoder.katalog import KatalogClient
@@ -745,7 +745,7 @@ def test_the_record_of_a_source_in_fields_is_sent_again_and_nothing_else(
         sample_done="progressive"))
     encodes: list[str] = []
 
-    def encode(_args, outputs, *, log_label, cpu_fallback=None):
+    def encode(_args, outputs, *, log_label, cpu_fallback=None, **_kw):
         encodes.append(log_label)
         for out in outputs:
             out.final.parent.mkdir(parents=True, exist_ok=True)
@@ -789,3 +789,52 @@ def test_the_clients_own_callback_reports_a_broker_that_is_not_there(
         with pytest.raises(kafka.Undelivered) as raised:
             kafka.produce_event(producer, PRODUCED, ITEM, b"{}", threading.Event())
     assert (raised.value.reason, raised.value.tries) == ("_MSG_TIMED_OUT", 1)
+
+
+# ----------------------------------------- a storage that fails a title's run
+def _storage_fails(loop: Loop, times: int, **how) -> None:
+    """The next `times` runs of the loop meet a failing storage, the step in
+    progress as a run leaves it."""
+
+    def run(work, steps, _inbox, _settings) -> bool:
+        loop.encodes.append(work.id)
+        if len(loop.encodes) <= times:
+            raise storage.StorageFailed("encode: Input/output error", **how)
+        steps.upsert_step(work.id, "done")
+        return True
+
+    loop.monkeypatch.setattr(loop.module, "_process_one", run)
+
+
+def test_a_title_the_storage_fails_is_waited_for_and_run_again(loop: Loop) -> None:
+    _storage_fails(loop, 6)
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert loop.encodes == [loop.id] * 7
+    assert broker.stop.waited == [30.0] * 6
+    # Nothing is committed and no title fails while it waits.
+    assert loop.catalog.writes == ["in_progress"] * 6 + ["done"]
+    assert broker.did("taken", "commit") == [("taken", loop.id), ("commit", 0)]
+
+
+def test_no_run_is_made_while_the_storage_does_not_give_the_file(
+    loop: Loop, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _storage_fails(loop, 1, reads=Path("/media/clip.mkv"))
+    looks = [("still down", 0), ("still down", 0), None]
+    monkeypatch.setattr(storage, "look", lambda *_a: looks.pop(0))
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert looks == [] and loop.encodes == [loop.id] * 2
+    assert broker.stop.waited == [30.0] * 3
+    assert loop.catalog.writes == ["in_progress"] * 3 + ["done"]
+    assert broker.did("commit") == [("commit", 0)]
+
+
+def test_a_file_that_reads_whole_and_keeps_failing_its_run_fails_its_title(loop: Loop) -> None:
+    _storage_fails(loop, 99, moment=True)
+    broker = guarded(loop.broker())
+    loop.run(broker)
+    assert loop.encodes == [loop.id] * worker.STORAGE_MOMENT_RUNS
+    assert loop.catalog.writes == ["in_progress"] * 3 + ["failed"]
+    assert broker.did("taken", "commit") == [("commit", 0)]

@@ -912,7 +912,7 @@ def encodes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     source.write_bytes(b"\0")
     state = SimpleNamespace(path=source, probe=UHD_HDR10, decoder=None, calls=[])
 
-    def encode(args, outputs, *, log_label, cpu_fallback=None):
+    def encode(args, outputs, *, log_label, cpu_fallback=None, **_kw):
         state.calls.append((args, cpu_fallback))
         decoder = state.decoder or ("cuda" if cpu_fallback is not None else "cpu")
         results = []

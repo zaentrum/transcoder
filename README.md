@@ -93,6 +93,49 @@ run's or this one's, stays in the inbox. An item's such failure is recorded
 on its `scan` step, the transcode step left as it is; an extra's on its
 transcode step.
 
+## A source the storage fails, and a file that ends early
+
+An ffmpeg that meets a failed read may go on with what it had and end with
+exit code 0. So a run is judged by more than its exit code.
+
+**The storage.** What a tool says is read after every run over a source or
+an output, however it ended: the system's words for a storage that fails
+(`Input/output error`, `Stale file handle`, `Transport endpoint is not
+connected`, `Connection timed out` and their kin), ffmpeg's `Read error`
+and `I/O error`. A run that failed or came out short is followed by a look,
+a read of the whole file. Such a run is no result: its files are removed,
+the step stays `in_progress` (details `waiting=storage why=…`), the message
+stays uncommitted and the file is looked at again every 30 s
+(`transcoder.storage.waiting`, for an extra
+`transcoder.extra.storage.waiting`); once it reads, the title is run again.
+That goes on for as long as the storage fails, and counts against nothing.
+One case is counted: a run that met such words, or came out short of what
+the source holds, while the file read whole right after it. After four such
+runs in a row the title fails (`transcoder.storage.given_up`, for an extra
+`transcoder.extra.storage.given_up`).
+
+**The length.** Every output, a copied rung too, is held against the
+source's video as its header says it (its `DURATION` tag, else its stream's
+duration, else the file's) before it takes its place. Only one shorter by
+more than a second (0.02 % of a long film) costs more: the packets of both
+are listed, nothing decoded, and the source is read whole.
+
+| What is found | What becomes of the title |
+| --- | --- |
+| the source's packets reach no further than what was made, and nothing says the file ends early | done: the header says more than the file holds |
+| they reach no further, and the reader says so (`File ended prematurely`, `partial file`), or an MP4 counts more packets than it holds | fails: `the file ends before its end: …; replace the file` |
+| the source holds more, and ffmpeg could not decode a part (`error while decoding`, say) | fails: `… the file is damaged …; replace it` |
+| the source holds more, and ffmpeg gave no such reason | run again, four runs in all, as above |
+| a read of the file fails | waits, as above |
+
+A copy that is read through ([The read-through](#the-read-through)) is
+judged the same way by the frames read. A copy that needs no read-through
+is not read here: the packager reads it. A damaged picture in the middle of
+a title whose output reaches the source's end is no matter of length: it is
+what the read-through makes of it. A file whose header says no more than
+it holds (a cut MPEG-TS, which has no header to say more) cannot be told
+from a shorter title.
+
 ## Redelivered and retried events
 
 The transcode step is finished when it is `done`, `not_applicable` (the
@@ -831,7 +874,10 @@ one that stands is moved out of it at the end ([Inbox](#inbox)); where the
 second fails, or cannot be moved (no room for two, say), the first one stands,
 the word its own, `verified.ok` false.
 
-A title not read through, or too short of its end to be judged, is left as it
+A title not read through, or whose read-through cannot be judged though
+what was made is as long as the source ([A source the storage fails, and a
+file that ends early](#a-source-the-storage-fails-and-a-file-that-ends-early)),
+is left as it
 was made, `verified.ok` false beside its word and whole frames found
 `unexamined`, but for a decimated one, which is made again: a decimate stands
 only where its output shows every dropped frame a near-duplicate. The

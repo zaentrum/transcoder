@@ -197,7 +197,7 @@ def dv5(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             raise dv5.rpu
         return dv5.rpu
 
-    def encode(args: list[str], outputs: list, *, log_label: str):
+    def encode(args: list[str], outputs: list, *, log_label: str, **_kw):
         dv5.commands.append(args)
         results = []
         for out in outputs:
@@ -313,7 +313,7 @@ def dv7(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             payload["video"]["bit_rate"] = str(dv7.rate)
         return payload
 
-    def encode(args: list[str], outputs: list, *, log_label: str, cpu_fallback=None):
+    def encode(args: list[str], outputs: list, *, log_label: str, cpu_fallback=None, **_kw):
         dv7.runs.append((args, cpu_fallback))
         results = []
         for out in outputs:

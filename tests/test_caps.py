@@ -707,7 +707,7 @@ def test_the_worker_encodes_an_episode_above_its_cap_at_its_cap(
         size=5_000_000, duration_ms=4000, audio=[{"bit_rate": "448000"}]))
     commands: list[list[str]] = []
 
-    def encode(args: list[str], outputs: list, *, log_label: str):
+    def encode(args: list[str], outputs: list, *, log_label: str, **_kw):
         commands.append(args)
         results = []
         for out in outputs:

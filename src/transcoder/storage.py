@@ -1,0 +1,177 @@
+"""A read or a write the storage fails: as a tool says it on stderr, and as
+reads of the transcoder's own find it. A run that met one is no result,
+whatever it ended with, and no title's fault: it raises StorageFailed, its
+message waits, and the title is run again once the storage gives the file
+(worker.StorageWaits; README "A source the storage fails").
+
+A tool may go on after a failed read and end well with the part it had, and it
+does not always say so: of a file that is merely cut it says the same words as
+of some failed reads, or none. So words alone are not enough: a run that
+failed or came out short is followed by a look, a read of the whole file."""
+
+from __future__ import annotations
+
+import errno
+import os
+import tempfile
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+from .katalog import Unavailable
+
+# The answers of a storage that fails (not of a file that is not there, or may
+# not be read), and a tool's words for them: the system's, and ffmpeg's own.
+STORAGE_ERRNOS = frozenset({
+    errno.EIO, errno.ESTALE, errno.ENOTCONN, errno.ETIMEDOUT, errno.EHOSTDOWN,
+    errno.EHOSTUNREACH, errno.ENETDOWN, errno.ENETUNREACH, errno.ECONNRESET,
+    *filter(None, [getattr(errno, "EREMOTEIO", None)]),
+})
+STORAGE_WORDS = (*(os.strerror(n) for n in sorted(STORAGE_ERRNOS)), "Read error", "I/O error")
+# Lines in which a tool repeats what a file is called and says of itself.
+_OF_THE_FILE = (" ", "\t", "Input #", "Output #")
+# What one read of a look takes, and how long it may take, seconds: a storage
+# that gives no answer has failed it.
+LOOK_BYTES = 4 * 1024 * 1024
+LOOK_SECONDS = 120.0
+
+
+class StorageFailed(Unavailable):
+    """The storage failed a run: nothing of it is kept, and the title waits.
+    `reads`: the file it read, and `at` the byte a look of the transcoder's
+    own failed at; `writes`: the folder it was writing to. `still()` says why
+    the run cannot be made again yet. `moment`: the file read whole at once,
+    so the storage is there again, or was never the cause: such a run is
+    made again only so often."""
+
+    def __init__(self, reason: str, *, reads: Path | None = None, at: int = 0,
+                 writes: Path | None = None, moment: bool = False) -> None:
+        super().__init__(reason)
+        self.reads, self.at, self.writes = reads, at, writes
+        self.moment = moment
+
+    def still(self) -> str | None:
+        """Why the storage cannot be used yet, None once it can: the file is
+        read from where it failed and then whole, and a file is written where
+        the run writes."""
+        if self.reads is not None:
+            found = look(self.reads, self.at) or (look(self.reads) if self.at else None)
+            if found is not None:
+                why, self.at = found
+                return why
+        if self.writes is not None:
+            return unwritable(self.writes)
+        return None
+
+
+def is_storage_error(error: BaseException | None) -> bool:
+    """Whether `error`, or what led to it, is an answer of a failing storage."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, OSError) and error.errno in STORAGE_ERRNOS:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def said_failed(stderr: str | bytes | None, *paths: Path) -> str | None:
+    """The line in which a tool says a read or a write of its failed, None for
+    none. `paths`: the files it was given, whose names are no words of its."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    for line in (stderr or "").splitlines():
+        if line.startswith(_OF_THE_FILE):
+            continue
+        for path in paths:
+            line = line.replace(str(path), "")
+        if any(words in line for words in STORAGE_WORDS):
+            return line.strip()[-300:]
+    return None
+
+
+def _reads(path: Path, start: int) -> Iterator[int]:
+    """Read `path` from byte `start` to its end: the byte reached, after each
+    read. Raises OSError."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        at = start
+        yield at
+        while chunk := os.pread(fd, LOOK_BYTES, at):
+            at += len(chunk)
+            yield at
+    finally:
+        os.close(fd)
+
+
+def look(path: Path, start: int = 0) -> tuple[str, int] | None:
+    """Read `path` from byte `start` to its end with reads of the
+    transcoder's own: (why, the byte reached) where the storage fails one, or
+    gives no answer within LOOK_SECONDS; None where every byte came, or where
+    the answer is one about the file (not there, not allowed)."""
+    reached, failed, moved = [start], [], threading.Event()
+
+    def read() -> None:
+        try:
+            for at in _reads(path, start):
+                reached[0] = at
+                moved.set()
+        except OSError as e:
+            if e.errno in STORAGE_ERRNOS:
+                failed.append(e.strerror or os.strerror(e.errno))
+        finally:
+            reached.append(-1)
+            moved.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    while reached[-1] != -1:
+        if not moved.wait(LOOK_SECONDS):
+            return f"{path}: no answer in {LOOK_SECONDS:g} s", reached[0]
+        moved.clear()
+    return (f"{failed[0]}: {path} at byte {reached[0]}", reached[0]) if failed else None
+
+
+def unwritable(folder: Path) -> str | None:
+    """Why the storage takes no file in `folder`, or in the nearest folder
+    above it that is there; None where it does, or where the answer is not a
+    failing storage's."""
+    while True:
+        try:
+            with tempfile.TemporaryFile(dir=folder, prefix=".transcoder-") as f:
+                f.write(b"\0" * 65536)
+                f.flush()
+                os.fsync(f.fileno())
+            return None
+        except FileNotFoundError:
+            if folder.parent == folder:
+                return None
+            folder = folder.parent
+        except OSError as e:
+            return f"{e.strerror}: {folder}" if e.errno in STORAGE_ERRNOS else None
+
+
+def judge(what: str, stderr: str | bytes | None, path: Path, *, failed: bool = False,
+          writes: Path | None = None) -> None:
+    """After a tool's run over the file at `path`, however it ended: raise
+    StorageFailed where the storage failed it. It did where the tool says so;
+    and where the run `failed` (a non-zero exit, a result short of what it
+    should hold) and a look of the transcoder's own cannot read the file.
+    Returns where what became of the run is the file's doing."""
+    said = said_failed(stderr, *(p for p in (path, writes) if p is not None))
+    if said is None and not failed:
+        return
+    found = look(path)
+    if found is not None:
+        why, at = found
+        raise StorageFailed(f"{what}: {why}", reads=path, at=at, writes=writes)
+    if said is not None:
+        raise StorageFailed(f"{what}: {said}", reads=path, writes=writes, moment=True)
+
+
+def raise_if_storage(what: str, error: BaseException, *, reads: Path | None = None,
+                     writes: Path | None = None) -> None:
+    """Raise StorageFailed, from `error`, where it is a failing storage's."""
+    if is_storage_error(error):
+        failed = StorageFailed(f"{what}: {error}"[:500], reads=reads, writes=writes)
+        failed.moment = failed.still() is None
+        raise failed from error
