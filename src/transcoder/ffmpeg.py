@@ -51,6 +51,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -524,6 +525,66 @@ def ffprobe(path: Path) -> dict[str, Any]:
         "audio": [s for s in streams if s.get("codec_type") == "audio"],
         "subtitles": [s for s in streams if s.get("codec_type") == "subtitle"],
     }
+
+
+# An MP4 whose start was cut off without converting it has an edit list that
+# starts inside a group of pictures: what came before the cut is still in the
+# file, at times before its start, marked as not to be shown. A decoder drops
+# those pictures. Sound and subtitles would be written with the rest, and
+# ffmpeg 7.1 moves an output that begins before 0 up to 0, its picture with it,
+# but not one without them: the sound was heard before the first picture, and
+# the lower rungs ran ahead of it.
+#
+# An audio encoder's priming is before the start and marked so too, a few
+# packets of it (AAC's 2112 samples at most: three). More than these of a
+# track, or any beside pictures that are hidden, are of the part cut off; so
+# is any hidden subtitle.
+PRIMING_PACKETS = 3
+HIDDEN_LOOK_SECONDS = 3
+# A track's packets from the output's start on, none before it: a bitstream
+# filter, which what is encoded again (MP4's captions) goes through too.
+_FROM_0 = r"noise=drop=lt(pts\,0)"
+FROM_ITS_START = ["-bsf:a", _FROM_0, "-bsf:s", _FROM_0]
+
+
+def hides_its_start(path: Path, probe: dict[str, Any]) -> bool:
+    """Whether the file at `path`, `probe` its ffprobe(), holds sound or
+    subtitles from before its start that are not to be played: an MP4's edit
+    list's (no other container's reader puts a packet there). Its packets up
+    to HIDDEN_LOOK_SECONDS after its start are listed: what is before the
+    start comes first, a track at most a second behind the others."""
+    if "mov" not in (probe.get("container") or "").split(","):
+        return False
+    start = probe.get("start_time") or 0.0
+    until = start + HIDDEN_LOOK_SECONDS
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-read_intervals", f"%{until:.6f}", "-show_entries",
+             "packet=codec_type,stream_index,pts_time", "-of", "compact", str(path)],
+            capture_output=True, text=True, errors="replace", timeout=PACKETS_TIMEOUT,
+            stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        storage.judge("ffprobe", None, path, failed=True)
+        raise TranscodeError(f"ffprobe gave no answer in {PACKETS_TIMEOUT} s") from None
+    storage.judge("ffprobe", result.stderr, path, failed=result.returncode != 0)
+    if result.returncode != 0:
+        raise TranscodeError(f"ffprobe exited {result.returncode}: "
+                             f"{(result.stderr or '').strip()[:500] or '(no stderr)'}")
+    pictures = subtitles = False
+    sound: Counter[str] = Counter()  # hidden packets, by sound stream
+    for line in result.stdout.splitlines():
+        said = dict(p.split("=", 1) for p in line.split("|")[1:] if "=" in p)
+        at = _seconds(said.get("pts_time"))
+        if at is None or at >= start:
+            continue
+        kind = said.get("codec_type")
+        if kind == "video":
+            pictures = True
+        elif kind == "subtitle":
+            subtitles = True
+        elif kind == "audio":
+            sound[said.get("stream_index", "")] += 1
+    return subtitles or any(pictures or n > PRIMING_PACKETS for n in sound.values())
 
 
 @dataclass(frozen=True)
@@ -1302,6 +1363,7 @@ def build_encode_command(
     video_index: int | None = None,
     decoder: str = "cpu",
     verify_dir: Path | None = None,
+    start_hidden: bool = False,
 ) -> tuple[list[str], list[EncodeOutput]]:
     """Build the single ffmpeg invocation for every rung the transcoder
     writes: the encoded rungs, and a copy it writes itself (strip_dovi).
@@ -1474,6 +1536,10 @@ def build_encode_command(
             # The packager downstream re-encodes audio and extracts the
             # subtitles.
             args += ["-c:a", "copy", *sub_codecs]
+            # Beside a copied picture, which keeps what is hidden (its
+            # pictures are decoded by it), the sound keeps it too.
+            if start_hidden and rung.mode == "encode":
+                args += FROM_ITS_START
         else:
             args += ["-an", "-sn", "-dn"]
         if len(written) > 1:

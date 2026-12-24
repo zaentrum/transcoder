@@ -717,6 +717,28 @@ def test_a_copy_alone_has_no_gpu_command() -> None:
         build_encode_command(SRC, INBOX, plan, settings, probe_subtitles=SUBS, decoder="cuda")
 
 
+@pytest.mark.parametrize(("video", "ladder", "cut"), [
+    ("h264", "source:hevc,720p", [True, False]),
+    # A copied picture keeps what is hidden, and the sound beside it too.
+    ("dv7", "source,720p", [False, False]),
+], ids=["encoded", "copied"])
+def test_a_hidden_start_is_left_out_of_an_encoded_top_rungs_tracks(
+        video: str, ladder: str, cut: list[bool]) -> None:
+    probe = _dv7() if video == "dv7" else _probe(video, 1920, 1080)
+    settings = EncodeSettings(ladder=tuple(parse_ladder(ladder)))
+    plan = plan_renditions(probe, list(settings.ladder), NVENC_ENCODERS)
+
+    def outputs(**kw: bool) -> list[list[str]]:
+        args, _ = build_encode_command(SRC, INBOX, plan, settings, probe_subtitles=SUBS,
+                                       video_index=0, **kw)
+        return _per_output(args)
+
+    plain, hidden = outputs(), outputs(start_hidden=True)
+    assert [ff.FROM_ITS_START[1] in out for out in hidden] == cut
+    # And nothing else is other than without it.
+    assert [[a for a in out if a not in ff.FROM_ITS_START] for out in hidden] == plain
+
+
 def _dv7_encoder(streams: dict[str, dict], nal_types: dict[str, list[int]], runs: list,
                  from_frame: int = 1, check_exit: int = 0):
     """subprocess.run for a Dolby Vision 7 run: the run writes its partials;

@@ -63,6 +63,7 @@ from .ffmpeg import (
     dovi_metadata_frames,
     examine_fields,
     ffprobe,
+    hides_its_start,
     read_verification,
     run_encode,
     sound_first,
@@ -801,14 +802,13 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     judged = {"source": Path(item.path), "check": check}
     try:
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
-        args, outputs = build_encode_command(Path(item.path), inbox, plan, settings,
-                                             probe_subtitles=subtitles, video_index=video_index,
-                                             verify_dir=verify_dir)
+        command = partial(build_encode_command, Path(item.path), inbox, plan, settings,
+                          probe_subtitles=subtitles, video_index=video_index,
+                          verify_dir=verify_dir,
+                          start_hidden=hides_its_start(Path(item.path), probe))
+        args, outputs = command()
         if cpu_because is None:
-            cuda_args, _ = build_encode_command(Path(item.path), inbox, plan, settings,
-                                                probe_subtitles=subtitles,
-                                                video_index=video_index, decoder="cuda",
-                                                verify_dir=verify_dir)
+            cuda_args, _ = command(decoder="cuda")
             results, _elapsed = run_encode(cuda_args, outputs, log_label=item.id,
                                            cpu_fallback=args, **judged)
         else:

@@ -208,6 +208,7 @@ def dv5(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         return results, 0.1
 
     monkeypatch.setattr(worker, "ffprobe", lambda _p: _dv_probe(5, 0))
+    monkeypatch.setattr(worker, "hides_its_start", lambda _p, _probe: False)
     monkeypatch.setattr(worker, "dovi_metadata_frames", rpu_check)
     monkeypatch.setattr(worker, "run_encode", encode)
     return dv5
@@ -325,6 +326,7 @@ def dv7(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         return results, 0.1
 
     monkeypatch.setattr(worker, "ffprobe", probe)
+    monkeypatch.setattr(worker, "hides_its_start", lambda _p, _probe: False)
     monkeypatch.setattr(worker, "run_encode", encode)
     monkeypatch.setattr(worker, "cuda_frame_blocker", lambda *_a: None)
     return dv7

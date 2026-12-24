@@ -321,6 +321,18 @@ Per item, in its [inbox](#inbox):
   `timestampOffset`, frame for frame (the shift ffmpeg applies to start
   at zero, kept exact via `-enc_time_base demux`). The packager remuxes
   with `-copyts` and shifts the original by the same offset.
+- **A start cut off without converting** (an MP4 whose edit list starts
+  inside a group of pictures) leaves what came before the cut in the file, at
+  times before its start, marked as not to be shown. An encode drops those
+  pictures, and the sound and subtitles beside them begin at the file's start,
+  to the packet: nothing from before the cut is in the inbox, and every rung
+  and track starts together. A caption the cut falls into is left out with
+  the rest (ffmpeg 7.1 reads it as ending at the start). It is told by the
+  packets of the file's first three seconds: a hidden subtitle, hidden sound
+  beside hidden pictures, or more of it in one track than an encoder's priming
+  (three packets). Fewer, with every picture shown, is priming and stays. A
+  rung that copies the picture itself (a Dolby Vision 7 base layer) keeps what
+  the picture holds, and its sound with it.
 - **Compatibility**: no `renditions.json` and no `prepared.mkv` means
   "package the original" (a copyable HEVC source on the default ladder),
   exactly as before. A copy has a `renditions.json`, every rung
