@@ -262,7 +262,8 @@ STRIP_FIELDS_SHARE = 0.5
 # the one before it moved by as many lines, as no frame woven of two moments is.
 # Where that holds in ROLL_MIN_SHARE of the frames that comb
 # (FieldsWindow.rolled), the window is doubtful as well. (Video in fields that
-# tilts by exactly a line a field cannot be told from them: left woven.)
+# tilts by about a line a field, up to 1.15 measured, cannot be told from them:
+# left woven.)
 OWN_MIN_DETERMINED = 0.5
 OWN_FIELDS_RUN = 5
 SIDE_MIN_OF_MIDDLE = 0.5

@@ -936,11 +936,14 @@ Known limits beside them, each said by its record or harmless to the picture:
   - a window of the sample is in fields, or the sample shows the credits and
     the source carries a mark of fields: the title goes through the chain for
     that.
-- Video in fields that tilts by exactly a line a field, up or down, and does
-  not move sideways, is, frame by frame, the picture such credits are. Without
-  a mark of fields, or as a part between the windows of whole frames, it stays
-  woven: `mixed`. A picture left as it was can be made again; one that lost its
-  strokes cannot.
+- Video in fields that tilts by about a line a field (up to 1.15 measured), up
+  or down, and does not move sideways, is, frame by frame, the picture such
+  credits are. Without a mark of fields, or as a part between the windows of
+  whole frames, it stays woven: `mixed`. A picture left as it was can be made
+  again; one that lost its strokes cannot.
+- So are bright titles that roll a line a field over a very dark moving picture
+  in fields: they make up most of what differs between two frames, so the
+  frames read as moved, and the picture under them stays woven too.
 - Video in fields without a mark of them, of which only the middle moves in
   every window (someone sits and talks before a wall), or which stands between
   black bars wider than the strips at the sides (measured: 25 % of the width
