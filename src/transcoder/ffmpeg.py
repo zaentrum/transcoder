@@ -2195,9 +2195,12 @@ def steps_back(times: list[float], most: float = math.inf) -> float:
     return sum(usual - s for s in steps if s < -TS_BACK_SECONDS and usual - s <= most)
 
 
-def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
+def source_packets(path: Path, video_index: int | None,
+                   heard_from: float | None = None) -> SourcePackets | None:
     """The packets of the source's video and sound (ffprobe reads them all,
-    nothing decoded), of one read; None when they cannot be listed."""
+    nothing decoded), of one read; None when they cannot be listed.
+    `heard_from`: sound shown before it is no part of the title, which the
+    encode leaves out (hides_its_start)."""
     shown: list[float | None] = []
     decoded: list[float | None] = []
     parts: list[int] = []                  # how often the clock was set back before each
@@ -2215,7 +2218,8 @@ def source_packets(path: Path, video_index: int | None) -> SourcePackets | None:
                 continue
             index, what = int(said["stream_index"]), said.get("codec_type")
             at, dts = _seconds(said.get("pts_time")), _seconds(said.get("dts_time"))
-            if what == "audio":
+            if what == "audio" and not (heard_from is not None and at is not None
+                                        and at < heard_from):
                 heard.setdefault(index, sync.Sound()).add(
                     at if dts is None else dts, _seconds(said.get("duration_time")) or 0.0, clock)
             if what == "video" and video_index is None:
@@ -2380,7 +2384,7 @@ def frame_times(path: Path) -> list[float]:
 def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
                       source: Path | None = None, video_index: int | None = None,
                       failed: str = "", packets: SourcePackets | None = None,
-                      ) -> FieldsVerification:
+                      heard_from: float | None = None) -> FieldsVerification:
     """The whole title's verdict from the files the encode's branches (or a
     copy's read-through) printed: verify_title on them, once they are known
     to cover the whole of it. `top` is the top rung's file (its video packets
@@ -2392,7 +2396,8 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     write is short, so it counts. `failed`: what the run said of a picture its
     decoder could not read whole (decode_error), "" for nothing: the word does
     not stand then, whatever the frames that were read say. `packets`: the
-    source's, where they are listed already (sound_first)."""
+    source's, where they are listed already (sound_first). `heard_from`: as
+    source_packets takes it."""
     said = dict(sample_done=plan.sample_done, sample_found=plan.sample_found)
     raw, repeated, own = _source_lines(verify_dir / VERIFY_FILES["raw"])
     if not raw:
@@ -2405,7 +2410,7 @@ def read_verification(plan: Plan, verify_dir: Path, top: Path | None,
     # or dropped one for its time (ON_THE_GRID), what that made of them.
     into = len(raw)
     if source is not None:
-        packets = packets or source_packets(source, video_index)
+        packets = packets or source_packets(source, video_index, heard_from)
         why, unjudged = _not_read(plan.source, packets, len(raw),
                                   _first_time(verify_dir / VERIFY_FILES["raw"]))
         if unjudged:

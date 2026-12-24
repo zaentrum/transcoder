@@ -793,18 +793,23 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
     # What run_encode judges a finished run by: the file it read, and whether
     # what it made is as long as it.
     check = check_of(Path(item.path), probe)
+    hidden = hides_its_start(Path(item.path), probe)
+    # What the encode leaves out of a cut file's sound the proof asks for
+    # nowhere (hides_its_start).
+    heard_from = (probe.get("start_time") or 0.0) if hidden and any(
+        r.id == "v0" and r.mode == "encode" for r in plan.rungs) else None
     listed = None
     if (plan.made_progressive == "inverse_telecine" and plan.source.clock_jumps
             and not plan.by_count):
-        listed = cache(partial(source_packets, Path(item.path), probe.get("video_index")))
+        listed = cache(partial(source_packets, Path(item.path), probe.get("video_index"),
+                               heard_from))
         check = sound_first(listed, check)
     judged = {"source": Path(item.path), "check": check}
     try:
         subtitles, video_index = probe.get("subtitles") or [], probe.get("video_index")
         command = partial(build_encode_command, Path(item.path), inbox, plan, settings,
                           probe_subtitles=subtitles, video_index=video_index,
-                          verify_dir=verify_dir,
-                          start_hidden=hides_its_start(Path(item.path), probe))
+                          verify_dir=verify_dir, start_hidden=hidden)
         args, outputs = command()
         if cpu_because is None:
             cuda_args, _ = command(decoder="cuda")
@@ -819,7 +824,7 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
             plan = replace(plan, verification=read_verification(
                 plan, verify_dir, top, Path(item.path), video_index,
                 next((r.decode_error for r in results if r.decode_error), ""),
-                listed() if listed else None))
+                listed() if listed else None, heard_from))
             _log_verification(item.id, plan)
         elif verify:
             plan = _not_read_through(plan)

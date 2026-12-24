@@ -18,8 +18,10 @@ from pathlib import Path
 import fieldcode as fc
 import pytest
 from test_encode_real import _ffmpeg_has, _ffmpeg_major, _run
+from test_film_times import _again
 
-from transcoder import storage
+from transcoder import ffmpeg as ff
+from transcoder import storage, worker
 from transcoder.ffmpeg import TranscodeError, ffprobe, hides_its_start
 
 needs_ffmpeg = pytest.mark.skipif(
@@ -212,6 +214,48 @@ def test_a_cut_of_the_sound_alone_is_left_out_too(tmp_path: Path) -> None:
     assert _picture(inbox / "prepared.mkv")[0] == (0.0, 0)
     assert abs(_sound_packets(inbox / "prepared.mkv", 0)[0]) < PICTURE
     assert _loud_seconds(inbox / "prepared.mkv") < PICTURE
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize(("lost", "why"), [(False, None), (True, "sound track 1 has ")],
+                         ids=["the hidden alone", "and more"])
+def test_the_proof_asks_for_the_sound_from_the_start_on(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: bool, why: str | None) -> None:
+    """A cut on a key picture, so that only sound is hidden: what the encode
+    leaves out is asked of it nowhere, and every packet after the start is."""
+    src = _cut(_whole(tmp_path / "whole.mp4", loud_until=4.0), at=4.0)
+    assert {p["codec_type"] for p in _packets(src) if float(p["pts_time"]) < 0} == {"audio"}
+    if lost:  # an encode that loses the title's first packets too
+        monkeypatch.setattr(ff, "FROM_ITS_START", ["-bsf:a", r"noise=drop=lt(pts*tb\,0.05)"])
+
+    ok, client, inbox = _run(tmp_path, src, LADDER)
+    assert ok, client.steps
+    proof = json.loads((inbox / "renditions.json").read_text())["scan"]["verified"]
+    assert proof["ok"] is not lost, proof
+    assert proof["why"] is None if why is None else proof["why"].startswith(why), proof
+
+
+@pytest.mark.parametrize(("hidden", "heard_from"), [(True, 0.0), (False, None)])
+def test_the_listing_made_ahead_of_the_encode_leaves_out_what_the_encode_does(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden: bool,
+        heard_from: float | None) -> None:
+    """Where the sound's clock is asked ahead of the encode, the proof reads
+    that listing. Only an MPEG stream's clock is (JUMPING_CONTAINERS), and no
+    MP4 has one: what it hides is made up here."""
+    (src := tmp_path / "clip.ts").write_bytes(b"\0" * 4096)
+    _again(monkeypatch, "ends well", tmp_path / "packages" / "_inbox")
+    monkeypatch.setattr(worker, "hides_its_start", lambda *_a: hidden)
+    listed: list[tuple] = []
+    proved: list[tuple] = []
+    monkeypatch.setattr(worker, "source_packets",
+                        lambda *a: listed.append(a) or ff.SourcePackets(1))
+    monkeypatch.setattr(worker, "read_verification",
+                        lambda *a: proved.append(a) or ff.FieldsVerification(ok=True, frames=1439))
+
+    ok, client, _inbox = _run(tmp_path, src)
+    assert ok, client.steps
+    assert [a[2:] for a in listed] == [(heard_from,)]
+    assert [a[-1] for a in proved] == [heard_from]
 
 
 @needs_ffmpeg
