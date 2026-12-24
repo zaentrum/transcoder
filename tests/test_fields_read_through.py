@@ -555,7 +555,7 @@ def test_a_frame_shown_again_says_nothing_of_a_roll(tmp_path: Path) -> None:
 def test_repeated_frames_are_left_out_of_the_frames_that_rolled(mark: str) -> None:
     # Every second frame is the one before shown again: of the rest, each is
     # the one before it moved. With them counted it was half less one.
-    shown_twice = replace(_sided("t" * 200), rolled=(False,) + (True, None) * 99 + (True,))
+    shown_twice = replace(_sided("t" * 200), rolled=(False,) + (None, True) * 99 + (None,))
     f = judge_fields(mark, [shown_twice] * 5, "50/1")
     assert f.doubtful_windows == 5
     assert (_plan(f, mark=mark).scan_done) == "fields-left"
