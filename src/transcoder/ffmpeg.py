@@ -1813,6 +1813,9 @@ FIELD_STEP = 0.75
 VERIFY_END_SLACK = 0.5
 # How long a copy's read-through may stand still before it is killed.
 VERIFY_COPY_STALL_SECONDS = 600
+# What the folder of its prints must still take after it for them to be taken
+# for whole, bytes.
+PRINT_ROOM_BYTES = 1024 * 1024
 
 
 def _check_labels(chains: list[str]) -> list[str]:
@@ -2196,6 +2199,18 @@ def _count_printed(path: Path) -> int:
     return sum(1 for line in _print_lines(path) if line.startswith("frame:"))
 
 
+def _takes_a_file(folder: Path) -> bool:
+    """Whether `folder` still takes a file. A print that a full folder cut
+    short says nothing of how far a read came."""
+    try:
+        with tempfile.TemporaryFile(dir=folder) as f:
+            f.write(b"\0" * PRINT_ROOM_BYTES)
+            f.flush()
+    except OSError:
+        return False
+    return True
+
+
 def verify_copy(path: Path, video_index: int | None, verify_dir: Path, plan: Plan,
                 reached: Callable[[list[float], str], str | None] | None = None,
                 ) -> FieldsVerification:
@@ -2224,7 +2239,7 @@ def verify_copy(path: Path, video_index: int | None, verify_dir: Path, plan: Pla
                                   sample_found=plan.sample_found)
     storage.judge("read-through", result.stderr, path,
                   failed=stalled or result.returncode != 0)
-    if reached is not None:
+    if reached is not None and _takes_a_file(verify_dir):
         times = frame_times(verify_dir / VERIFY_FILES["raw"])
         if (why := reached(times, result.stderr or "")) is not None:
             raise TranscodeError(f"{why}; nothing handed off")

@@ -132,7 +132,9 @@ A GPU run that comes out short is made again on the CPU first, as any GPU
 run that fails.
 
 A copy that is read through ([The read-through](#the-read-through)) is
-judged the same way by the frames read. A copy that needs no read-through
+judged the same way by the frames read; where the temporary folder they are
+printed to takes no more, the print says nothing of how far the read came,
+and the title counts as not read whole. A copy that needs no read-through
 is not read here: the packager reads it. A damaged picture in the middle of
 a title whose output reaches the source's end is no matter of length: it is
 what the read-through makes of it. A file whose header says no more than

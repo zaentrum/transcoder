@@ -277,6 +277,22 @@ def test_a_read_through_that_stops_halfway_is_not_done(
     assert error.moment is not down
 
 
+@needs_ffmpeg
+def test_a_print_a_full_folder_cut_short_is_no_short_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _clip(tmp_path / "marked.mkv", codec=HEVC, vf="setfield=tff")
+    real = ff.frame_times
+    monkeypatch.setattr(ff, "frame_times", lambda path: real(path)[:50])
+
+    def full(**_kw):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(ff.tempfile, "TemporaryFile", full)
+    run = Run(tmp_path, source, "source:hevc")
+    assert run() is True and run.steps[-1][0] == "not_applicable", run.steps
+
+
 # --------------------------------------------- probes, and the file itself
 @pytest.mark.parametrize("returncode", [0, 1])
 def test_a_probe_the_storage_failed_is_no_answer(
