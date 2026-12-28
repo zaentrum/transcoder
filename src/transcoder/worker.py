@@ -929,6 +929,10 @@ STORAGE_MOMENT_RUNS = 4
 # fails: the file's trouble then, not the storage's.
 STUCK_LOOKS = 20
 STUCK_SECONDS = 600
+# How often a title of a storage of several is run whose run's process ends
+# without a word (apart.Died), before it fails: whatever ends it would end the
+# next one too.
+DIED_RUNS = 3
 
 
 def waiting_details(why: str) -> str:
@@ -944,6 +948,19 @@ class StorageWaits:
         self._moments: dict[tuple[int, int, bytes], int] = {}
         # The place looks fail at: (byte, since when, how many in a row).
         self._stuck: dict[tuple[int, int, bytes], tuple[int, float, int]] = {}
+        # How often the run's process of a message ended without a word.
+        self._died: dict[tuple[int, int, bytes], int] = {}
+
+    def died(self, place: tuple[int, int, bytes], error: Unavailable) -> str | None:
+        """Note that the run's process of the message at `place` ended without
+        a word. Why its title fails, after DIED_RUNS runs; None where it is run
+        again."""
+        self._died[place] = self._died.get(place, 0) + 1
+        if self._died[place] < DIED_RUNS:
+            return None
+        self.done(place)
+        return (f"{error.reason}, {DIED_RUNS} times in a row: ended from outside each time, for "
+                f"want of memory say; check the machine and the file, then try again")
 
     def for_good(self, place: tuple[int, int, bytes], error: StorageFailed) -> str | None:
         """Note that the run of the message at `place` met `error`. None where
@@ -1015,6 +1032,7 @@ class StorageWaits:
         self._failed.pop(place, None)
         self._moments.pop(place, None)
         self._stuck.pop(place, None)
+        self._died.pop(place, None)
 
 
 def run_worker(
@@ -1176,6 +1194,16 @@ def run_worker(
                 client.upsert_step(item_id, "in_progress", details=waiting_details(e.reason))
                 rewind(consumer, msg)
                 stop.wait(CATALOG_PAUSE_SECONDS)
+                continue
+            except apart.Died as e:
+                why = waits.died(place, e)
+                if why is not None:
+                    log.error("transcoder.run.given_up", item_id=item_id, reason=why)
+                    owed[place] = partial(client.upsert_step, item_id, "failed", error=why)
+                else:
+                    log.error("transcoder.run.died", item_id=item_id, reason=e.reason)
+                    stop.wait(CATALOG_PAUSE_SECONDS)
+                rewind(consumer, msg)
                 continue
             except Unavailable as e:
                 log.error("transcoder.catalog.unavailable", item_id=item_id, reason=e.reason)

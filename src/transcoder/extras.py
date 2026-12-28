@@ -250,6 +250,17 @@ def run_extras_worker(
                 rewind(consumer, msg)
                 stop.wait(CATALOG_PAUSE_SECONDS)
                 continue
+            except apart.Died as e:
+                why = waits.died(place, e)
+                if why is not None:
+                    log.error("transcoder.extra.run.given_up", extra_id=extra_id, reason=why)
+                    owed[place] = partial(client.upsert_extra_step, extra_id, "failed",
+                                          error=why)
+                else:
+                    log.error("transcoder.extra.run.died", extra_id=extra_id, reason=e.reason)
+                    stop.wait(CATALOG_PAUSE_SECONDS)
+                rewind(consumer, msg)
+                continue
             except Unavailable as e:
                 log.error("transcoder.extra.catalog.unavailable", extra_id=extra_id,
                           reason=e.reason)

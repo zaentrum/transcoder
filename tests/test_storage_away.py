@@ -597,6 +597,28 @@ def test_a_run_whose_process_ends_by_itself_is_made_again(title: Title) -> None:
     assert broker.rewound == 1
 
 
+@pytest.mark.parametrize("extra", [False, True])
+def test_a_run_whose_process_ends_by_itself_each_time_fails_its_title(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: bool) -> None:
+    t = Title(tmp_path, monkeypatch, extra=extra)
+    t.during.append(lambda _inbox: os.kill(os.getpid(), signal.SIGKILL))
+    broker = t.run(polls=12)
+    [(_, _, said)] = [w for w in t.catalog.writes if w[2]["status"] != "in_progress"]
+    assert said["status"] == "failed" and "without a word, 3 times" in said["error"]
+    assert len(t.builders()) == 3 and broker.committed == 1 and broker.produced == []
+
+
+def test_a_run_s_own_bug_fails_its_title(title: Title) -> None:
+    def bug(_inbox: Path) -> None:
+        raise RuntimeError("a bug of ours")
+
+    title.during.append(bug)
+    broker = title.run()
+    [(_, path, said)] = [w for w in title.catalog.writes if "status" not in w[2]]
+    assert path.endswith(f"/items/{ITEM}/fail") and said == {"reason": "worker bug: a bug of ours"}
+    assert len(title.builders()) == 1 and broker.committed == 1 and broker.produced == []
+
+
 def test_a_run_that_does_not_end_stays_on_the_books(
         title: Title, monkeypatch: pytest.MonkeyPatch) -> None:
     def goes(_inbox: Path) -> None:

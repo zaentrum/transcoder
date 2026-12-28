@@ -61,6 +61,11 @@ class Waiting(Exception):
 
 # ---------------------------------------------------------------- the process
 
+class Died(Unavailable):
+    """The run's process ended without a word on its title: ended from
+    outside, for want of memory say (worker.StorageWaits.died)."""
+
+
 class _Writes:
     """The run's StepWriter in its process. A heartbeat goes to the loop at
     once; the step's end is kept for when the run is over, and is judged
@@ -287,8 +292,7 @@ def process(of: storage.Storage, item: Any, client: Any, inbox: Path, settings: 
     try:
         _, unkillable, outcome = _watched(run, client)
     except (EOFError, ConnectionError):
-        # Ended from outside (memory, say): no word on the title.
-        raise Unavailable("the run's process ended without a word") from None
+        raise Died("the run's process ended without a word") from None
     finally:
         run.end()
     if unkillable is not None and ffmpeg.unkillable() is None:
