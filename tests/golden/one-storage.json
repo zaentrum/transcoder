@@ -1,0 +1,984 @@
+{
+ "inbox_refused": [
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e",
+   null
+  ],
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps",
+   null
+  ],
+  [
+   "log",
+   {
+    "error": "worker record: library.inboxDir '{tmp}/katalog/elsewhere' is not <work root>/inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "event": "transcoder.item.inbox_refused",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "warning"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "error": "worker record: library.inboxDir '{tmp}/katalog/elsewhere' is not <work root>/inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "status": "failed"
+   }
+  ],
+  [
+   "left",
+   {}
+  ]
+ ],
+ "legacy_encode": [
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e",
+   null
+  ],
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps",
+   null
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.start",
+    "inbox": "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv",
+    "title": "Clip",
+    "type": "movie"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "status": "in_progress"
+   }
+  ],
+  [
+   "log",
+   {
+    "bff": 0,
+    "blind_blocks": 0,
+    "by": "pictures",
+    "cadence_blocks": 0,
+    "event": "transcoder.item.fields",
+    "found": "progressive",
+    "frames": 1500,
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "mark": null,
+    "matched_combed": 0,
+    "matched_determined": 0,
+    "matched_run": 0,
+    "order": null,
+    "order_by": null,
+    "order_seen": false,
+    "other_blocks": 0,
+    "progressive": 1500,
+    "repeated_bottom": 0,
+    "repeated_top": 0,
+    "tff": 0,
+    "undetermined": 0,
+    "windows": {
+     "film": 0,
+     "unsure": 0,
+     "video": 0,
+     "whole": 5
+    }
+   }
+  ],
+  [
+   "log",
+   {
+    "bit_rate_from": "size-minus-audio",
+    "bucket": 1080,
+    "bucket_by": null,
+    "cap_bps": 8000000,
+    "event": "transcoder.item.cap",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "kind": "movie",
+    "level": "info",
+    "max_bytes": 16106127360,
+    "over": null,
+    "size_bytes": 200000,
+    "stale_tags": null,
+    "video_bit_rate": 26667
+   }
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv"
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json"
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/v1.mkv"
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/first/v1.mkv"
+  ],
+  [
+   "rmdir",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/first"
+  ],
+  [
+   "log",
+   {
+    "chunks_in_fields": null,
+    "combed_out": null,
+    "combed_out_run": null,
+    "done": "none",
+    "dropped_distinct": null,
+    "event": "transcoder.item.fields_verified",
+    "frames": null,
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "warning",
+    "matched_unsure": null,
+    "off_cadence": null,
+    "ok": false,
+    "other_order": null,
+    "repeats": null,
+    "sample_done": "none",
+    "why": "the title was not read through"
+   }
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv"
+  ],
+  [
+   "replace",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json.partial",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json"
+  ],
+  [
+   "replace",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/first/prepared.mkv",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv"
+  ],
+  [
+   "rmdir",
+   "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/first"
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "details": "profile=x265-1080p src_codec=mpeg2video res=1920x1080 maxrate=8Mbps scan=unexamined:pictures:none@25/1 ladder=v0:libx265:1920x1080 kf=interval/6s decode=cpu(cuda off) out_mb=0.0 dur_s=N rate=0.0Mbps(size-minus-audio) cap=movie-1080:8Mbps over=-",
+    "status": "done"
+   }
+  ],
+  [
+   "log",
+   {
+    "decode": "cpu(cuda off)",
+    "event": "transcoder.item.done",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "ladder": "v0:libx265:1920x1080",
+    "level": "info",
+    "profile": "x265-1080p",
+    "seconds": "N",
+    "title": "Clip"
+   }
+  ],
+  [
+   "event",
+   "made",
+   "f001aeff-9c18-4183-b51b-51403af2515e",
+   {
+    "itemId": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "source": "transcoder",
+    "status": "done",
+    "step": "package",
+    "type": "movie"
+   }
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.event.produced",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "step": "package",
+    "topic": "made"
+   }
+  ],
+  [
+   "left",
+   {
+    "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv": 1000,
+    "{tmp}/katalog/packages/_inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json": {
+     "backend": "cpu",
+     "createdAt": "N",
+     "itemId": "f001aeff-9c18-4183-b51b-51403af2515e",
+     "keyframes": "interval",
+     "scan": {
+      "done": "none",
+      "fieldOrder": null,
+      "filter": "setfield=prog",
+      "found": "unexamined",
+      "frameRate": "25/1",
+      "idet": {
+       "bff": 0,
+       "blindBlocks": 0,
+       "cadenceBlocks": 0,
+       "frames": 1500,
+       "matchedCombed": 0,
+       "matchedDetermined": 0,
+       "matchedRun": 0,
+       "otherBlocks": 0,
+       "progressive": 1500,
+       "repeatedBottom": 0,
+       "repeatedTop": 0,
+       "tff": 0,
+       "undetermined": 0,
+       "windows": {
+        "detail": 0,
+        "film": 0,
+        "unsure": 0,
+        "video": 0,
+        "whole": 5
+       }
+      },
+      "judgedBy": "pictures",
+      "order": null,
+      "orderBy": null,
+      "orderSeen": false,
+      "verified": {
+       "complete": false,
+       "ok": false,
+       "sampleDone": "none",
+       "sampleFound": "progressive",
+       "why": "the title was not read through"
+      }
+     },
+     "segmentSeconds": 6,
+     "source": {
+      "bitRate": null,
+      "codec": "mpeg2video",
+      "durationMs": 60000,
+      "frameRate": "25/1",
+      "hdr": false,
+      "height": 1080,
+      "qh1": "sha256:32d861b591c277af24dc5dfd6056b6dfbd1f6a689c148cb120d95739599cd265",
+      "sizeBytes": 200000,
+      "width": 1920
+     },
+     "timestampOffset": -0.0,
+     "version": 1,
+     "video": [
+      {
+       "bitrateBps": 133,
+       "bytes": 1000,
+       "carries": [
+        "video",
+        "audio",
+        "subtitles"
+       ],
+       "codec": "hevc",
+       "encoder": "libx265",
+       "file": "prepared.mkv",
+       "hdr": false,
+       "height": 1080,
+       "id": "v0",
+       "label": "source",
+       "maxrateBps": 8000000,
+       "mode": "encode",
+       "videoStart": null,
+       "width": 1920
+      }
+     ]
+    }
+   }
+  ]
+ ],
+ "missing_source": [
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e",
+   null
+  ],
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps",
+   null
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.start",
+    "inbox": "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv",
+    "title": "Clip",
+    "type": "movie"
+   }
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.missing_file",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "warning",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "error": "source file missing: {tmp}/katalog/.work/incoming/clip.mkv",
+    "status": "failed"
+   }
+  ],
+  [
+   "request",
+   "GET",
+   "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1",
+   null
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.start",
+    "inbox": "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1",
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "level": "info",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv",
+    "title": "Trailer",
+    "type": "extra"
+   }
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.missing_file",
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "level": "warning",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1/steps/transcode",
+   {
+    "error": "source file missing: {tmp}/katalog/.work/incoming/clip.mkv",
+    "status": "failed"
+   }
+  ],
+  [
+   "left",
+   {}
+  ]
+ ],
+ "probe_fails": [
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e",
+   null
+  ],
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps",
+   null
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.start",
+    "inbox": "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv",
+    "title": "Clip",
+    "type": "movie"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "status": "in_progress"
+   }
+  ],
+  [
+   "log",
+   {
+    "error": "ffprobe failed on {tmp}/katalog/.work/incoming/clip.mkv",
+    "event": "transcoder.probe.failed",
+    "exc_info": true,
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "error"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "error": "ffprobe: ffprobe failed on {tmp}/katalog/.work/incoming/clip.mkv",
+    "status": "failed"
+   }
+  ],
+  [
+   "left",
+   {}
+  ]
+ ],
+ "v2_encode": [
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e",
+   null
+  ],
+  [
+   "request",
+   "GET",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps",
+   null
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.start",
+    "inbox": "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv",
+    "title": "Clip",
+    "type": "movie"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "status": "in_progress"
+   }
+  ],
+  [
+   "log",
+   {
+    "bff": 0,
+    "blind_blocks": 0,
+    "by": "pictures",
+    "cadence_blocks": 0,
+    "event": "transcoder.item.fields",
+    "found": "progressive",
+    "frames": 1500,
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "mark": null,
+    "matched_combed": 0,
+    "matched_determined": 0,
+    "matched_run": 0,
+    "order": null,
+    "order_by": null,
+    "order_seen": false,
+    "other_blocks": 0,
+    "progressive": 1500,
+    "repeated_bottom": 0,
+    "repeated_top": 0,
+    "tff": 0,
+    "undetermined": 0,
+    "windows": {
+     "film": 0,
+     "unsure": 0,
+     "video": 0,
+     "whole": 5
+    }
+   }
+  ],
+  [
+   "log",
+   {
+    "bit_rate_from": "size-minus-audio",
+    "bucket": 1080,
+    "bucket_by": null,
+    "cap_bps": 8000000,
+    "event": "transcoder.item.cap",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "kind": "movie",
+    "level": "info",
+    "max_bytes": 16106127360,
+    "over": null,
+    "size_bytes": 200000,
+    "stale_tags": null,
+    "video_bit_rate": 26667
+   }
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv"
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json"
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/v1.mkv"
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/first/v1.mkv"
+  ],
+  [
+   "rmdir",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/first"
+  ],
+  [
+   "log",
+   {
+    "chunks_in_fields": null,
+    "combed_out": null,
+    "combed_out_run": null,
+    "done": "none",
+    "dropped_distinct": null,
+    "event": "transcoder.item.fields_verified",
+    "frames": null,
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "warning",
+    "matched_unsure": null,
+    "off_cadence": null,
+    "ok": false,
+    "other_order": null,
+    "repeats": null,
+    "sample_done": "none",
+    "why": "the title was not read through"
+   }
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv"
+  ],
+  [
+   "replace",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json.partial",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json"
+  ],
+  [
+   "replace",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/first/prepared.mkv",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv"
+  ],
+  [
+   "rmdir",
+   "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/first"
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
+   {
+    "details": "profile=x265-1080p src_codec=mpeg2video res=1920x1080 maxrate=8Mbps scan=unexamined:pictures:none@25/1 ladder=v0:libx265:1920x1080 kf=interval/6s decode=cpu(cuda off) out_mb=0.0 dur_s=N rate=0.0Mbps(size-minus-audio) cap=movie-1080:8Mbps over=-",
+    "status": "done"
+   }
+  ],
+  [
+   "log",
+   {
+    "decode": "cpu(cuda off)",
+    "event": "transcoder.item.done",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "ladder": "v0:libx265:1920x1080",
+    "level": "info",
+    "profile": "x265-1080p",
+    "seconds": "N",
+    "title": "Clip"
+   }
+  ],
+  [
+   "event",
+   "made",
+   "f001aeff-9c18-4183-b51b-51403af2515e",
+   {
+    "itemId": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "source": "transcoder",
+    "status": "done",
+    "step": "package",
+    "type": "movie"
+   }
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.event.produced",
+    "item_id": "f001aeff-9c18-4183-b51b-51403af2515e",
+    "level": "info",
+    "step": "package",
+    "topic": "made"
+   }
+  ],
+  [
+   "left",
+   {
+    "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/prepared.mkv": 1000,
+    "{tmp}/katalog/.work/inbox/f001aeff-9c18-4183-b51b-51403af2515e/renditions.json": {
+     "backend": "cpu",
+     "createdAt": "N",
+     "itemId": "f001aeff-9c18-4183-b51b-51403af2515e",
+     "keyframes": "interval",
+     "scan": {
+      "done": "none",
+      "fieldOrder": null,
+      "filter": "setfield=prog",
+      "found": "unexamined",
+      "frameRate": "25/1",
+      "idet": {
+       "bff": 0,
+       "blindBlocks": 0,
+       "cadenceBlocks": 0,
+       "frames": 1500,
+       "matchedCombed": 0,
+       "matchedDetermined": 0,
+       "matchedRun": 0,
+       "otherBlocks": 0,
+       "progressive": 1500,
+       "repeatedBottom": 0,
+       "repeatedTop": 0,
+       "tff": 0,
+       "undetermined": 0,
+       "windows": {
+        "detail": 0,
+        "film": 0,
+        "unsure": 0,
+        "video": 0,
+        "whole": 5
+       }
+      },
+      "judgedBy": "pictures",
+      "order": null,
+      "orderBy": null,
+      "orderSeen": false,
+      "verified": {
+       "complete": false,
+       "ok": false,
+       "sampleDone": "none",
+       "sampleFound": "progressive",
+       "why": "the title was not read through"
+      }
+     },
+     "segmentSeconds": 6,
+     "source": {
+      "bitRate": null,
+      "codec": "mpeg2video",
+      "durationMs": 60000,
+      "frameRate": "25/1",
+      "hdr": false,
+      "height": 1080,
+      "qh1": "sha256:32d861b591c277af24dc5dfd6056b6dfbd1f6a689c148cb120d95739599cd265",
+      "sizeBytes": 200000,
+      "width": 1920
+     },
+     "timestampOffset": -0.0,
+     "version": 1,
+     "video": [
+      {
+       "bitrateBps": 133,
+       "bytes": 1000,
+       "carries": [
+        "video",
+        "audio",
+        "subtitles"
+       ],
+       "codec": "hevc",
+       "encoder": "libx265",
+       "file": "prepared.mkv",
+       "hdr": false,
+       "height": 1080,
+       "id": "v0",
+       "label": "source",
+       "maxrateBps": 8000000,
+       "mode": "encode",
+       "videoStart": null,
+       "width": 1920
+      }
+     ]
+    }
+   }
+  ]
+ ],
+ "v2_extra": [
+  [
+   "request",
+   "GET",
+   "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1",
+   null
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.item.start",
+    "inbox": "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1",
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "level": "info",
+    "path": "{tmp}/katalog/.work/incoming/clip.mkv",
+    "title": "Trailer",
+    "type": "extra"
+   }
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1/steps/transcode",
+   {
+    "status": "in_progress"
+   }
+  ],
+  [
+   "log",
+   {
+    "bff": 0,
+    "blind_blocks": 0,
+    "by": "pictures",
+    "cadence_blocks": 0,
+    "event": "transcoder.item.fields",
+    "found": "progressive",
+    "frames": 1500,
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "level": "info",
+    "mark": null,
+    "matched_combed": 0,
+    "matched_determined": 0,
+    "matched_run": 0,
+    "order": null,
+    "order_by": null,
+    "order_seen": false,
+    "other_blocks": 0,
+    "progressive": 1500,
+    "repeated_bottom": 0,
+    "repeated_top": 0,
+    "tff": 0,
+    "undetermined": 0,
+    "windows": {
+     "film": 0,
+     "unsure": 0,
+     "video": 0,
+     "whole": 5
+    }
+   }
+  ],
+  [
+   "log",
+   {
+    "bit_rate_from": "size-minus-audio",
+    "bucket": 1080,
+    "bucket_by": null,
+    "cap_bps": 8000000,
+    "event": "transcoder.item.cap",
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "kind": "movie",
+    "level": "info",
+    "max_bytes": 16106127360,
+    "over": null,
+    "size_bytes": 200000,
+    "stale_tags": null,
+    "video_bit_rate": 26667
+   }
+  ],
+  [
+   "log",
+   {
+    "chunks_in_fields": null,
+    "combed_out": null,
+    "combed_out_run": null,
+    "done": "none",
+    "dropped_distinct": null,
+    "event": "transcoder.item.fields_verified",
+    "frames": null,
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "level": "warning",
+    "matched_unsure": null,
+    "off_cadence": null,
+    "ok": false,
+    "other_order": null,
+    "repeats": null,
+    "sample_done": "none",
+    "why": "the title was not read through"
+   }
+  ],
+  [
+   "unlink",
+   "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/prepared.mkv"
+  ],
+  [
+   "replace",
+   "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/renditions.json.partial",
+   "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/renditions.json"
+  ],
+  [
+   "replace",
+   "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/first/prepared.mkv",
+   "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/prepared.mkv"
+  ],
+  [
+   "rmdir",
+   "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/first"
+  ],
+  [
+   "request",
+   "PUT",
+   "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1/steps/transcode",
+   {
+    "details": "profile=x265-1080p src_codec=mpeg2video res=1920x1080 maxrate=8Mbps scan=unexamined:pictures:none@25/1 ladder=v0:libx265:1920x1080 kf=interval/6s decode=cpu(cuda off) out_mb=0.0 dur_s=N rate=0.0Mbps(size-minus-audio) cap=movie-1080:8Mbps over=-",
+    "status": "done"
+   }
+  ],
+  [
+   "log",
+   {
+    "decode": "cpu(cuda off)",
+    "event": "transcoder.item.done",
+    "item_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "ladder": "v0:libx265:1920x1080",
+    "level": "info",
+    "profile": "x265-1080p",
+    "seconds": "N",
+    "title": "Trailer"
+   }
+  ],
+  [
+   "event",
+   "made",
+   "16aa63f3-0000-4000-8000-0000000000e1",
+   {
+    "extraId": "16aa63f3-0000-4000-8000-0000000000e1",
+    "kind": "trailer",
+    "parentId": "ea886f9b-0d06-4f0f-babb-d2a1162f9b01",
+    "source": "transcoder",
+    "status": "queued",
+    "step": "package",
+    "type": "extra"
+   }
+  ],
+  [
+   "log",
+   {
+    "event": "transcoder.extra.event.produced",
+    "extra_id": "16aa63f3-0000-4000-8000-0000000000e1",
+    "level": "info",
+    "parent_id": "ea886f9b-0d06-4f0f-babb-d2a1162f9b01",
+    "step": "package",
+    "topic": "made"
+   }
+  ],
+  [
+   "left",
+   {
+    "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/prepared.mkv": 1000,
+    "{tmp}/katalog/.work/inbox/extra-16aa63f3-0000-4000-8000-0000000000e1/renditions.json": {
+     "backend": "cpu",
+     "createdAt": "N",
+     "itemId": "16aa63f3-0000-4000-8000-0000000000e1",
+     "keyframes": "interval",
+     "scan": {
+      "done": "none",
+      "fieldOrder": null,
+      "filter": "setfield=prog",
+      "found": "unexamined",
+      "frameRate": "25/1",
+      "idet": {
+       "bff": 0,
+       "blindBlocks": 0,
+       "cadenceBlocks": 0,
+       "frames": 1500,
+       "matchedCombed": 0,
+       "matchedDetermined": 0,
+       "matchedRun": 0,
+       "otherBlocks": 0,
+       "progressive": 1500,
+       "repeatedBottom": 0,
+       "repeatedTop": 0,
+       "tff": 0,
+       "undetermined": 0,
+       "windows": {
+        "detail": 0,
+        "film": 0,
+        "unsure": 0,
+        "video": 0,
+        "whole": 5
+       }
+      },
+      "judgedBy": "pictures",
+      "order": null,
+      "orderBy": null,
+      "orderSeen": false,
+      "verified": {
+       "complete": false,
+       "ok": false,
+       "sampleDone": "none",
+       "sampleFound": "progressive",
+       "why": "the title was not read through"
+      }
+     },
+     "segmentSeconds": 6,
+     "source": {
+      "bitRate": null,
+      "codec": "mpeg2video",
+      "durationMs": 60000,
+      "frameRate": "25/1",
+      "hdr": false,
+      "height": 1080,
+      "qh1": "sha256:32d861b591c277af24dc5dfd6056b6dfbd1f6a689c148cb120d95739599cd265",
+      "sizeBytes": 200000,
+      "width": 1920
+     },
+     "timestampOffset": -0.0,
+     "version": 1,
+     "video": [
+      {
+       "bitrateBps": 133,
+       "bytes": 1000,
+       "carries": [
+        "video",
+        "audio",
+        "subtitles"
+       ],
+       "codec": "hevc",
+       "encoder": "libx265",
+       "file": "prepared.mkv",
+       "hdr": false,
+       "height": 1080,
+       "id": "v0",
+       "label": "source",
+       "maxrateBps": 8000000,
+       "mode": "encode",
+       "videoStart": null,
+       "width": 1920
+      }
+     ]
+    }
+   }
+  ]
+ ]
+}
