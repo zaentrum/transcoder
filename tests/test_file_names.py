@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -19,7 +21,7 @@ import structlog
 from test_inbox import EXTRA, ITEM
 from test_one_storage_golden import GOLDEN, SCENARIOS, World, _encoder
 
-from transcoder import main, mounts
+from transcoder import apart, config, main, mounts, storage
 from transcoder.katalog import RECORD_OPENED, RECORD_PLACES
 
 HEADER = {"Zaentrum-File-Names": "1"}
@@ -266,6 +268,47 @@ def test_of_two_volumes_that_hold_a_path_the_named_one_is_opened(
     assert _tree(other) == untouched
     assert (w.inbox / "renditions.json").is_file()
     assert (w.extra_inbox / "renditions.json").is_file()
+
+
+# ------------------------------------------- what is written, and where packages go
+
+def test_the_reason_of_a_failure_is_written_in_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = _world(tmp_path, monkeypatch, NamedWorld)
+    mounts.speaking(True)
+    w.client.fail(ITEM, f"no video stream in {w.share}/movies/clip.mkv")
+    [post] = [e[3] for e in w.said if e[0] == "request" and e[1] == "POST"]
+    assert post == {"reason": "no video stream in media:/movies/clip.mkv"}
+
+
+def test_the_packages_are_on_the_first_volume_of_the_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in ("KATALOG_API_URL", "OIDC_TOKEN_URL", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"):
+        monkeypatch.setenv(key, "http://catalog.test")
+    monkeypatch.delenv("PACKAGES_ROOT", raising=False)
+    monkeypatch.setenv("MEDIA_VOLUMES", "media=/srv/a")
+    assert config.Config.from_env().packages_root == "/srv/a/packages"
+
+
+def test_the_process_of_a_run_of_its_own_writes_names_in_its_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It read no record itself: it is told whether the one it works on holds names."""
+    w = _world(tmp_path, monkeypatch, NamedWorld)
+    monkeypatch.setattr(apart, "START_METHOD", "fork")
+    monkeypatch.setattr(apart.os, "setsid", lambda: None)
+    monkeypatch.setattr(apart.signal, "signal", lambda *_args: None)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setattr(storage, "current", None)
+    monkeypatch.setattr(apart, "_run_here", lambda _pipe, it, _inbox, _settings:
+                        mounts.log_names(None, "", {"path": it.path}))
+    sent: list[tuple] = []
+    item = SimpleNamespace(named=True, path=f"{w.share}/clip.mkv")
+    apart._child(SimpleNamespace(send=sent.append), None, item, tmp_path, None, str(tmp_path))
+    assert sent[0][2] == {"path": "media:/clip.mkv"}
 
 
 def test_a_table_that_is_refused_stops_the_start(

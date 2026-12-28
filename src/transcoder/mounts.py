@@ -153,10 +153,15 @@ def check(opened: Iterable[str]) -> names.NameFault | None:
     return None
 
 
+def holds_names() -> bool:
+    """Whether the record this thread speaks of holds names."""
+    return getattr(_said, "named", _last)
+
+
 def as_names(text: str) -> str:
     """`text` with every path on a volume of this container written as its name, where the
     record it speaks of holds names; else as it is."""
-    if not getattr(_said, "named", _last):
+    if not holds_names():
         return text
     mount = table()
     # What ends a place in a sentence; "-" or a letter would be another folder.
@@ -172,7 +177,7 @@ def as_names(text: str) -> str:
 
 def log_names(_logger: Any, _method: str, event: dict[str, Any]) -> dict[str, Any]:
     """A structlog processor: a name where the record had a name (as_names)."""
-    if not getattr(_said, "named", _last):
+    if not holds_names():
         return event
 
     def turned(value: Any) -> Any:
