@@ -736,6 +736,26 @@ def test_what_does_not_reach_the_disk_is_not_reported(
     title.during.append(lambda _inbox: monkeypatch.setattr(os, "fsync", full))
     broker = title.run()
     assert title.reports() == [("pending", NO_ROOM)] and broker.produced == []
+    assert not title.inbox.exists()
+
+
+@pytest.mark.parametrize("number", [errno.EIO, errno.EDQUOT])
+def test_a_handoff_that_did_not_all_reach_the_disk_is_not_left(
+        title: Title, monkeypatch: pytest.MonkeyPatch, number: int) -> None:
+    """The storage fails the flush, or a quota does that its figures do not
+    show: no packager finds what was written."""
+    def fails(_fd: int) -> None:
+        raise OSError(number, os.strerror(number))
+
+    monkeypatch.setattr(storage, "free_bytes", lambda _root: 1 << 40)
+    title.during.append(lambda _inbox: monkeypatch.setattr(os, "fsync", fails))
+    broker = title.run(polls=6)
+    assert ("done", "made") not in title.reports() and broker.produced == []
+    assert not title.inbox.exists()
+    if number == errno.EDQUOT:                        # an ordinary failure
+        [(_, _, said)] = [w for w in title.catalog.writes if w[2]["status"] != "in_progress"]
+        assert said["status"] == "failed" and said["error"].startswith("handoff: ")
+        assert broker.committed == 1
 
 
 # ---------------------------------------------------------------- no lesser result

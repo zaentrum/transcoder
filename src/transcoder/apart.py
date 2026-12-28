@@ -61,6 +61,10 @@ class Waiting(Exception):
 
 # ---------------------------------------------------------------- the process
 
+class _NotFlushed(Exception):
+    """The handoff could not be flushed, and nothing else was wrong."""
+
+
 class Died(Unavailable):
     """The run's process ended without a word on its title: ended from
     outside, for want of memory say (worker.StorageWaits.died)."""
@@ -88,8 +92,24 @@ class _Writes:
             if storage.no_room(error):
                 raise storage.NoRoom(error)
         else:
-            storage.flush(self._inbox)
+            self._on_the_disk(id_)
         self.end = (status, error, details)
+
+    def _on_the_disk(self, id_: str) -> None:
+        """Flush the handoff. One that did not all get there is not left for a
+        packager; where neither the storage failed it nor is full, the step
+        fails."""
+        from . import worker
+
+        try:
+            storage.flush(self._inbox)
+        except OSError as e:
+            storage.look_for_room()
+            worker._drop_inbox(self._inbox, id_)
+            if storage.is_storage_error(e) or storage.no_room(e):
+                raise
+            self.end = ("failed", f"handoff: {e}"[:500], None)
+            raise _NotFlushed from None
 
 
 def _run_here(pipe: Any, item: Any, inbox: Path, settings: Any) -> tuple:
@@ -100,6 +120,8 @@ def _run_here(pipe: Any, item: Any, inbox: Path, settings: Any) -> tuple:
     try:
         advanced = worker._process_one(item, writes, inbox, settings)
         return ("ran", advanced, writes.end)
+    except _NotFlushed:
+        return ("ran", False, writes.end)
     except Exception as e:
         away = storage.wait_there()
         if isinstance(e, storage.NoRoom) or (not away and storage.no_room(e)):
