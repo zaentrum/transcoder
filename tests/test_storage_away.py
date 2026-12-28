@@ -530,6 +530,24 @@ def test_a_run_that_fails_with_its_storage_gone_is_no_failure(title: Title, gone
         assert [status for status, _ in title.reports()] == ["failed"]
 
 
+def test_an_error_after_an_absence_waits(title: Title) -> None:
+    """Also one the run does not handle: it met an empty mount."""
+    def fails_once(_inbox: Path) -> None:
+        flag = title.root.parent / "failed"
+        if flag.exists():
+            return
+        flag.touch()
+        kept = title.root / "kept-mark"
+        os.rename(title.root / storage.MARK, kept)
+        threading.Timer(0.6, os.rename, (kept, title.root / storage.MARK)).start()
+        raise RuntimeError("nothing where the title was")
+
+    title.during.append(fails_once)
+    broker = title.run()
+    assert title.reports() == [("done", "made")] and len(title.builders()) == 2
+    assert broker.rewound == 1 and broker.committed == 1
+
+
 def test_a_storage_back_after_a_failed_run_is_tried_again(title: Title) -> None:
     def fails_once(_inbox: Path) -> None:
         flag = title.root.parent / "failed"
@@ -674,6 +692,22 @@ def test_a_write_without_room_waits_and_leaves_nothing(
     broker = title.run()
     assert title.reports() == [("pending", NO_ROOM)] and not title.inbox.exists()
     assert broker.committed == 1 and broker.produced == []
+
+
+def test_what_a_run_without_room_wrote_is_taken_away(
+        title: Title, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also where the write that failed is none the run handles itself."""
+    monkeypatch.setattr(storage, "free_bytes", lambda _root: 0)
+
+    def full(item: object, client: object, inbox: Path, _settings: object) -> bool:
+        client.upsert_step(item.id, "in_progress")
+        storage.make_inbox(inbox)
+        (inbox / "v1.mkv").write_bytes(b"a rung")
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(worker, "_run_one", full)
+    title.run()
+    assert title.reports() == [("pending", NO_ROOM)] and not title.inbox.exists()
 
 
 @pytest.mark.parametrize("named", [None, os.path.join(tempfile.gettempdir(), "x")])
