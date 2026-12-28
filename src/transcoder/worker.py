@@ -44,7 +44,7 @@ from typing import Protocol
 
 import structlog
 
-from . import apart, storage
+from . import apart, mounts, names, storage
 from .decision import (
     INTERLACED_FIELD_ORDERS,
     Fields,
@@ -345,6 +345,28 @@ class _NoFailureWithoutStore:
         self._client.upsert_step(id_, status, **said)
 
 
+def unusable(answer: str) -> str:
+    """Why a name that is no file's here fails a step, in words; no name, no path."""
+    if answer == names.MALFORMED:
+        return "worker record: a name in it is not a file's name (malformed)"
+    return "worker record: a name in it leads out of the volumes this transcoder reads (outside)"
+
+
+def _unplaced(client: StepWriter, id_: str, answer: str, volume: str) -> None:
+    """A record that names a file that can't be opened here: a volume this
+    transcoder has not got, or a storage that is away, is waited for (the step
+    pending, no failure and no attempt); a name that is none fails the step
+    with the reason. Nothing is opened or touched."""
+    log.warning("transcoder.item.name_refused", item_id=id_, reason=answer,
+                volume=volume or None)
+    if answer == names.NOT_MOUNTED:
+        client.upsert_step(id_, "pending", details=f"waits_for=not-mounted:{volume}")
+    elif answer == names.STORAGE_AWAY:
+        client.upsert_step(id_, "pending", details=f"waits_for={WAITS_AWAY}")
+    else:
+        client.upsert_step(id_, "failed", error=unusable(answer))
+
+
 def _process_one(
     item: ClaimedItem | ClaimedExtra,
     client: StepWriter,
@@ -385,6 +407,11 @@ def _run_one(
     settings: EncodeSettings,
 ) -> bool:
     """_process_one."""
+    # a record with names: what the disk says of them, before anything is opened
+    opened = getattr(item, "opened", ())
+    if opened and (found := mounts.check(opened)) is not None:
+        _unplaced(client, item.id, found.answer, found.volume)
+        return False
     log.info(
         "transcoder.item.start",
         item_id=item.id,
@@ -1303,6 +1330,10 @@ def _handle_item(
         _emit_transcoded(
             producer, produce_topic, item, upstream_type, stop
         )
+        return
+
+    if item.fault is not None:
+        _unplaced(client, item.id, *item.fault)
         return
 
     try:

@@ -13,6 +13,7 @@ import os
 from dataclasses import dataclass
 
 from .decision import DEFAULT_DEINTERLACE, DEINTERLACE_RATES, GIB, Caps, parse_ladder
+from .mounts import media_place
 
 # The extras' ladder when EXTRA_LADDER is unset or empty: two H.264
 # rungs. An extra is served without an on-the-fly fallback, so keep every
@@ -45,7 +46,7 @@ class Config:
     # `{packages_root}/_inbox/{itemId}/` (an extra: `_inbox/extra-<id>/`).
     # On the v2 library layout the record names the inbox
     # (`library.inboxDir`) and this is not used.
-    packages_root: str = "/var/lib/katalog/packages"
+    packages_root: str = f"{media_place()}/packages"
     # NVENC quality / rate-control knobs, tuned for the packager:
     #   - preset p5: NVENC "slow" — best quality on the 3090 family
     #     without falling off the realtime curve. p6/p7 are higher
@@ -140,7 +141,7 @@ class Config:
             consume_topic=os.environ.get("CONSUME_TOPIC", "stube.catalog.item.analyzed"),
             produce_topic=os.environ.get("PRODUCE_TOPIC", "stube.catalog.item.transcoded"),
             security_protocol=os.environ.get("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT"),
-            packages_root=os.environ.get("PACKAGES_ROOT", "/var/lib/katalog/packages"),
+            packages_root=os.environ.get("PACKAGES_ROOT", f"{media_place()}/packages"),
             nvenc_preset=os.environ.get("NVENC_PRESET", "p5"),
             nvenc_cq=int(os.environ.get("NVENC_CQ", "23")),
             maxrate_1080p_mbps=_override("NVENC_MAXRATE_1080P_MBPS"),

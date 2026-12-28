@@ -25,6 +25,7 @@ import structlog
 import uvicorn
 from fastapi import FastAPI, Response
 
+from . import mounts
 from .config import Config
 from .decision import parse_ladder
 from .extras import run_extras_worker
@@ -55,6 +56,7 @@ def _configure_logging() -> None:
         processors=[
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso"),
+            mounts.log_names,   # a name where the record had a name
             structlog.processors.JSONRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
@@ -64,6 +66,11 @@ def _configure_logging() -> None:
 def main() -> int:
     _configure_logging()
     log = structlog.get_logger("transcoder.main")
+    try:
+        mounts.table()      # MEDIA_VOLUMES, refused as a whole or not at all
+    except ValueError as e:
+        log.error("transcoder.mount_table_refused", error=str(e))
+        return 1
     cfg = Config.from_env()
     # Probe NVENC once: a box without a GPU (or with ENCODER=cpu) encodes
     # with libx265 / libx264 instead of never transcoding at all.

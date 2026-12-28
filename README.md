@@ -189,6 +189,30 @@ it holds cannot be told from a shorter title: a cut MPEG-TS, which has no
 header to say more, or a cut AVI, whose length ffmpeg takes from what is
 there. Both are made as far as they go.
 
+## File names
+
+Every request to the catalog carries `Zaentrum-File-Names: 1`. An answer with
+the same header names each file by volume and path, `<volume>:/<path>`; one
+without it holds full paths, used as they are. Each answer's header decides.
+
+`MEDIA_VOLUMES` is where this transcoder has the volumes mounted:
+`media=/var/lib/katalog,fast=/var/lib/katalog-volumes/fast`. Without it,
+`media` is `/var/lib/katalog` and every other volume is
+`/var/lib/katalog-volumes/<name>`. A table that is refused stops the start.
+`PACKAGES_ROOT` defaults to `packages` on `media`.
+
+- `path`, `library.inboxDir` and `library.storage.root` become paths of this
+  transcoder where the record is read.
+- Step reports and log lines carry names where the record had names.
+- A volume this transcoder has not got: the step is `pending` with
+  `waits_for=not-mounted:<name>`, no attempt is counted. A volume whose folder
+  is away: `waits_for=storage-away`. A name that is no file's, or one that
+  leads out of the volumes: the step fails with the reason. Nothing is written
+  or removed in any of these.
+
+The rule is [zaentrum/schemas](https://github.com/zaentrum/schemas)'s
+`files/v1`; `names.py` is a copy of its reference implementation.
+
 ## Titles on several storages
 
 With several storages a worker record names its title's as `library.storage`

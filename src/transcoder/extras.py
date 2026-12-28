@@ -82,6 +82,7 @@ from .worker import (
     InboxError,
     StorageWaits,
     _process_one,
+    _unplaced,
     handoff_inbox,
     storage_of,
     waited_out,
@@ -336,6 +337,9 @@ def _handle_extra(
         return
 
     steps = ExtraSteps(client)
+    if extra.fault is not None:
+        _unplaced(steps, extra.id, *extra.fault)
+        return
     try:
         inbox = handoff_inbox(extra.library, extra_inbox_name(extra.id),
                               extra_inbox_dir(packages_root, extra.id))

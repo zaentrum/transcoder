@@ -41,6 +41,10 @@ Token refresh on 401 is handled here so the worker loop stays
 straightforward. Same shape as packager/katalog.py — the two clients
 are intentionally parallel so anyone reading both sees the same
 shape.
+
+Every request asks for names (mounts.ASK). Where a record's answer holds
+them, each place in it is made a path of this container here, where the
+record is read; what a report says of a path is the name again.
 """
 
 from __future__ import annotations
@@ -53,7 +57,14 @@ from typing import Any
 import httpx
 import structlog
 
+from . import mounts
+
 log = structlog.get_logger(__name__)
+
+# The fields of an item's and of an extra's worker record that hold a place this
+# transcoder reads, and of them those whose files a run opens (mounts.read).
+RECORD_PLACES = ("path", "library.inboxDir", "library.storage.root")
+RECORD_OPENED = ("path", "library.inboxDir")
 
 # Keycloak default for client_credentials is 300 s; refresh 30 s ahead
 # so we never send a token within seconds of expiry.
@@ -194,11 +205,26 @@ class ClaimedItem:
     # for the stream's own when the file is a copy that lost the container's
     # mark. None: the stream's.
     field_order: str | None = None
+    # Whether the record named its files, why a name of it can't be used here
+    # (answer, volume: nothing is opened then), and the names to ask the disk
+    # about before a run (mounts.check).
+    named: bool = False
+    fault: tuple[str, str] | None = None
+    opened: tuple[str, ...] = ()
 
     @classmethod
-    def from_json(cls, body: dict[str, Any]) -> ClaimedItem:
+    def from_json(
+        cls, body: dict[str, Any], record: mounts.Record | None = None
+    ) -> ClaimedItem:
+        """The record of `body`; `record` is what reading its answer found
+        (mounts.read), None for a body as it stands."""
+        record = record or mounts.Record(body)
+        body = record.body
         order = body.get("sourceFieldOrder")
         return cls(
+            named=record.named,
+            fault=_fault(record),
+            opened=record.opened,
             id=body["id"],
             type=body["type"],
             title=body.get("title") or "",
@@ -228,12 +254,24 @@ class ClaimedExtra:
     removed: bool = False
     # The record's `library` block (v2 layout), as an item's.
     library: LibraryRecord | None = None
+    # As an item's.
+    named: bool = False
+    fault: tuple[str, str] | None = None
+    opened: tuple[str, ...] = ()
     type: str = field(default="extra", init=False)
 
     @classmethod
-    def from_json(cls, extra_id: str, body: dict[str, Any]) -> ClaimedExtra:
-        """The record of `extra_id`, the id the request named."""
+    def from_json(
+        cls, extra_id: str, body: dict[str, Any], record: mounts.Record | None = None
+    ) -> ClaimedExtra:
+        """The record of `extra_id`, the id the request named; `record` as an
+        item's."""
+        record = record or mounts.Record(body)
+        body = record.body
         return cls(
+            named=record.named,
+            fault=_fault(record),
+            opened=record.opened,
             id=extra_id,
             parent_id=str(body.get("parentId") or ""),
             kind=str(body.get("kind") or ""),
@@ -243,6 +281,12 @@ class ClaimedExtra:
             removed=bool(body.get("removedAt") or body.get("removed")),
             library=LibraryRecord.from_json(body.get("library")),
         )
+
+
+def _fault(record: mounts.Record) -> tuple[str, str] | None:
+    """Why a name of a record can't be used here, as plain data: the record goes
+    into a run's own process (apart.py)."""
+    return None if record.fault is None else (record.fault.answer, record.fault.volume)
 
 
 class KatalogClient:
@@ -286,7 +330,7 @@ class KatalogClient:
         return self._token
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._ensure_token()}"}
+        return {"Authorization": f"Bearer {self._ensure_token()}", **mounts.ASK}
 
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         url = f"{self._base}{path}"
@@ -337,7 +381,9 @@ class KatalogClient:
             # Item exists but has no primary asset (e.g. metadata-only
             # row). Nothing for the transcoder to encode.
             return None
-        return ClaimedItem.from_json(body)
+        return ClaimedItem.from_json(
+            body, mounts.read(body, resp.headers, RECORD_PLACES, RECORD_OPENED)
+        )
 
     def get_steps(self, item_id: str) -> dict[str, str]:
         """Return the current status of every step on `item_id`. The
@@ -375,7 +421,10 @@ class KatalogClient:
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
-        return ClaimedExtra.from_json(extra_id, resp.json())
+        body = resp.json()
+        return ClaimedExtra.from_json(
+            extra_id, body, mounts.read(body, resp.headers, RECORD_PLACES, RECORD_OPENED)
+        )
 
     # ------------------------------------------------------------- steps
     def upsert_step(
@@ -417,9 +466,9 @@ class KatalogClient:
     ) -> None:
         body: dict[str, Any] = {"status": status}
         if error is not None:
-            body["error"] = error[:500]
+            body["error"] = mounts.as_names(error)[:500]
         if details is not None:
-            body["details"] = details
+            body["details"] = mounts.as_names(details)
         self._record(
             lambda: self._request("PUT", path, json=body),
             lambda: self._put_step(path, status, error, details, **ids),
@@ -474,6 +523,7 @@ class KatalogClient:
         records it as the `scan` step failed and skips the analyzer steps
         still waiting; the transcode step is left as it is. Raises
         Unrecorded until the catalog has taken it."""
+        reason = mounts.as_names(reason)
         self._record(
             lambda: self._request("POST", f"/api/analyze/items/{item_id}/fail",
                                   json={"reason": reason}),

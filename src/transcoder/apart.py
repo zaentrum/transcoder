@@ -35,7 +35,7 @@ from typing import Any
 
 import structlog
 
-from . import ffmpeg, storage
+from . import ffmpeg, mounts, storage
 from .katalog import WAITS_AWAY, WAITS_NO_ROOM, Unavailable
 
 log = structlog.get_logger(__name__)
@@ -146,6 +146,8 @@ def _child(pipe: Any, of: storage.Storage, item: Any, inbox: Path, settings: Any
         from .main import _configure_logging
 
         _configure_logging()
+    # its logs write names where the record had them
+    mounts.speaking(getattr(item, "named", False))
     outcome = _run_here(pipe, item, inbox, settings)
     pipe.send(("end", ffmpeg.unkillable(), outcome))
 
