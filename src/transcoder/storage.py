@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -318,6 +319,8 @@ MARK = ".storage.json"
 MARK_SECONDS = 10.0
 # The answers of a storage with no room for a write, and a tool's words for them.
 NO_ROOM_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
+# A storage with less than this free has too little room for a run's writes.
+ROOM_BYTES = 1 << 30
 
 
 @dataclass(frozen=True)
@@ -492,22 +495,53 @@ def flush(folder: Path) -> None:
                 os.close(fd)
 
 
-def no_room(said: BaseException | str | None) -> bool:
-    """Whether an error, or what led to it, or a tool's words, is a write
-    that failed for want of room or by a quota. Not one in the temporary
-    folder, whose disk is no storage."""
+def _says_no_room(said: BaseException | str | None) -> bool:
+    """Whether an error, or what led to it, or a tool's words, say that a
+    write had no room or was over a quota."""
     if isinstance(said, str):
-        return tempfile.gettempdir() not in said and any(
-            os.strerror(n) in said for n in NO_ROOM_ERRNOS)
+        return any(os.strerror(n) in said for n in NO_ROOM_ERRNOS)
     seen: set[int] = set()
     while said is not None and id(said) not in seen:
         seen.add(id(said))
-        name = getattr(said, "filename", None)
-        if isinstance(name, str) and Path(name).is_relative_to(tempfile.gettempdir()):
-            return False
         if isinstance(said, OSError) and said.errno in NO_ROOM_ERRNOS:
             return True
-        if no_room(str(said)):
+        if _says_no_room(str(said)):
             return True
         said = said.__cause__ or said.__context__
     return False
+
+
+# Whether the run's storage was short of room when it was last looked at.
+_short = False
+
+
+def free_bytes(root: str) -> int:
+    """What of the volume at `root` is free to this process."""
+    volume = os.statvfs(root)
+    return volume.f_bavail * volume.f_frsize
+
+
+def forget_room() -> None:
+    """A tool is started: what was seen of the room is of before it."""
+    global _short
+    _short = False
+
+
+def look_for_room() -> None:
+    """In a run on a storage, after a tool ran and before anything the run
+    wrote is removed: note a storage that has less than ROOM_BYTES free."""
+    global _short
+    if current is not None:
+        with suppress(OSError):
+            _short = _short or free_bytes(current.root) < ROOM_BYTES
+
+
+def no_room(said: BaseException | str | None) -> bool:
+    """Whether a failure is for want of room on the run's storage: it says a
+    write had no room or was over a quota, and the storage itself showed too
+    little (look_for_room). The words alone are no proof: they may be of the
+    temporary folder, or of a limit the storage's figures do not show."""
+    if not _says_no_room(said):
+        return False
+    look_for_room()
+    return _short

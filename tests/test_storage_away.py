@@ -53,6 +53,7 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(storage, "_looks", {})
     monkeypatch.setattr(apart, "_lingering", {})
     monkeypatch.setattr(ffmpeg, "_UNKILLED", [])
+    monkeypatch.setattr(storage, "_short", False)
     yield
 
 
@@ -634,7 +635,12 @@ def test_an_ffmpeg_that_will_not_die_makes_the_pod_unhealthy(title: Title) -> No
 # ---------------------------------------------------------------- no room
 
 @pytest.mark.parametrize("what", ["ENOSPC", "EDQUOT", "ffmpeg's words"])
-def test_a_write_without_room_waits_and_leaves_nothing(title: Title, what: str) -> None:
+def test_a_write_without_room_waits_and_leaves_nothing(
+        title: Title, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
+    # the storage is short of room for as long as what the run wrote is on it
+    monkeypatch.setattr(storage, "free_bytes",
+                        lambda _root: 0 if (title.inbox / "v1.mkv").exists() else 1 << 40)
+
     def full(inbox: Path) -> None:
         if what == "ffmpeg's words":
             raise TranscodeError("libx265 exited 1: av_interleaved_write_frame(): "
@@ -648,14 +654,55 @@ def test_a_write_without_room_waits_and_leaves_nothing(title: Title, what: str) 
     assert broker.committed == 1 and broker.produced == []
 
 
-def test_a_full_temporary_folder_is_no_full_storage(title: Title) -> None:
+@pytest.mark.parametrize("named", [None, os.path.join(tempfile.gettempdir(), "x")])
+def test_a_full_temporary_folder_is_no_full_storage(
+        title: Title, monkeypatch: pytest.MonkeyPatch, named: str | None) -> None:
+    """A write's own error names no file: only the storage's figures tell."""
+    monkeypatch.setattr(storage, "free_bytes", lambda _root: storage.ROOM_BYTES)
+
     def full(_inbox: Path) -> None:
-        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC),
-                      os.path.join(tempfile.gettempdir(), "x"))
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), *filter(None, [named]))
 
     title.during.append(full)
     title.run()
     assert [status for status, _ in title.reports()] == ["failed"]
+
+
+def test_a_full_storage_is_one_whatever_else_the_tool_says(
+        title: Title, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(storage, "free_bytes", lambda _root: storage.ROOM_BYTES - 1)
+    said = (f"libx265 exited 228: Output #1, null, to {tempfile.gettempdir()}/verify/raw.txt\n"
+            f"[matroska] Error writing trailer of v1.mkv: {os.strerror(errno.ENOSPC)}")
+
+    def full(_inbox: Path) -> None:
+        raise TranscodeError(said)
+
+    title.during.append(full)
+    title.run()
+    assert title.reports() == [("pending", NO_ROOM)]
+
+
+def test_the_room_is_looked_at_while_an_encode_s_partials_are_there(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ffmpeg's failed run is removed before anyone reads what it said."""
+    on_a_storage(tmp_path, monkeypatch)
+    rung = SimpleNamespace(id="v0", encoder="libx265", mode="encode", width=720, height=576)
+    out = ffmpeg.EncodeOutput(rung=rung, partial=tmp_path / "v1.mkv.partial",
+                              final=tmp_path / "v1.mkv")
+    monkeypatch.setattr(storage, "free_bytes",
+                        lambda _root: 0 if out.partial.exists() else 1 << 40)
+    said = f"Error writing trailer: {os.strerror(errno.ENOSPC)}"
+
+    def run(args: list[str]) -> tuple:
+        out.partial.write_bytes(b"cut short")
+        return subprocess.CompletedProcess(args, 228, "", said), False
+
+    monkeypatch.setattr(ffmpeg, "_run_watched", run)
+    with pytest.raises(TranscodeError) as failed:
+        ffmpeg.run_encode(["ffmpeg"], [out], log_label=ITEM)
+    assert not out.partial.exists() and storage.no_room(failed.value)
+    storage.forget_room()                    # the next tool's run is judged anew
+    assert not storage.no_room(failed.value)
 
 
 def test_what_does_not_reach_the_disk_is_not_reported(
@@ -663,6 +710,7 @@ def test_what_does_not_reach_the_disk_is_not_reported(
     def full(_fd: int) -> None:
         raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))
 
+    monkeypatch.setattr(storage, "free_bytes", lambda _root: 0)
     title.during.append(lambda _inbox: monkeypatch.setattr(os, "fsync", full))
     broker = title.run()
     assert title.reports() == [("pending", NO_ROOM)] and broker.produced == []
@@ -692,6 +740,8 @@ def test_a_second_encode_the_storage_fails_is_no_done_title(
     """The whole says otherwise than the sample and the title is made again:
     where the storage fails that encode, the first package does not stand."""
     goes = on_a_storage(tmp_path, monkeypatch)
+    if how == "no room":
+        monkeypatch.setattr(storage, "free_bytes", lambda _root: 0)
     real, outcomes = worker._process_one, []
 
     class Pipe:

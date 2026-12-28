@@ -2772,13 +2772,17 @@ def _run_watched(args: list[str], stall_seconds: float = STALL_SECONDS,
 def _watched(args: list[str],
              outputs: list[EncodeOutput]) -> tuple[subprocess.CompletedProcess, bool]:
     """_run_watched, the partials removed when it raises (an ffmpeg that
-    would not die)."""
+    would not die). The storage's room is looked at while what the run wrote
+    is still there."""
+    storage.forget_room()
     try:
-        return _run_watched(args)
+        run = _run_watched(args)
     except TranscodeError:
         for out in outputs:
             out.partial.unlink(missing_ok=True)
         raise
+    storage.look_for_room()
+    return run
 
 
 def _judge_run(result: subprocess.CompletedProcess, stalled: bool,

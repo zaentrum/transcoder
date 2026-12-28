@@ -244,7 +244,9 @@ def _remove_old_top(inbox: Path) -> None:
 
 def _drop_inbox(inbox: Path, item_id: str) -> None:
     """Remove the item's inbox, files and all, so that no packager takes
-    half a handoff, or an older run's, for this one. Best-effort."""
+    half a handoff, or an older run's, for this one. Best-effort. A storage
+    of several is asked for its room first, with the files still there."""
+    storage.look_for_room()
     try:
         _clear_inbox_files(inbox, item_id)
         if inbox.exists():
@@ -760,6 +762,7 @@ def _placed(results: list, inbox: Path, contract: Callable[[list], dict]) -> lis
             if r.path.name == TOP_FILE:
                 r.path.replace(inbox / TOP_FILE)
     except (TranscodeError, OSError):
+        storage.look_for_room()
         # The contract first, and each by itself: whatever stays behind, one
         # file that cannot be removed leaves no other in its place.
         for path in (inbox / RENDITIONS_FILE, *(r.path for r in placed)):
