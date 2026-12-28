@@ -382,6 +382,126 @@ def test_a_tool_that_is_slow_is_no_storage_that_is_away(title: Title) -> None:
     assert title.reports() == [("done", "made")]
 
 
+@pytest.mark.parametrize("times", [0.8, 1.4])
+def test_a_mark_that_answers_late_each_time_is_a_storage_that_is_there(
+        title: Title, monkeypatch: pytest.MonkeyPatch, times: float) -> None:
+    """Slow is not away: under a run, a read that is over its limit counts all
+    the same once it answers."""
+    real, loop, seconds = storage._read, os.getpid(), storage.MARK_SECONDS * times
+    slow = title.root.parent / "slow"
+
+    def read(root: str) -> tuple:
+        if os.getpid() == loop and slow.exists():
+            time.sleep(seconds)
+        return real(root)
+
+    def works(_inbox: Path) -> None:
+        slow.touch()
+        time.sleep(apart.GRACE_SECONDS * 3)
+        slow.unlink()
+
+    monkeypatch.setattr(storage, "_read", read)
+    title.during.append(works)
+    title.run()
+    assert title.reports() == [("done", "made")]
+
+
+def test_a_mark_seen_again_ends_the_absence(title: Title) -> None:
+    """Gone for longer than the grace in all, never at a stretch."""
+    def blinks(_inbox: Path) -> None:
+        kept = title.root / "kept-mark"
+        for _ in range(3):
+            os.rename(title.root / storage.MARK, kept)
+            time.sleep(apart.GRACE_SECONDS * 0.6)
+            os.rename(kept, title.root / storage.MARK)
+            time.sleep(apart.PROBE_SECONDS * 4)
+
+    title.during.append(blinks)
+    title.run()
+    assert title.reports() == [("done", "made")]
+
+
+# ---------------------------------------------------------------- the mark
+
+def test_a_read_that_was_out_already_is_no_answer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whoever asks waits for it, and then reads the mark itself."""
+    of = storage.Storage(STORAGE_ID, "media", PLATFORM, str(tmp_path))
+    held, reads, first_said = threading.Event(), [], []
+
+    def read(_root: str) -> tuple:
+        reads.append(None)
+        if len(reads) == 1:
+            held.wait(10)
+            return {"platform": PLATFORM, "storage": STORAGE_ID}, None
+        return None, ""                                  # gone since
+
+    monkeypatch.setattr(storage, "_read", read)
+    monkeypatch.setattr(storage, "MARK_SECONDS", 10.0)
+    first = threading.Thread(target=lambda: first_said.append(storage.fault(of)))
+    first.start()
+    while not reads:
+        time.sleep(0.01)
+    threading.Timer(0.2, held.set).start()
+    assert storage.fault(of) == "its mark is not there" and len(reads) == 2
+    first.join(10)
+    assert first_said == [None]
+
+
+def test_the_volume_is_asked_for_its_room_after_the_mark(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A share's client may answer the mark from its cache, the room never."""
+    mark(tmp_path)
+    of = storage.Storage(STORAGE_ID, "media", PLATFORM, str(tmp_path))
+    asked: list[str] = []
+    read_bytes, statvfs = Path.read_bytes, os.statvfs
+
+    def stale(root: str) -> os.statvfs_result:
+        asked.append("room")
+        raise OSError(errno.ESTALE, os.strerror(errno.ESTALE), root)
+
+    monkeypatch.setattr(Path, "read_bytes", lambda p: asked.append("mark") or read_bytes(p))
+    monkeypatch.setattr(os, "statvfs", lambda root: asked.append("room") or statvfs(root))
+    assert storage.mark_fault(of) is None and asked == ["mark", "room"]
+    monkeypatch.setattr(os, "statvfs", stale)
+    assert "can't be read" in storage.mark_fault(of)
+
+
+# ---------------------------------------------------------------- the flush
+
+def test_every_file_and_folder_of_the_handoff_reaches_the_disk(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inbox = tmp_path / "inbox"
+    (inbox / "first").mkdir(parents=True)
+    (inbox / "v1.mkv").write_bytes(b"x")
+    (inbox / "first" / "v2.mkv").write_bytes(b"x")
+    flushed: list[int] = []
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        flushed.append(os.fstat(fd).st_ino)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    storage.flush(inbox)
+    assert set(flushed) == {p.stat().st_ino for p in [inbox, *inbox.rglob("*")]}
+
+
+def test_a_folder_that_cannot_be_listed_fails_the_flush(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "first").mkdir()
+    real = os.scandir
+
+    def scandir(path: str = ".") -> object:
+        if str(path).endswith("first"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(OSError):
+        storage.flush(tmp_path)
+
+
 @pytest.mark.parametrize("gone", [False, True])
 def test_a_run_that_fails_with_its_storage_gone_is_no_failure(title: Title, gone: bool) -> None:
     """An empty mount answers at once: an error, not a hang."""

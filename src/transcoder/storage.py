@@ -387,21 +387,25 @@ def mark_fault(of: Storage) -> str | None:
 class _Look:
     """One read of a mark, on a thread of its own, for as long as it takes."""
 
-    def __init__(self, root: str) -> None:
+    def __init__(self, of: Storage) -> None:
         self.began = time.monotonic()
         self.done = threading.Event()
         self.doc: Any = None
         self.why: str | None = None
-        threading.Thread(target=self._ask, args=(root,), daemon=True,
+        threading.Thread(target=self._ask, args=(of,), daemon=True,
                          name="transcoder-mark").start()
 
-    def _ask(self, root: str) -> None:
-        self.doc, self.why = _read(root)
+    def _ask(self, of: Storage) -> None:
+        self.doc, self.why = _read(of.root)
+        if _judged(of, self.doc, self.why) is None:
+            _right[of] = time.monotonic()       # late or not: it is there
         self.done.set()
 
 
 _looks: dict[str, _Look] = {}
 _looks_lock = threading.Lock()
+# When a read of each storage's mark last answered that it is there.
+_right: dict[Storage, float] = {}
 
 # What a look says that got no answer in time.
 NO_ANSWER = "it does not answer"
@@ -417,7 +421,7 @@ def fault(of: Storage) -> str | None:
             asked = _looks.get(of.root)
             own = asked is None or asked.done.is_set()
             if asked is None or own:
-                asked = _looks[of.root] = _Look(of.root)
+                asked = _looks[of.root] = _Look(of)
         if not own and time.monotonic() - asked.began >= MARK_SECONDS:
             return NO_ANSWER
         if not asked.done.wait(max(0.0, deadline - time.monotonic())):
@@ -426,6 +430,12 @@ def fault(of: Storage) -> str | None:
             return _judged(of, asked.doc, asked.why)
         if time.monotonic() >= deadline:
             return NO_ANSWER
+
+
+def answered(of: Storage) -> float:
+    """When (time.monotonic) a read that fault began last answered that the
+    storage is there, however long it took; 0 where none has."""
+    return _right.get(of, 0.0)
 
 
 def ensure() -> None:

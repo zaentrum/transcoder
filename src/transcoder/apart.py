@@ -6,9 +6,10 @@ done since. A process can be ended. So the run of a title on such a storage
 (worker._process_one) is made in one, in a group of its own with the ffmpegs it
 starts, and the loop that started it watches the storage's mark:
 
-  * the mark not there, or not answering, for GRACE_SECONDS: the group is
+  * no read of the mark that answers "there" for GRACE_SECONDS: the group is
     killed, and the step waits for the storage. An ffmpeg that is merely slow
-    says nothing of the storage: only the mark does.
+    says nothing of the storage: only the mark does, and an answer that comes
+    late counts.
   * a process that does not end stays on the books (lingering): no title of
     its storage is begun while it does.
 
@@ -210,24 +211,26 @@ def before(of: storage.Storage) -> str | None:
 
 
 class _Watch:
-    """A storage's mark, read every PROBE_SECONDS while something works on it."""
+    """A storage's mark, read every PROBE_SECONDS while something works on it.
+    Slow is not away: the storage is gone once no read has answered that it
+    is there for GRACE_SECONDS, and an answer counts however late it comes."""
 
     def __init__(self, of: storage.Storage) -> None:
         self.of = of
-        self._gone: float | None = None
+        self._began = time.monotonic()      # it began on a storage that was there
         self._looked = 0.0
+        self._there = True
 
     def lost(self) -> bool:
         """Whether the storage has been gone for GRACE_SECONDS."""
         if time.monotonic() - self._looked >= PROBE_SECONDS:
             self._looked = time.monotonic()
             why = storage.fault(self.of)
-            if why is None:
-                self._gone = None
-            elif self._gone is None:
-                self._gone = self._looked
+            if why is not None and self._there:
                 log.warning("transcoder.storage.not_there", storage=self.of.name, why=why)
-        return self._gone is not None and time.monotonic() - self._gone >= GRACE_SECONDS
+            self._there = why is None
+        right = max(self._began, storage.answered(self.of))
+        return time.monotonic() - right >= GRACE_SECONDS
 
 
 def looked(of: storage.Storage, ask: Callable[[], str | None]) -> str | None:
