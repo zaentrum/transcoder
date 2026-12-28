@@ -71,6 +71,32 @@ AWAY_STATUSES = frozenset({401, 403, 408, 429})
 # not know the title, or (an extra's step) its file is gone.
 GONE_STATUSES = frozenset({404, 409})
 
+# What a title waits for, in the catalog's words: its storage is away, or has
+# no room. A step reported `pending` with details "waits_for=<one>" says so,
+# and so does a 503 to a record's read, in its `reason`.
+WAITS_AWAY = "storage-away"
+WAITS_NO_ROOM = "no-room"
+WAITS = frozenset({WAITS_AWAY, WAITS_NO_ROOM})
+
+
+class Waits(Exception):
+    """The catalog answers that a title waits for its storage: its step says
+    so already, no attempt is counted, and the catalog sends the message
+    again. Nothing is reported."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _waits_for(resp: httpx.Response) -> str | None:
+    """What a 503 says the title waits for; None for any other."""
+    try:
+        reason = resp.json()["reason"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return reason if isinstance(reason, str) and reason in WAITS else None
+
 
 class Unavailable(Exception):
     """The catalog cannot answer a read: it is not reached, does not answer
@@ -128,9 +154,12 @@ class LibraryRecord:
     `<work root>/inbox/extra-<extraId>` for an extra. The catalog decides
     it, and the packager reads it back from the same record; the block's
     other keys (the title's folder, the version being built, ...) are the
-    packager's."""
+    packager's. With several storages it also reads `storage`, the one the
+    title is on (storage.parse, worker.storage_of)."""
     contract: object
     inbox_dir: str | None
+    # library.storage as it came; None with one storage.
+    storage: object = None
 
     @classmethod
     def from_json(cls, block: object) -> LibraryRecord | None:
@@ -145,6 +174,7 @@ class LibraryRecord:
         return cls(
             contract=block.get("contract"),
             inbox_dir=inbox if isinstance(inbox, str) and inbox else None,
+            storage=block.get("storage"),
         )
 
 
@@ -280,6 +310,8 @@ class KatalogClient:
             raise Unavailable(f"http {e.response.status_code}") from e
         except Exception as e:  # nothing reached or answered, or no token
             raise Unavailable(type(e).__name__) from e
+        if resp.status_code == 503 and (waits := _waits_for(resp)) is not None:
+            raise Waits(waits)
         if resp.status_code >= 500 or resp.status_code in AWAY_STATUSES:
             raise Unavailable(f"http {resp.status_code}", limited=resp.status_code == 500)
         return resp
@@ -328,7 +360,7 @@ class KatalogClient:
             body = resp.json()
             steps = body.get("steps") or {}
             return {str(k): str(v) for k, v in steps.items()}
-        except Unavailable:
+        except (Unavailable, Waits):
             raise
         except Exception as e:  # an answer nothing can be read from
             raise Unavailable(type(e).__name__, limited=True) from e

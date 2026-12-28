@@ -58,6 +58,7 @@ from typing import Any
 
 import structlog
 
+from . import apart
 from .ffmpeg import EncodeSettings
 from .kafka import (
     Undelivered,
@@ -71,7 +72,7 @@ from .kafka import (
     produce_event,
     rewind,
 )
-from .katalog import ClaimedExtra, KatalogClient, Unavailable, Unrecorded
+from .katalog import WAITS_AWAY, ClaimedExtra, KatalogClient, Unavailable, Unrecorded, Waits
 from .storage import StorageFailed
 from .worker import (
     CATALOG_PAUSE_SECONDS,
@@ -82,6 +83,7 @@ from .worker import (
     StorageWaits,
     _process_one,
     handoff_inbox,
+    storage_of,
     waited_out,
     waiting_details,
 )
@@ -175,6 +177,11 @@ def run_extras_worker(
                 continue
 
             place = (msg.partition(), msg.offset(), raw)
+            if place not in owed and (away := waits.gone(place)) is not None:
+                log.warning("transcoder.extra.storage.away", extra_id=extra_id, why=away)
+                waits.done(place)
+                owed[place] = partial(client.upsert_extra_step, extra_id, "pending",
+                                      details=f"waits_for={WAITS_AWAY}")
             if place not in owed and (still := waits.still(place)) is not None:
                 why = waits.unreadable(place, still)
                 if why is None:
@@ -287,7 +294,11 @@ def _handle_extra(
     commits, except on Undelivered, Unavailable and Unrecorded."""
     stop = stop or threading.Event()
     retry = is_retry(envelope)
-    extra = client.get_extra(extra_id)
+    try:
+        extra = client.get_extra(extra_id)
+    except Waits as e:
+        log.warning("transcoder.extra.storage_waits", extra_id=extra_id, reason=e.reason)
+        return
     if extra is None:
         log.info("transcoder.extra.unresolved", extra_id=extra_id, retry=retry)
         return
@@ -317,6 +328,7 @@ def _handle_extra(
     try:
         inbox = handoff_inbox(extra.library, extra_inbox_name(extra.id),
                               extra_inbox_dir(packages_root, extra.id))
+        of = storage_of(extra.library, inbox)
     except InboxError as e:
         # A v2 record whose inbox this worker will not write: no encode,
         # no event, and the step says why.
@@ -324,7 +336,11 @@ def _handle_extra(
         steps.upsert_step(extra.id, "failed", error=str(e)[:500])
         return
     try:
-        advanced = _process_one(extra, steps, inbox, settings)
+        advanced = (_process_one(extra, steps, inbox, settings) if of is None
+                    else apart.process(of, extra, steps, inbox, settings))
+    except apart.Waiting as e:
+        steps.upsert_step(extra.id, "pending", details=f"waits_for={e.reason}")
+        return
     except Unrecorded as e:
         if e.failure:
             raise

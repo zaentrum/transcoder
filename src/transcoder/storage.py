@@ -12,11 +12,15 @@ failed or came out short is followed by a look, a read of the whole file."""
 from __future__ import annotations
 
 import errno
+import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .katalog import Unavailable
 
@@ -46,7 +50,10 @@ class StorageFailed(Unavailable):
     the run cannot be made again yet. `moment`: the file read whole at once,
     so the storage is there again, or was never the cause: such a run is
     made again only so often. `inbox`: where the run's handoff goes.
-    `unread`: the last still() could not read the file."""
+    `unread`: the last still() could not read the file. `storage`: the
+    storage of several the title is on (worker.StorageWaits.gone)."""
+
+    storage: Storage | None = None
 
     def __init__(self, reason: str, *, reads: Path | None = None, at: int = 0,
                  writes: Path | None = None, moment: bool = False) -> None:
@@ -294,3 +301,186 @@ def raise_if_storage(what: str, error: BaseException, *, reads: Path | None = No
         failed = StorageFailed(f"{what}: {error}"[:500], reads=reads, writes=writes)
         failed.moment = failed.still() is None
         raise failed from error
+
+
+# ------------------------------------------------------------ a storage of several
+#
+# Where the catalog keeps titles on several storages, a worker record names its
+# title's as library.storage; with one storage it names none, and nothing below
+# is asked. Such a storage is a network share that may be away: an access to it
+# then waits, with no error, until its server is back. A run on one has a
+# process of its own (apart.py), which can be ended; here is the storage's mark,
+# which says whether it is there.
+
+# A storage's mark, at its top: {"platform", "storage", "name"}.
+MARK = ".storage.json"
+# How long a mark may take to answer.
+MARK_SECONDS = 10.0
+# The answers of a storage with no room for a write, and a tool's words for them.
+NO_ROOM_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
+
+
+@dataclass(frozen=True)
+class Storage:
+    id: str
+    name: str
+    platform: str
+    root: str
+
+    def holds(self, path: str | os.PathLike[str]) -> bool:
+        """Whether a path is on the storage, by its name alone."""
+        return Path(os.path.normpath(path)).is_relative_to(self.root)
+
+
+def parse(raw: Any) -> Storage:
+    """library.storage of a worker record; ValueError where it can't be
+    checked against a mark."""
+    if not isinstance(raw, dict):
+        raise ValueError("is not an object")
+    said = {}
+    for key in ("id", "name", "platform", "root"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"names no {key}")
+        said[key] = value
+    if not os.path.isabs(said["root"]) or os.path.normpath(said["root"]) != said["root"]:
+        raise ValueError(f"root is not an absolute path: {said['root']!r}")
+    return Storage(**said)
+
+
+# The storage of the run of this process: set in a run's own process
+# (apart.py), None everywhere else and with one storage.
+current: Storage | None = None
+
+
+def _read(root: str) -> tuple[Any, str | None]:
+    """The mark at the top of `root`, and None; else why not: "" where none
+    is there. The volume is asked for its room after it, which a share's
+    client answers from no cache. Waits as long as the storage does."""
+    try:
+        doc = json.loads((Path(root) / MARK).read_bytes())
+        os.statvfs(root)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, ""
+    except (OSError, ValueError) as e:
+        return None, str(e)[:200]
+    return doc, None
+
+
+def _judged(of: Storage, doc: Any, why: str | None) -> str | None:
+    if why == "":
+        return "its mark is not there"
+    if why is not None:
+        return why if why == NO_ANSWER else f"its mark can't be read: {why}"
+    if not isinstance(doc, dict) or doc.get("platform") != of.platform \
+            or doc.get("storage") != of.id:
+        return "another storage's mark is in its place"
+    return None
+
+
+def mark_fault(of: Storage) -> str | None:
+    """None where the storage's own mark is there; else why not. Waits as
+    long as the storage does: for a run's own process, which can be ended."""
+    return _judged(of, *_read(of.root))
+
+
+class _Look:
+    """One read of a mark, on a thread of its own, for as long as it takes."""
+
+    def __init__(self, root: str) -> None:
+        self.began = time.monotonic()
+        self.done = threading.Event()
+        self.doc: Any = None
+        self.why: str | None = None
+        threading.Thread(target=self._ask, args=(root,), daemon=True,
+                         name="transcoder-mark").start()
+
+    def _ask(self, root: str) -> None:
+        self.doc, self.why = _read(root)
+        self.done.set()
+
+
+_looks: dict[str, _Look] = {}
+_looks_lock = threading.Lock()
+
+# What a look says that got no answer in time.
+NO_ANSWER = "it does not answer"
+
+
+def fault(of: Storage) -> str | None:
+    """mark_fault with a limit, MARK_SECONDS, by a read begun after this
+    call: for whoever must go on. While a read of a storage's mark is out, no
+    other is begun: one that is over its limit is answered at once."""
+    deadline = time.monotonic() + MARK_SECONDS
+    while True:
+        with _looks_lock:
+            asked = _looks.get(of.root)
+            own = asked is None or asked.done.is_set()
+            if asked is None or own:
+                asked = _looks[of.root] = _Look(of.root)
+        if not own and time.monotonic() - asked.began >= MARK_SECONDS:
+            return NO_ANSWER
+        if not asked.done.wait(max(0.0, deadline - time.monotonic())):
+            return NO_ANSWER
+        if own:
+            return _judged(of, asked.doc, asked.why)
+        if time.monotonic() >= deadline:
+            return NO_ANSWER
+
+
+def ensure() -> None:
+    """Right before a run deletes a handoff: OSError where its storage's mark
+    is not there. Nothing without a storage."""
+    if current is not None and (why := mark_fault(current)) is not None:
+        raise OSError(errno.ENOTCONN, f"the storage {current.name} is away: {why}", current.root)
+
+
+def wait_there() -> bool:
+    """In a run's own process: wait while its storage is not there, and say
+    whether it was away. Whoever watches the run ends it when that is too
+    long (apart.GRACE_SECONDS)."""
+    away = False
+    while current is not None and mark_fault(current) is not None:
+        away = True
+        time.sleep(1)
+    return away
+
+
+def flush(folder: Path) -> None:
+    """Every file and folder under `folder` on the disk, or an OSError: what
+    a tool wrote may still fail after it ended. A handoff that is not there
+    is nothing to flush."""
+    if not folder.exists():
+        return
+
+    def failed(e: OSError) -> None:
+        raise e
+
+    for path, _dirs, files in os.walk(folder, onerror=failed):
+        for name in [*files, "."]:
+            fd = os.open(os.path.join(path, name), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def no_room(said: BaseException | str | None) -> bool:
+    """Whether an error, or what led to it, or a tool's words, is a write
+    that failed for want of room or by a quota. Not one in the temporary
+    folder, whose disk is no storage."""
+    if isinstance(said, str):
+        return tempfile.gettempdir() not in said and any(
+            os.strerror(n) in said for n in NO_ROOM_ERRNOS)
+    seen: set[int] = set()
+    while said is not None and id(said) not in seen:
+        seen.add(id(said))
+        name = getattr(said, "filename", None)
+        if isinstance(name, str) and Path(name).is_relative_to(tempfile.gettempdir()):
+            return False
+        if isinstance(said, OSError) and said.errno in NO_ROOM_ERRNOS:
+            return True
+        if no_room(str(said)):
+            return True
+        said = said.__cause__ or said.__context__
+    return False

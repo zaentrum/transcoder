@@ -44,7 +44,7 @@ from typing import Protocol
 
 import structlog
 
-from . import storage
+from . import apart, storage
 from .decision import (
     INTERLACED_FIELD_ORDERS,
     Fields,
@@ -83,12 +83,14 @@ from .kafka import (
 )
 from .katalog import (
     LIBRARY_CONTRACT,
+    WAITS_AWAY,
     ClaimedExtra,
     ClaimedItem,
     KatalogClient,
     LibraryRecord,
     Unavailable,
     Unrecorded,
+    Waits,
 )
 from .lengths import check_of, read_of
 from .renditions import RENDITIONS_FILE, build_contract, write_contract
@@ -185,6 +187,21 @@ def handoff_inbox(library: LibraryRecord | None, name: str, legacy: Path) -> Pat
     return path
 
 
+def storage_of(library: LibraryRecord | None, inbox: Path) -> storage.Storage | None:
+    """The storage the title is on, of several (library.storage), which its
+    handoff stays on; None with one storage."""
+    if library is None or library.storage is None:
+        return None
+    try:
+        of = storage.parse(library.storage)
+    except ValueError as e:
+        raise InboxError(f"worker record: library.storage {e}") from None
+    if not of.holds(inbox):
+        raise InboxError(
+            f"worker record: library.inboxDir {str(inbox)!r} is not on its storage, {of.root}")
+    return of
+
+
 def _clear_inbox_files(inbox: Path, item_id: str) -> None:
     """Remove every file in the item's inbox dir (stale handoff from a
     prior run — e.g. a prepared.mkv from before the source was replaced,
@@ -200,6 +217,7 @@ def _clear_inbox_files(inbox: Path, item_id: str) -> None:
     for child in sorted(inbox.iterdir(), key=lambda c: c.name != TOP_FILE):
         try:
             if child.is_file():
+                storage.ensure()
                 child.unlink()
         except OSError as e:
             log.warning(
@@ -220,6 +238,7 @@ def _remove_old_top(inbox: Path) -> None:
     title on: an older run's TOP_FILE is gone. Raises OSError where it stays
     (a storage that holds it busy). Nothing is written then, so that no
     contract ever lies beside a first rung it does not describe."""
+    storage.ensure()
     (inbox / TOP_FILE).unlink(missing_ok=True)
 
 
@@ -744,6 +763,7 @@ def _placed(results: list, inbox: Path, contract: Callable[[list], dict]) -> lis
         # file that cannot be removed leaves no other in its place.
         for path in (inbox / RENDITIONS_FILE, *(r.path for r in placed)):
             with suppress(OSError):
+                storage.ensure()
                 path.unlink(missing_ok=True)
         raise
     for folder in (FIRST_DIR, AGAIN_DIR):
@@ -932,14 +952,33 @@ class StorageWaits:
         return (f"{error.reason}; {STORAGE_MOMENT_RUNS} runs failed while the file read "
                 f"whole; check the storage and the file, then try again")[-500:]
 
+    def gone(self, place: tuple[int, int, bytes]) -> str | None:
+        """Why the storage (of several) of the waiting message at `place` is
+        not there now: then nothing of it is read or tried, and its step says
+        that it waits (katalog.WAITS_AWAY)."""
+        failed = self._failed.get(place)
+        if failed is None or failed.storage is None:
+            return None
+        return apart.before(failed.storage)
+
     def still(self, place: tuple[int, int, bytes]) -> str | None:
         """Why the message at `place` is not run yet: what its run met is still
         so. Counts the looks in a row that fail at one place of the file while
         the storage gives its first bytes and takes a write (a storage that is
-        away fails one of the two, and starts the count again)."""
+        away fails one of the two, and starts the count again). On a storage
+        of several the look is watched (apart.looked)."""
         failed = self._failed.get(place)
         if failed is None:
             return None
+        if failed.storage is None:
+            return self._still(place, failed)
+        try:
+            return apart.looked(failed.storage, partial(self._still, place, failed))
+        except apart.Waiting:
+            self._stuck.pop(place, None)     # a storage that is gone, no place of a file
+            return "its storage is away"
+
+    def _still(self, place: tuple[int, int, bytes], failed: StorageFailed) -> str | None:
         why = failed.still()
         if not (failed.unread and failed.inbox is not None
                 and storage.head_reads(failed.reads) and storage.takes_write(failed.inbox)):
@@ -1052,6 +1091,13 @@ def run_worker(
             envelope = parse_envelope(raw)
             upstream_type = envelope.get("type") or None
             place = (msg.partition(), msg.offset(), raw)
+
+            if place not in owed and (away := waits.gone(place)) is not None:
+                # The next title goes on: the catalog sends this one again.
+                log.warning("transcoder.storage.away", item_id=item_id, why=away)
+                waits.done(place)
+                owed[place] = partial(client.upsert_step, item_id, "pending",
+                                      details=f"waits_for={WAITS_AWAY}")
 
             if place not in owed and (still := waits.still(place)) is not None:
                 why = waits.unreadable(place, still)
@@ -1174,7 +1220,11 @@ def _handle_item(
     the caller commits regardless to avoid poison loops, except on
     Undelivered, Unavailable and Unrecorded."""
     stop = stop or threading.Event()
-    item = client.get_item(item_id)
+    try:
+        item = client.get_item(item_id)
+    except Waits as e:
+        log.warning("transcoder.item.storage_waits", item_id=item_id, reason=e.reason)
+        return
     if item is None:
         # Unknown item, or metadata-only row with no primary path.
         log.warning("transcoder.item.unresolved", item_id=item_id)
@@ -1220,6 +1270,7 @@ def _handle_item(
 
     try:
         inbox = handoff_inbox(item.library, item.id, _inbox_dir(packages_root, item.id))
+        of = storage_of(item.library, inbox)
     except InboxError as e:
         # A v2 record whose inbox this worker will not write: no encode,
         # no event, and the step says why.
@@ -1227,7 +1278,11 @@ def _handle_item(
         client.upsert_step(item.id, "failed", error=str(e)[:500])
         return
     try:
-        advanced = _process_one(item, client, inbox, settings)
+        advanced = (_process_one(item, client, inbox, settings) if of is None
+                    else apart.process(of, item, client, inbox, settings))
+    except apart.Waiting as e:
+        client.upsert_step(item.id, "pending", details=f"waits_for={e.reason}")
+        return
     except Unrecorded as e:
         if e.failure:
             raise

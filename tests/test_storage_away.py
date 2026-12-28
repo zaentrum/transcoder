@@ -1,0 +1,578 @@
+"""A title on a storage of several (library.storage in its record): its run is
+made in a process of its own, and a storage that is missing, empty, another
+one's or does not answer is never taken for one that lost its files. With one
+storage, nothing of this: the record names none.
+
+The catalog is test_inbox.py's and lives in the loop's process, which alone
+talks to it. A stand-in for the run (worker._run_one) is carried into the run's
+process by starting it as a fork (one test starts it as it is started in the
+image). A storage that does not answer is a FIFO in the mark's place: reading
+it blocks, as reading a share does whose server is off."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import suppress
+from pathlib import Path
+
+import httpx
+import pytest
+from test_inbox import EXTRA, ITEM, Catalog, Producer, extra_library, item_library
+
+from transcoder import apart, extras, ffmpeg, storage, worker
+from transcoder.ffmpeg import EncodeSettings, TranscodeError
+from transcoder.katalog import KatalogClient, Unavailable, Waits
+
+PLATFORM, STORAGE_ID = "6b1f0f9e-platform", "1d9c4a7b-storage"
+AWAY, NO_ROOM = "waits_for=storage-away", "waits_for=no-room"
+BASE = "http://catalog.test"
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The limits of a few seconds, and nothing of one test left to the next."""
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(apart, "START_METHOD", "fork")
+    monkeypatch.setattr(apart, "PROBE_SECONDS", 0.1)
+    monkeypatch.setattr(apart, "GRACE_SECONDS", 1.5)
+    monkeypatch.setattr(storage, "MARK_SECONDS", 0.5)
+    monkeypatch.setattr(worker, "CATALOG_PAUSE_SECONDS", 0.05)
+    monkeypatch.setattr(extras, "CATALOG_PAUSE_SECONDS", 0.05)
+    monkeypatch.setattr(storage, "_looks", {})
+    monkeypatch.setattr(apart, "_lingering", {})
+    monkeypatch.setattr(ffmpeg, "_UNKILLED", [])
+    yield
+
+
+def mark(root: Path, storage_id: str = STORAGE_ID, platform: str = PLATFORM) -> None:
+    path = root / storage.MARK
+    path.unlink(missing_ok=True)
+    path.write_text(json.dumps({"platform": platform, "storage": storage_id, "name": "media"}))
+
+
+def hang(root: Path) -> Path:
+    """The mark's place becomes one whose read does not return."""
+    path = root / storage.MARK
+    path.unlink(missing_ok=True)
+    os.mkfifo(path)
+    return path
+
+
+def release(fifo: Path) -> None:
+    with suppress(OSError):
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+
+
+class Message:
+    def __init__(self, value: dict, offset: int) -> None:
+        self._value, self._offset = json.dumps(value).encode(), offset
+
+    def value(self) -> bytes:
+        return self._value
+
+    def error(self) -> None:
+        return None
+
+    def topic(self) -> str:
+        return "queued"
+
+    def partition(self) -> int:
+        return 0
+
+    def offset(self) -> int:
+        return self._offset
+
+
+class Broker(Producer):
+    """One message, handed out again where the loop rewinds. The loop is
+    stopped once it is committed, or after `polls` of them."""
+
+    def __init__(self, event: dict, stop: threading.Event) -> None:
+        super().__init__()
+        self.message, self.stop = Message(event, 0), stop
+        self.due, self.committed, self.rewound, self.polls = True, 0, 0, 20
+        self.on_rewind: Callable[[], None] = lambda: None
+
+    def poll(self, _timeout: float) -> Message | None:
+        self.polls -= 1
+        if not self.due or self.polls < 0:
+            self.stop.set()
+            return None
+        self.due = False
+        return self.message
+
+    def seek(self, _to: object) -> None:
+        self.rewound += 1
+        self.due = True
+        self.on_rewind()
+
+    def commit(self, message: object = None) -> None:
+        self.committed += 1
+
+    def close(self) -> None:
+        pass
+
+
+class Title:
+    """One item (or extra) whose storage is the share under tmp_path."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+                 extra: bool = False, several: bool = True) -> None:
+        self.monkeypatch, self.extra = monkeypatch, extra
+        self.root = tmp_path / "katalog"
+        work = self.root / ".work"
+        name = f"extra-{EXTRA}" if extra else ITEM
+        self.inbox = work / "inbox" / name
+        source = work / "incoming" / "clip.mkv"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"not a film")
+        block = (extra_library if extra else item_library)(inboxDir=str(self.inbox))
+        if several:
+            block["storage"] = {"id": STORAGE_ID, "name": "media", "platform": PLATFORM,
+                                "root": str(self.root)}
+            mark(self.root)
+        self.block = block
+        self.catalog = Catalog(library=block)
+        self.catalog.item["path"] = self.catalog.extra["path"] = str(source)
+        self.refused: list[httpx.Response] = []       # answers to step writes, first
+        self.record: httpx.Response | None = None     # the record's read, instead
+        self.packages = tmp_path / "packages"
+        self.ran = tmp_path / "ran"                   # who made a run, one pid a line
+        self.during: list[Callable[[Path], None]] = []
+        self.said: Callable[[str], None] | None = None
+        monkeypatch.setattr(worker, "_run_one", self._run)
+
+    def _run(self, item, client, inbox: Path, _settings) -> bool:
+        client.upsert_step(item.id, "in_progress")
+        with open(self.ran, "a") as f:
+            f.write(f"{os.getpid()}\n")
+        storage.make_inbox(inbox)
+        (inbox / "v1.mkv").write_bytes(b"a rung")
+        try:
+            for hook in self.during:
+                hook(inbox)
+        except (TranscodeError, OSError) as e:
+            worker._drop_inbox(inbox, item.id)
+            storage.raise_if_storage("encode", e, reads=Path(item.path), writes=inbox)
+            client.upsert_step(item.id, "failed", error=str(e)[:500])
+            return False
+        (inbox / "renditions.json").write_text("{}")
+        client.upsert_step(item.id, "done", details="made")
+        return True
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and not request.url.path.endswith("/steps") \
+                and self.record is not None and request.url.path != "/token":
+            return self.record
+        if request.method == "PUT" and self.refused \
+                and json.loads(request.content)["status"] != "in_progress":
+            return self.refused.pop(0)
+        return self.catalog(request)
+
+    def builders(self) -> list[int]:
+        return [int(line) for line in self.ran.read_text().split()] if self.ran.exists() else []
+
+    def run(self, **broker: object) -> Broker:
+        stop = threading.Event()
+        event = ({"eventId": "e1", "extraId": EXTRA, "parentId": ITEM, "type": "extra",
+                  "status": "queued"} if self.extra else
+                 {"eventId": "e1", "itemId": ITEM, "type": "movie", "status": "done"})
+        made = Broker(event, stop)
+        vars(made).update(broker)
+        module = extras if self.extra else worker
+        self.monkeypatch.setattr(module, "build_consumer", lambda *a, **k: made)
+        self.monkeypatch.setattr(module, "build_producer", lambda *a, **k: made)
+        client = KatalogClient(BASE, f"{BASE}/token", "worker", "not-a-secret")
+        client._http = httpx.Client(transport=httpx.MockTransport(self._answer))
+        loop = extras.run_extras_worker if self.extra else worker.run_worker
+        loop(client, self.packages, "broker.test:9092", "group", "queued", "made", "PLAINTEXT",
+             EncodeSettings(), stop)
+        return made
+
+    def reports(self) -> list[tuple[str, str | None]]:
+        """Every step write that is no heartbeat, as (status, details)."""
+        return [(body["status"], body.get("details")) for _, _, body in self.catalog.writes
+                if body["status"] != "in_progress"]
+
+    def files(self) -> list[str]:
+        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*")
+                      if p.name != storage.MARK)
+
+
+@pytest.fixture
+def title(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Title:
+    return Title(tmp_path, monkeypatch)
+
+
+def waited_away(t: Title, broker: Broker) -> None:
+    """The step waits for the storage, no failure, and the message is done."""
+    assert t.reports() == [("pending", AWAY)]
+    assert broker.committed == 1 and broker.produced == []
+
+
+def _ended(pid: int) -> bool:
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+# ---------------------------------------------------------------- one storage
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_one_storage_is_as_before_and_several_make_the_same(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: bool) -> None:
+    one = Title(tmp_path / "one", monkeypatch, extra=extra, several=False)
+
+    def never(*_args: object) -> None:
+        raise AssertionError("asked of one storage")
+
+    with monkeypatch.context() as m:             # not one access more
+        m.setattr(storage, "_read", never)
+        m.setattr(storage, "flush", never)
+        m.setattr(apart, "_Run", never)
+        first = one.run()
+    assert one.builders() == [os.getpid()] and first.committed == 1
+    assert one.reports() == [("done", "made")] and len(first.produced) == 1
+
+    several = Title(tmp_path / "several", monkeypatch, extra=extra)
+    second = several.run()
+    assert len(several.builders()) == 1 and several.builders() != [os.getpid()]
+    assert several.files() == one.files()                        # the same paths
+    assert several.catalog.writes == one.catalog.writes          # the same words
+    assert second.produced == first.produced and second.committed == 1
+
+
+def test_a_run_started_as_in_the_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not as a fork: what a run's process is started with reaches it."""
+    real = worker._run_one
+    monkeypatch.setattr(apart, "START_METHOD", "forkserver")
+    monkeypatch.setattr(apart, "GRACE_SECONDS", 60.0)
+    t = Title(tmp_path, monkeypatch)
+    monkeypatch.setattr(worker, "_run_one", real)
+    t.catalog.item["path"] = str(t.root / "not-there.mkv")
+    broker = t.run()
+    assert [(b["status"], "not-there.mkv" in b.get("error", ""))
+            for _, _, b in t.catalog.writes] == [("failed", True)]
+    assert broker.committed == 1
+
+
+# ---------------------------------------------------------------- before a run
+
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize("reason", ["storage-away", "no-room"])
+def test_a_503_that_says_it_waits_fails_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: bool, reason: str) -> None:
+    t = Title(tmp_path, monkeypatch, extra=extra)
+    t.record = httpx.Response(503, json={"error": "it waits for its storage", "reason": reason})
+    broker = t.run()
+    assert broker.committed == 1 and broker.rewound == 0
+    assert t.catalog.writes == [] and t.builders() == [] and broker.produced == []
+
+
+def test_any_other_503_keeps_the_message(title: Title) -> None:
+    client = KatalogClient(BASE, f"{BASE}/token", "worker", "not-a-secret")
+    client._http = httpx.Client(transport=httpx.MockTransport(title._answer))
+    for body in ({"error": "starting"}, {"reason": "starting"}):
+        title.record = httpx.Response(503, json=body)
+        with pytest.raises(Unavailable):
+            client.get_item(ITEM)
+    title.record = httpx.Response(503, json={"reason": "no-room"})
+    with pytest.raises(Waits):
+        client.get_item(ITEM)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize("how", ["missing", "empty", "other platform", "other storage", "hangs",
+                                 "garbage"])
+def test_a_storage_that_is_not_there_gets_nothing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, extra: bool) -> None:
+    t = Title(tmp_path, monkeypatch, extra=extra)
+    if how == "missing":
+        (t.root / storage.MARK).unlink()
+    elif how == "empty":
+        for path in sorted(t.root.rglob("*"), reverse=True):
+            path.unlink() if path.is_file() else path.rmdir()
+    elif how == "other platform":
+        mark(t.root, platform="another")
+    elif how == "other storage":
+        mark(t.root, storage_id="another")
+    elif how == "garbage":
+        (t.root / storage.MARK).write_text("{")
+    elif how == "hangs":
+        fifo = hang(t.root)
+    before = t.files()
+    monkeypatch.setattr(apart, "GRACE_SECONDS", 30.0)        # said at once, not after it
+    began = time.monotonic()
+    broker = t.run()
+    assert time.monotonic() - began < 10
+    waited_away(t, broker)
+    assert t.builders() == [] and t.files() == before
+    if how == "hangs":
+        release(fifo)
+
+
+def test_one_read_of_a_mark_is_out_at_a_time(title: Title) -> None:
+    fifo = hang(title.root)
+    reads = threading.active_count()
+    for _ in range(3):
+        title.run()
+    assert title.reports() == [("pending", AWAY)] * 3
+    assert threading.active_count() <= reads + 1
+    release(fifo)
+    assert storage._looks[str(title.root)].done.wait(30)   # the read that was out is over
+    mark(title.root)
+    title.run()
+    assert title.reports()[-1] == ("done", "made")
+
+
+# ---------------------------------------------------------------- under a run
+
+@pytest.mark.parametrize("how", ["missing", "hangs"])
+def test_a_storage_that_goes_under_a_run_ends_it(title: Title, how: str) -> None:
+    def goes(_inbox: Path) -> None:
+        tool = subprocess.Popen(["sleep", "60"])
+        (title.root.parent / "tool").write_text(str(tool.pid))
+        if how == "missing":
+            (title.root / storage.MARK).unlink()
+        else:
+            hang(title.root)
+        time.sleep(600)                              # a call that does not return
+
+    title.during.append(goes)
+    began = time.monotonic()
+    broker = title.run()
+    took = time.monotonic() - began
+    assert apart.GRACE_SECONDS <= took < 30
+    waited_away(title, broker)
+    [run] = title.builders()
+    assert _ended(run) and _ended(int((title.root.parent / "tool").read_text()))
+    assert (title.inbox / "v1.mkv").is_file()        # nothing is cleaned on it
+    assert apart._lingering.get(STORAGE_ID, []) == []
+    if how == "hangs":
+        release(title.root / storage.MARK)
+
+
+def test_a_storage_that_comes_back_in_time_is_waited_for(title: Title) -> None:
+    def blinks(_inbox: Path) -> None:
+        kept = title.root / "kept-mark"
+        os.rename(title.root / storage.MARK, kept)
+        time.sleep(0.5)
+        os.rename(kept, title.root / storage.MARK)
+
+    title.during.append(blinks)
+    broker = title.run()
+    assert title.reports() == [("done", "made")] and len(broker.produced) == 1
+
+
+def test_a_tool_that_is_slow_is_no_storage_that_is_away(title: Title) -> None:
+    title.during.append(lambda _inbox: time.sleep(apart.GRACE_SECONDS * 2))
+    title.run()
+    assert title.reports() == [("done", "made")]
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_run_that_fails_with_its_storage_gone_is_no_failure(title: Title, gone: bool) -> None:
+    """An empty mount answers at once: an error, not a hang."""
+    def fails(_inbox: Path) -> None:
+        if gone:
+            (title.root / storage.MARK).unlink()
+        raise TranscodeError("ffmpeg exited 1: No such file or directory")
+
+    title.during.append(fails)
+    broker = title.run()
+    if gone:
+        waited_away(title, broker)
+    else:
+        assert [status for status, _ in title.reports()] == ["failed"]
+
+
+def test_a_storage_back_after_a_failed_run_is_tried_again(title: Title) -> None:
+    def fails_once(_inbox: Path) -> None:
+        flag = title.root.parent / "failed"
+        if flag.exists():
+            return
+        flag.touch()
+        kept = title.root / "kept-mark"
+        os.rename(title.root / storage.MARK, kept)
+        threading.Timer(0.6, os.rename, (kept, title.root / storage.MARK)).start()
+        raise TranscodeError("ffmpeg exited 1: No such file or directory")
+
+    title.during.append(fails_once)
+    broker = title.run()
+    assert title.reports() == [("done", "made")] and len(title.builders()) == 2
+    assert broker.rewound == 1 and broker.committed == 1
+
+
+def test_a_message_that_waits_for_a_storage_that_goes_is_put_off(title: Title) -> None:
+    def fails(_inbox: Path) -> None:
+        raise storage.StorageFailed("encode: Input/output error", writes=title.inbox)
+
+    title.during.append(fails)
+    broker = title.run(on_rewind=lambda: (title.root / storage.MARK).unlink(missing_ok=True))
+    waited_away(title, broker)
+    assert len(title.builders()) == 1
+
+
+def test_a_look_of_the_loop_s_own_that_does_not_return_is_given_up(
+        title: Title, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a failed run the loop looks whether the storage takes a write."""
+    held = threading.Event()
+
+    def unwritable(_folder: Path) -> None:
+        (title.root / storage.MARK).unlink()
+        held.wait(30)                                # a write that does not return
+
+    def fails(_inbox: Path) -> None:
+        raise storage.StorageFailed("encode: Input/output error", writes=title.inbox)
+
+    monkeypatch.setattr(storage, "unwritable", unwritable)
+    title.during.append(fails)
+    broker = title.run()
+    waited_away(title, broker)
+    mark(title.root)                                 # back, with the look still out
+    title.during.clear()
+    title.run()
+    assert title.reports() == [("pending", AWAY)] * 2 and len(title.builders()) == 1
+    [still_there] = apart._lingering[STORAGE_ID]
+    held.set()
+    still_there.__self__.join(10)
+    title.run()
+    assert title.reports()[-1] == ("done", "made")
+
+
+def test_a_run_whose_process_ends_by_itself_is_made_again(title: Title) -> None:
+    def dies_once(_inbox: Path) -> None:
+        flag = title.root.parent / "died"
+        if not flag.exists():
+            flag.touch()
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    title.during.append(dies_once)
+    broker = title.run()
+    assert title.reports() == [("done", "made")] and len(title.builders()) == 2
+    assert broker.rewound == 1
+
+
+def test_a_run_that_does_not_end_stays_on_the_books(
+        title: Title, monkeypatch: pytest.MonkeyPatch) -> None:
+    def goes(_inbox: Path) -> None:
+        (title.root / storage.MARK).unlink()
+        time.sleep(600)
+
+    real = apart._group_left
+    monkeypatch.setattr(apart, "KILL_SECONDS", 0.2)
+    monkeypatch.setattr(apart, "_group_left", lambda _pid: True)
+    title.during.append(goes)
+    title.run()
+    assert len(apart._lingering[STORAGE_ID]) == 1
+    mark(title.root)                             # back, with the run still there
+    title.during.clear()
+    title.run()
+    assert title.reports() == [("pending", AWAY)] * 2 and len(title.builders()) == 1
+    monkeypatch.setattr(apart, "_group_left", real)
+    title.run()
+    assert title.reports()[-1] == ("done", "made")
+
+
+def test_a_result_the_catalog_has_not_taken_is_sent_again(title: Title) -> None:
+    title.refused.append(httpx.Response(503, json={"error": "starting"}))
+    broker = title.run()
+    assert title.reports() == [("done", "made")] and len(title.builders()) == 1
+    assert broker.rewound == 1 and len(broker.produced) == 1 and broker.committed == 1
+
+
+def test_an_ffmpeg_that_will_not_die_makes_the_pod_unhealthy(title: Title) -> None:
+    title.during.append(lambda _inbox: ffmpeg._UNKILLED.append("ffmpeg had not died"))
+    title.run()
+    assert title.builders() != [os.getpid()]
+    assert ffmpeg.unkillable() == "ffmpeg had not died"
+
+
+# ---------------------------------------------------------------- no room
+
+@pytest.mark.parametrize("what", ["ENOSPC", "EDQUOT", "ffmpeg's words"])
+def test_a_write_without_room_waits_and_leaves_nothing(title: Title, what: str) -> None:
+    def full(inbox: Path) -> None:
+        if what == "ffmpeg's words":
+            raise TranscodeError("libx265 exited 1: av_interleaved_write_frame(): "
+                                 "No space left on device")
+        number = errno.ENOSPC if what == "ENOSPC" else errno.EDQUOT
+        raise OSError(number, os.strerror(number), str(inbox / "v1.mkv"))
+
+    title.during.append(full)
+    broker = title.run()
+    assert title.reports() == [("pending", NO_ROOM)] and not title.inbox.exists()
+    assert broker.committed == 1 and broker.produced == []
+
+
+def test_a_full_temporary_folder_is_no_full_storage(title: Title) -> None:
+    def full(_inbox: Path) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC),
+                      os.path.join(tempfile.gettempdir(), "x"))
+
+    title.during.append(full)
+    title.run()
+    assert [status for status, _ in title.reports()] == ["failed"]
+
+
+def test_what_does_not_reach_the_disk_is_not_reported(
+        title: Title, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(_fd: int) -> None:
+        raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))
+
+    title.during.append(lambda _inbox: monkeypatch.setattr(os, "fsync", full))
+    broker = title.run()
+    assert title.reports() == [("pending", NO_ROOM)] and broker.produced == []
+
+
+# ---------------------------------------------------------------- deletions
+
+def test_a_deletion_asks_for_the_mark_right_before(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inbox = tmp_path / "inbox" / ITEM
+    inbox.mkdir(parents=True)
+    (inbox / "prepared.mkv").write_bytes(b"x")
+    (inbox / "renditions.json").write_text("{}")
+    monkeypatch.setattr(storage, "current",
+                        storage.Storage(STORAGE_ID, "media", PLATFORM, str(tmp_path)))
+    for make in (lambda: None, lambda: mark(tmp_path, platform="another")):
+        make()
+        worker._drop_inbox(inbox, ITEM)
+        with pytest.raises(OSError, match="is away"):
+            worker._remove_old_top(inbox)
+        assert (inbox / "prepared.mkv").is_file() and (inbox / "renditions.json").is_file()
+    mark(tmp_path)
+    worker._drop_inbox(inbox, ITEM)
+    assert not inbox.exists()
+
+
+# ---------------------------------------------------------------- the record
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_an_inbox_off_its_storage_is_refused(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: bool) -> None:
+    t = Title(tmp_path, monkeypatch, extra=extra)
+    t.block["storage"]["root"] = str(t.root / "movies")
+    t.run()
+    [(_, _, said)] = t.catalog.writes
+    assert said["status"] == "failed" and "is not on its storage" in said["error"]
+    assert t.builders() == []
+
+
+def test_a_storage_that_names_no_root_is_refused(title: Title) -> None:
+    del title.block["storage"]["root"]
+    title.run()
+    [(_, _, said)] = title.catalog.writes
+    assert said["status"] == "failed" and "names no root" in said["error"]
