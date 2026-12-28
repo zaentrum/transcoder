@@ -206,12 +206,17 @@ away, never a storage that lost its files.
 | the storage away before a run | step `pending`, `waits_for=storage-away`; the next title |
 | the storage away under a run | waited for up to 2 minutes, then the run and its ffmpegs killed; step as above |
 | a killed run that has not ended | no title of its storage begun until it has |
-| no room, or a quota, for a write | what the run wrote taken away; step `pending`, `waits_for=no-room` |
+| a write without room, or over a quota, and the storage with less than 1 GiB free | what the run wrote taken away; step `pending`, `waits_for=no-room` |
+| a write that fails like that with more room on the storage | step `failed` |
+| the run's process ends by itself | run again; the third time in a row the step is `failed` |
 
 A run for such a title is a process of its own, and the storage's mark is read
-every 5 seconds meanwhile: the mark decides, not the encode's pace. A handoff
-is deleted only after the mark was read right before, and `done` is reported
-once its files are on the disk.
+every 5 seconds meanwhile: the mark decides, not the encode's pace. Slow is not
+away: the absence is counted from the last read that answered that the storage
+is there, however late it answered. A handoff is deleted only after the mark was
+read right before. `done` is reported once its files are on the disk; one that
+does not get there is removed. Where the storage fails a run, no lesser result
+stands: not a first encode in place of the one to be made again.
 
 ## Redelivered and retried events
 
