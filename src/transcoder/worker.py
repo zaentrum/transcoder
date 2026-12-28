@@ -731,6 +731,7 @@ def _made_again(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
         _drop_inbox(again, item.id)
         # A storage that failed it is no word on the title: nothing stands.
         storage.raise_if_storage("made again", e, reads=Path(item.path), writes=inbox)
+        storage.raise_if_waits("made again", e, reads=Path(item.path), writes=inbox)
         log.exception("transcoder.encode.again_failed", item_id=item.id, error=str(e)[:300],
                       then="the first package stands")
         v = plan.verification
@@ -801,6 +802,8 @@ def _copy_read_through(item: ClaimedItem | ClaimedExtra, plan: Plan, probe: dict
     finally:
         shutil.rmtree(verify_dir, ignore_errors=True)
     _log_verification(item.id, plan)
+    if not plan.verification.complete:
+        storage.raise_if_waits("read-through", None, reads=Path(item.path))
     return plan
 
 
@@ -859,6 +862,9 @@ def _encode(item: ClaimedItem | ClaimedExtra, inbox: Path, plan: Plan,
                 next((r.decode_error for r in results if r.decode_error), ""),
                 listed() if listed else None))
             _log_verification(item.id, plan)
+            if not plan.verification.complete:
+                storage.raise_if_waits("read-through", None, reads=Path(item.path),
+                                       writes=inbox)
         elif verify:
             plan = _not_read_through(plan)
         return results, plan, cpu_because

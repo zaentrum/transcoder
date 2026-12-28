@@ -59,10 +59,6 @@ class Waiting(Exception):
         self.reason = reason
 
 
-class _NoRoom(Exception):
-    """A write of the run had no room on the storage."""
-
-
 # ---------------------------------------------------------------- the process
 
 class _Writes:
@@ -85,7 +81,7 @@ class _Writes:
             if away:
                 raise storage.StorageFailed("the storage was away", writes=self._inbox)
             if storage.no_room(error):
-                raise _NoRoom
+                raise storage.NoRoom(error)
         else:
             storage.flush(self._inbox)
         self.end = (status, error, details)
@@ -101,7 +97,7 @@ def _run_here(pipe: Any, item: Any, inbox: Path, settings: Any) -> tuple:
         return ("ran", advanced, writes.end)
     except Exception as e:
         away = storage.wait_there()
-        if isinstance(e, _NoRoom) or (not away and storage.no_room(e)):
+        if isinstance(e, storage.NoRoom) or (not away and storage.no_room(e)):
             worker._drop_inbox(inbox, item.id)     # what the run wrote
             return ("no-room",)
         if isinstance(e, storage.StorageFailed):

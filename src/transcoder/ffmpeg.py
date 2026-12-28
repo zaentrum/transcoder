@@ -2481,7 +2481,8 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
     pictures = hevc_field_pictures(path, vin) if src.codec in HEVC_CODEC_NAMES else False
     if pictures is None:
         # Not told whether its pictures are fields: fails safe, as an
-        # examination that read nothing.
+        # examination that read nothing. Not where the storage was away.
+        storage.raise_if_waits("fields examination", None, reads=path)
         return failed
     if pictures:
         # Field pictures, each a field of its own: copied (or encoded) as they
@@ -2529,6 +2530,7 @@ def examine_fields(path: Path, probe: dict[str, Any], mark: str | None = None) -
     # a tool need not say: the file is read once, and a title the storage fails
     # is not judged.
     if any(w.failed for w in windows):
+        storage.raise_if_waits("fields examination", None, reads=path)
         storage.judge("fields examination", None, path, failed=True)
     return untold(judge_fields(mark, windows, src.frame_rate))
 

@@ -21,13 +21,17 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from test_fields_read_through import REFUSED, Run
 from test_inbox import EXTRA, ITEM, Catalog, Producer, extra_library, item_library
 
 from transcoder import apart, extras, ffmpeg, storage, worker
+from transcoder.decision import FieldsVerification, FieldsWindow
 from transcoder.ffmpeg import EncodeSettings, TranscodeError
 from transcoder.katalog import KatalogClient, Unavailable, Waits
 
@@ -119,6 +123,13 @@ class Broker(Producer):
 
     def close(self) -> None:
         pass
+
+
+@dataclass(frozen=True)
+class Planned:
+    """A plan, as far as a copy's read-through takes one."""
+    source: object
+    verification: FieldsVerification | None = None
 
 
 class Title:
@@ -655,6 +666,106 @@ def test_what_does_not_reach_the_disk_is_not_reported(
     title.during.append(lambda _inbox: monkeypatch.setattr(os, "fsync", full))
     broker = title.run()
     assert title.reports() == [("pending", NO_ROOM)] and broker.produced == []
+
+
+# ---------------------------------------------------------------- no lesser result
+
+def on_a_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """This process as a run's on the storage under tmp_path. Returns what takes
+    its mark away for a moment."""
+    mark(tmp_path)
+    monkeypatch.setattr(storage, "current",
+                        storage.Storage(STORAGE_ID, "media", PLATFORM, str(tmp_path)))
+
+    def goes() -> None:
+        aside = tmp_path / "aside"
+        (tmp_path / storage.MARK).rename(aside)
+        threading.Timer(0.6, aside.rename, (tmp_path / storage.MARK,)).start()
+
+    return goes
+
+
+@pytest.mark.parametrize("codec", ["mpeg2video", "hevc"])
+@pytest.mark.parametrize("how", ["no room", "away"])
+def test_a_second_encode_the_storage_fails_is_no_done_title(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str, how: str) -> None:
+    """The whole says otherwise than the sample and the title is made again:
+    where the storage fails that encode, the first package does not stand."""
+    goes = on_a_storage(tmp_path, monkeypatch)
+    real, outcomes = worker._process_one, []
+
+    class Pipe:
+        def send(self, _what: object) -> None:
+            pass
+
+    def one(item, _steps, inbox: Path, settings) -> bool:
+        encode = worker.run_encode
+
+        def fails(*args: object, **kwargs: object) -> object:
+            try:
+                return encode(*args, **kwargs)
+            except TranscodeError:
+                if how == "no room":
+                    raise TranscodeError("ffmpeg exited 228: No space left on device") from None
+                goes()
+                raise TranscodeError("ffmpeg exited 1: No such file or directory") from None
+
+        monkeypatch.setattr(worker, "run_encode", fails)
+        monkeypatch.setattr(worker, "_process_one", real)
+        outcomes.append(apart._run_here(Pipe(), item, inbox, settings))
+        return False
+
+    monkeypatch.setattr(worker, "_process_one", one)
+    Run(tmp_path, monkeypatch, codec, [REFUSED], (2,) if codec == "mpeg2video" else (1,))
+    assert outcomes[0][0] == ("no-room" if how == "no room" else "storage"), outcomes
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_fields_examination_that_failed_with_the_storage_gone_is_no_verdict(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: bool) -> None:
+    """A source that could not be examined is made the safe way; not one whose
+    storage was away."""
+    goes = on_a_storage(tmp_path, monkeypatch)
+    source = tmp_path / "clip.mkv"
+    source.write_bytes(b"not a film")
+
+    def window(*_args: object) -> tuple:
+        if gone and (tmp_path / storage.MARK).exists():
+            goes()
+        return FieldsWindow(failed=True), "exit 1"
+
+    monkeypatch.setattr(ffmpeg, "_idet_window", window)
+    probe = {"duration_ms": 600_000, "video_index": 0,
+             "video": {"codec_name": "mpeg2video", "width": 720, "height": 576,
+                       "avg_frame_rate": "25/1", "field_order": "tt"}}
+    if gone:
+        with pytest.raises(storage.StorageFailed, match="was away"):
+            ffmpeg.examine_fields(source, probe)
+    else:
+        assert ffmpeg.examine_fields(source, probe).by == "failed"
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_read_through_cut_short_with_the_storage_gone_is_no_verdict(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: bool) -> None:
+    goes = on_a_storage(tmp_path, monkeypatch)
+
+    def short(*_args: object) -> FieldsVerification:
+        if gone:
+            goes()
+        return FieldsVerification(ok=False, why="the read-through exit 1", complete=False,
+                                  sample_done="none", sample_found="progressive")
+
+    monkeypatch.setattr(worker, "verify_copy", short)
+    monkeypatch.setattr(worker, "read_of", lambda *_args: None)
+    monkeypatch.setattr(worker, "_log_verification", lambda *_args: None)
+    item = SimpleNamespace(id=ITEM, path=str(tmp_path / "clip.mkv"))
+    plan = Planned(source=SimpleNamespace(fps=25.0))
+    if gone:
+        with pytest.raises(storage.StorageFailed, match="was away"):
+            worker._copy_read_through(item, plan, {})
+    else:
+        assert worker._copy_read_through(item, plan, {}).verification.complete is False
 
 
 # ---------------------------------------------------------------- deletions

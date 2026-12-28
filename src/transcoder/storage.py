@@ -456,6 +456,23 @@ def wait_there() -> bool:
     return away
 
 
+class NoRoom(Exception):
+    """A write of a run had no room on its storage."""
+
+
+def raise_if_waits(what: str, error: BaseException | None, *, reads: Path | None = None,
+                   writes: Path | None = None) -> None:
+    """In a run on a storage of several, at a failure the run would go on from
+    with a lesser result: raise where the failure is the storage's, which was
+    away (StorageFailed) or has no room (NoRoom). Nothing without a storage."""
+    if current is None:
+        return
+    if wait_there():
+        raise StorageFailed(f"{what}: the storage was away", reads=reads, writes=writes) from error
+    if no_room(error):
+        raise NoRoom(f"{what}: {error}"[:500]) from error
+
+
 def flush(folder: Path) -> None:
     """Every file and folder under `folder` on the disk, or an OSError: what
     a tool wrote may still fail after it ended. A handoff that is not there
