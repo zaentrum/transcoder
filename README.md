@@ -189,6 +189,30 @@ it holds cannot be told from a shorter title: a cut MPEG-TS, which has no
 header to say more, or a cut AVI, whose length ffmpeg takes from what is
 there. Both are made as far as they go.
 
+## Titles on several storages
+
+With several storages a worker record names its title's as `library.storage`
+(`id`, `name`, `platform`, `root`). With one it names none, and nothing of this
+section applies. Each further storage is mounted at its `root`, under
+`/var/lib/katalog-volumes/<name>`. The handoff stays on the title's storage.
+
+Each storage bears a mark at its top, `.storage.json`. A storage that is
+missing, empty, bears another mark or does not answer within 10 seconds is
+away, never a storage that lost its files.
+
+| Met | Result |
+| --- | --- |
+| a record's read answered `503` with `reason` `storage-away` or `no-room` | nothing reported, the message done with: the catalog sends it again |
+| the storage away before a run | step `pending`, `waits_for=storage-away`; the next title |
+| the storage away under a run | waited for up to 2 minutes, then the run and its ffmpegs killed; step as above |
+| a killed run that has not ended | no title of its storage begun until it has |
+| no room, or a quota, for a write | what the run wrote taken away; step `pending`, `waits_for=no-room` |
+
+A run for such a title is a process of its own, and the storage's mark is read
+every 5 seconds meanwhile: the mark decides, not the encode's pace. A handoff
+is deleted only after the mark was read right before, and `done` is reported
+once its files are on the disk.
+
 ## Redelivered and retried events
 
 The transcode step is finished when it is `done`, `not_applicable` (the
