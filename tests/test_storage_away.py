@@ -757,8 +757,11 @@ def test_the_room_is_looked_at_while_an_encode_s_partials_are_there(
     with pytest.raises(TranscodeError) as failed:
         ffmpeg.run_encode(["ffmpeg"], [out], log_label=ITEM)
     assert not out.partial.exists() and storage.no_room(failed.value)
-    storage.forget_room()                    # the next tool's run is judged anew
-    assert not storage.no_room(failed.value)
+    # the storage has room again: the next tool's run is judged by itself
+    monkeypatch.setattr(storage, "free_bytes", lambda _root: 1 << 40)
+    with pytest.raises(TranscodeError) as again:
+        ffmpeg.run_encode(["ffmpeg"], [out], log_label=ITEM)
+    assert not storage.no_room(again.value)
 
 
 def test_what_does_not_reach_the_disk_is_not_reported(
