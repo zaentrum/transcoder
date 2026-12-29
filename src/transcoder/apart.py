@@ -35,7 +35,7 @@ from typing import Any
 
 import structlog
 
-from . import ffmpeg, mounts, storage
+from . import ffmpeg, mounts, reasons, storage
 from .katalog import WAITS_AWAY, WAITS_NO_ROOM, Unavailable
 
 log = structlog.get_logger(__name__)
@@ -78,10 +78,12 @@ class _Writes:
 
     def __init__(self, pipe: Any, inbox: Path) -> None:
         self._pipe, self._inbox = pipe, inbox
-        self.end: tuple[str, str | None, str | None] | None = None
+        # status, error, details, reason code
+        self.end: tuple[str, str | None, str | None, str | None] | None = None
 
     def upsert_step(self, id_: str, status: str, /, *, error: str | None = None,
-                    details: str | None = None) -> None:
+                    details: str | None = None, reason_code: str | None = None) -> None:
+        reasons.check(status, reason_code)
         if status == "in_progress":
             self._pipe.send(("step", status, error, details))
             return
@@ -93,7 +95,7 @@ class _Writes:
                 raise storage.NoRoom(error)
         else:
             self._on_the_disk(id_)
-        self.end = (status, error, details)
+        self.end = (status, error, details, reason_code)
 
     def _on_the_disk(self, id_: str) -> None:
         """Flush the handoff. One that did not all get there is not left for a
@@ -108,7 +110,7 @@ class _Writes:
             worker._drop_inbox(self._inbox, id_)
             if storage.is_storage_error(e) or storage.no_room(e):
                 raise
-            self.end = ("failed", f"handoff: {e}"[:500], None)
+            self.end = ("failed", f"handoff: {e}"[:500], None, reasons.OTHER)
             raise _NotFlushed from None
 
 
@@ -128,9 +130,9 @@ def _run_here(pipe: Any, item: Any, inbox: Path, settings: Any) -> tuple:
             worker._drop_inbox(inbox, item.id)     # what the run wrote
             return ("no-room",)
         if isinstance(e, storage.StorageFailed):
-            return ("storage", e.reason, e.reads, e.at, e.writes, e.moment)
+            return ("storage", e.reason, e.reads, e.at, e.writes, e.moment, e.reason_code)
         if away:
-            return ("storage", "the storage was away", None, 0, inbox, False)
+            return ("storage", "the storage was away", None, 0, inbox, False, reasons.OTHER)
         log.exception("transcoder.run.bug", item_id=item.id, error=str(e)[:300])
         return ("bug", str(e)[:500])
 
@@ -324,13 +326,15 @@ def process(of: storage.Storage, item: Any, client: Any, inbox: Path, settings: 
     if outcome[0] == "ran":
         _, advanced, end = outcome
         if end is not None:
-            client.upsert_step(item.id, end[0], error=end[1], details=end[2])
+            client.upsert_step(item.id, end[0], error=end[1], details=end[2],
+                               reason_code=end[3])
         return advanced
     if outcome[0] == "no-room":
         raise Waiting(WAITS_NO_ROOM)
     if outcome[0] == "storage":
-        _, reason, reads, at, writes, moment = outcome
-        failed = storage.StorageFailed(reason, reads=reads, at=at, writes=writes, moment=moment)
+        _, reason, reads, at, writes, moment, code = outcome
+        failed = storage.StorageFailed(reason, reads=reads, at=at, writes=writes, moment=moment,
+                                       reason_code=code)
         failed.inbox, failed.storage = inbox, of
         raise failed
     raise RuntimeError(outcome[1])

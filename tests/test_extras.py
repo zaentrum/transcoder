@@ -193,6 +193,7 @@ def run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, events: list[dict], cat
         encodes.append((item, inbox, settings))
         steps.upsert_step(item.id, "in_progress")
         steps.upsert_step(item.id, "done" if outcome else "failed",
+                          reason_code="complete" if outcome else "other",
                           **({"details": "profile=x264-720p"} if outcome else {"error": "boom"}))
         return outcome
 
@@ -239,7 +240,8 @@ def test_a_queued_extra_is_encoded_into_its_own_inbox(
     # The step is the extra's, never an item's.
     assert catalog.reads == [f"/api/analyze/extras/{EXTRA}"]
     assert catalog.writes == [("PUT", STEP, {"status": "in_progress"}),
-                              ("PUT", STEP, {"status": "done", "details": "profile=x264-720p"})]
+                              ("PUT", STEP, {"status": "done", "details": "profile=x264-720p",
+                                             "reasonCode": "complete"})]
     assert transcoded(broker) == PASSED_ON
     assert broker.committed == [0]
 
@@ -328,7 +330,8 @@ def test_a_failed_encode_passes_nothing_on(
 ) -> None:
     catalog = Catalog("queued")
     broker, _ = run(monkeypatch, tmp_path, [trigger()], catalog, outcome=False)
-    assert catalog.writes[-1] == ("PUT", STEP, {"status": "failed", "error": "boom"})
+    assert catalog.writes[-1] == ("PUT", STEP, {"status": "failed", "error": "boom",
+                                                "reasonCode": "other"})
     assert broker.produced == []
     assert broker.committed == [0]
 

@@ -57,7 +57,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import mounts
+from . import mounts, reasons
 
 log = structlog.get_logger(__name__)
 
@@ -434,13 +434,16 @@ class KatalogClient:
         *,
         error: str | None = None,
         details: str | None = None,
+        reason_code: str | None = None,
     ) -> None:
         """Move the transcode step to `status`. The endpoint is idempotent
         via ON CONFLICT (item_id, step). `in_progress` is best-effort:
         logged and swallowed. Any other status records what became of the
-        title, and raises Unrecorded while the catalog has not taken it."""
+        title, and raises Unrecorded while the catalog has not taken it.
+        A status that ends the run names its `reason_code`, any other none
+        (reasons.check)."""
         self._put_step(f"/api/analyze/items/{item_id}/steps/transcode", status, error, details,
-                       item_id=item_id)
+                       reason_code, item_id=item_id)
 
     def upsert_extra_step(
         self,
@@ -449,12 +452,13 @@ class KatalogClient:
         *,
         error: str | None = None,
         details: str | None = None,
+        reason_code: str | None = None,
     ) -> None:
         """Move an extra's transcode step to `status` (in_progress, done,
         not_applicable or failed), with the body an item's step takes; the
         catalog moves the extra's state with it. Raises as upsert_step."""
         self._put_step(f"/api/analyze/extras/{extra_id}/steps/transcode", status, error, details,
-                       extra_id=extra_id)
+                       reason_code, extra_id=extra_id)
 
     def _put_step(
         self,
@@ -462,16 +466,20 @@ class KatalogClient:
         status: str,
         error: str | None,
         details: str | None,
+        reason_code: str | None,
         **ids: str,
     ) -> None:
+        reasons.check(status, reason_code)
         body: dict[str, Any] = {"status": status}
+        if reason_code is not None:
+            body["reasonCode"] = reason_code
         if error is not None:
             body["error"] = mounts.as_names(error)[:500]
         if details is not None:
             body["details"] = mounts.as_names(details)
         self._record(
             lambda: self._request("PUT", path, json=body),
-            lambda: self._put_step(path, status, error, details, **ids),
+            lambda: self._put_step(path, status, error, details, reason_code, **ids),
             status,
             ("transcode.step.upsert_failed", "transcode.step.upsert_exception"),
             **ids,
@@ -518,16 +526,17 @@ class KatalogClient:
         404 from a refusal. Raises on a transport error."""
         return self._request("PUT", f"/api/analyze/rules/{worker}", json=payload)
 
-    def fail(self, item_id: str, reason: str) -> None:
+    def fail(self, item_id: str, reason: str, *, reason_code: str) -> None:
         """Report that `item_id` could not be worked on at all. The catalog
         records it as the `scan` step failed and skips the analyzer steps
         still waiting; the transcode step is left as it is. Raises
         Unrecorded until the catalog has taken it."""
+        reasons.check("failed", reason_code)
         reason = mounts.as_names(reason)
         self._record(
             lambda: self._request("POST", f"/api/analyze/items/{item_id}/fail",
-                                  json={"reason": reason}),
-            lambda: self.fail(item_id, reason),
+                                  json={"reason": reason, "reasonCode": reason_code}),
+            lambda: self.fail(item_id, reason, reason_code=reason_code),
             "failed",
             ("transcode.fail.report_failed", "transcode.fail.exception"),
             item_id=item_id,

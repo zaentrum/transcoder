@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import storage
+from . import reasons, storage
 from .ffmpeg import TranscodeError
 
 # How much of each end of a file its quick hash reads.
@@ -51,7 +51,8 @@ class SourceFile:
         except OSError as e:
             storage.raise_if_storage("source file", e, reads=self.path)
             raise TranscodeError(
-                f"source file gone during the encode: {self.path}: {e.strerror}") from e
+                f"source file gone during the encode: {self.path}: {e.strerror}",
+                reasons.unread(self.path)) from e
         if now != self:
             raise TranscodeError(f"source file changed during the encode: {self.path}")
         return {"sizeBytes": self.size_bytes, "qh1": self.qh1}

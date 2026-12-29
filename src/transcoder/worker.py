@@ -44,7 +44,7 @@ from typing import Protocol
 
 import structlog
 
-from . import apart, mounts, names, storage
+from . import apart, mounts, names, reasons, storage
 from .decision import (
     INTERLACED_FIELD_ORDERS,
     Fields,
@@ -328,7 +328,7 @@ class StepWriter(Protocol):
 
     def upsert_step(
         self, id_: str, status: str, /, *, error: str | None = None,
-        details: str | None = None,
+        details: str | None = None, reason_code: str | None = None,
     ) -> None: ...
 
 
@@ -340,6 +340,7 @@ class _NoFailureWithoutStore:
         self._client, self._inbox = client, inbox
 
     def upsert_step(self, id_: str, status: str, /, **said: str | None) -> None:
+        reasons.check(status, said.get("reason_code"))
         if status == "failed":
             storage.raise_if_store_missing(self._inbox)
         self._client.upsert_step(id_, status, **said)
@@ -364,7 +365,7 @@ def _unplaced(client: StepWriter, id_: str, answer: str, volume: str) -> None:
     elif answer == names.STORAGE_AWAY:
         client.upsert_step(id_, "pending", details=f"waits_for={WAITS_AWAY}")
     else:
-        client.upsert_step(id_, "failed", error=unusable(answer))
+        client.upsert_step(id_, "failed", error=unusable(answer), reason_code=reasons.OTHER)
 
 
 def _process_one(
@@ -423,16 +424,18 @@ def _run_one(
 
     if not os.path.exists(item.path):
         # A storage that fails the question has not said the file is gone.
+        code = reasons.FILE_MISSING
         try:
             os.stat(item.path)
         except OSError as e:
             storage.raise_if_storage("source file", e, reads=Path(item.path))
+            code = reasons.unread(item.path)
         # Source file vanished between scan and encode. Don't keep
         # retrying — flag it so an operator can re-scan the library.
         # The chain stops here (no next event).
         msg = f"source file missing: {item.path}"
         log.warning("transcoder.item.missing_file", item_id=item.id, path=item.path)
-        client.upsert_step(item.id, "failed", error=msg)
+        client.upsert_step(item.id, "failed", error=msg, reason_code=code)
         return False
 
     client.upsert_step(item.id, "in_progress")
@@ -444,13 +447,15 @@ def _run_one(
     except OSError as e:
         storage.raise_if_storage("source file", e, reads=Path(item.path))
         log.exception("transcoder.source.unreadable", item_id=item.id, error=str(e)[:300])
-        client.upsert_step(item.id, "failed", error=f"source file: {e}"[:500])
+        client.upsert_step(item.id, "failed", error=f"source file: {e}"[:500],
+                           reason_code=reasons.unread(item.path))
         return False
     try:
         probe = ffprobe(Path(item.path))
     except TranscodeError as e:
         log.exception("transcoder.probe.failed", item_id=item.id, error=str(e)[:300])
-        client.upsert_step(item.id, "failed", error=f"ffprobe: {e}"[:500])
+        client.upsert_step(item.id, "failed", error=f"ffprobe: {e}"[:500],
+                           reason_code=e.reason_code)
         return False
 
     # Fields: every source up to 1088 lines but Dolby Vision is judged by its
@@ -515,13 +520,14 @@ def _run_one(
         # original.
         _drop_inbox(inbox, item.id)
         log.warning("transcoder.item.refused", item_id=item.id, error=str(e))
-        client.upsert_step(item.id, "failed", error=str(e)[:500])
+        client.upsert_step(item.id, "failed", error=str(e)[:500], reason_code=e.reason_code)
         return False
     except TranscodeError as e:
         # ffprobe failed on the Dolby Vision check.
         _drop_inbox(inbox, item.id)
         log.exception("transcoder.probe.failed", item_id=item.id, error=str(e)[:300])
-        client.upsert_step(item.id, "failed", error=f"ffprobe: {e}"[:500])
+        client.upsert_step(item.id, "failed", error=f"ffprobe: {e}"[:500],
+                           reason_code=e.reason_code)
         return False
     src = plan.source
     # The cap, as it applied: the video's bit rate and where it was read
@@ -576,7 +582,8 @@ def _run_one(
                 storage.raise_if_storage("read-through", e, reads=Path(item.path), writes=inbox)
                 log.exception("transcoder.read_through.failed", item_id=item.id,
                               error=str(e)[:300])
-                client.upsert_step(item.id, "failed", error=str(e)[:500])
+                client.upsert_step(item.id, "failed", error=str(e)[:500],
+                                   reason_code=_run_code(e, item.path))
                 return False
     if plan.all_copy:
         try:
@@ -593,7 +600,8 @@ def _run_one(
             _drop_inbox(inbox, item.id)
             storage.raise_if_storage("handoff", e, reads=Path(item.path), writes=inbox)
             log.exception("transcoder.handoff.failed", item_id=item.id, error=str(e)[:300])
-            client.upsert_step(item.id, "failed", error=f"handoff: {e}"[:500])
+            client.upsert_step(item.id, "failed", error=f"handoff: {e}"[:500],
+                               reason_code=_run_code(e, item.path))
             return False
         details = (
             f"skip codec={src.codec} "
@@ -602,7 +610,8 @@ def _run_one(
             + _scan_details(plan)
             + cap_details
         )
-        client.upsert_step(item.id, "not_applicable", details=details)
+        client.upsert_step(item.id, "not_applicable", details=details,
+                           reason_code=reasons.COPIED)
         log.info(
             "transcoder.item.skipped",
             item_id=item.id,
@@ -637,7 +646,8 @@ def _run_one(
         _drop_inbox(inbox, item.id)
         storage.raise_if_storage("encode", e, reads=Path(item.path), writes=inbox)
         log.exception("transcoder.encode.failed", item_id=item.id, error=str(e)[:300])
-        client.upsert_step(item.id, "failed", error=str(e)[:500])
+        client.upsert_step(item.id, "failed", error=str(e)[:500],
+                           reason_code=_run_code(e, item.path))
         return False
 
     seconds = round(time.monotonic() - t0, 2)
@@ -668,7 +678,7 @@ def _run_one(
         f"dur_s={seconds} "
         + cap_details
     )
-    client.upsert_step(item.id, "done", details=details)
+    client.upsert_step(item.id, "done", details=details, reason_code=reasons.COMPLETE)
     log.info(
         "transcoder.item.done",
         item_id=item.id,
@@ -679,6 +689,12 @@ def _run_one(
         seconds=seconds,
     )
     return True
+
+
+def _run_code(e: BaseException, source: str) -> str:
+    """The reason code of a run over `source` that `e` ended: the file is
+    missing where it is gone, else what `e` says."""
+    return reasons.FILE_MISSING if reasons.gone(source) else reasons.code_of(e)
 
 
 def _plan(probe: dict, item: ClaimedItem | ClaimedExtra, settings: EncodeSettings,
@@ -978,7 +994,7 @@ class StorageWaits:
         # How often the run's process of a message ended without a word.
         self._died: dict[tuple[int, int, bytes], int] = {}
 
-    def died(self, place: tuple[int, int, bytes], error: Unavailable) -> str | None:
+    def died(self, place: tuple[int, int, bytes], error: Unavailable) -> reasons.Why | None:
         """Note that the run's process of the message at `place` ended without
         a word. Why its title fails, after DIED_RUNS runs; None where it is run
         again."""
@@ -986,10 +1002,12 @@ class StorageWaits:
         if self._died[place] < DIED_RUNS:
             return None
         self.done(place)
-        return (f"{error.reason}, {DIED_RUNS} times in a row: ended from outside each time, for "
-                f"want of memory say; check the machine and the file, then try again")
+        return reasons.Why(
+            f"{error.reason}, {DIED_RUNS} times in a row: ended from outside each time, for "
+            f"want of memory say; check the machine and the file, then try again", reasons.OTHER)
 
-    def for_good(self, place: tuple[int, int, bytes], error: StorageFailed) -> str | None:
+    def for_good(self, place: tuple[int, int, bytes],
+                 error: StorageFailed) -> reasons.Why | None:
         """Note that the run of the message at `place` met `error`. None where
         it waits, which it does however often the storage fails it; why its
         title fails, after STORAGE_MOMENT_RUNS runs in a row that failed while
@@ -1002,8 +1020,9 @@ class StorageWaits:
         if self._moments[place] < STORAGE_MOMENT_RUNS:
             return None
         self.done(place)
-        return (f"{error.reason}; {STORAGE_MOMENT_RUNS} runs failed while the file read "
-                f"whole; check the storage and the file, then try again")[-500:]
+        return reasons.Why(
+            (f"{error.reason}; {STORAGE_MOMENT_RUNS} runs failed while the file read "
+             f"whole; check the storage and the file, then try again")[-500:], error.reason_code)
 
     def gone(self, place: tuple[int, int, bytes]) -> str | None:
         """Why the storage (of several) of the waiting message at `place` is
@@ -1044,7 +1063,7 @@ class StorageWaits:
         self._stuck[place] = (failed.at, since, looks + 1)
         return why
 
-    def unreadable(self, place: tuple[int, int, bytes], why: str) -> str | None:
+    def unreadable(self, place: tuple[int, int, bytes], why: str) -> reasons.Why | None:
         """Why the title of the message at `place` fails although its file
         still cannot be read (`why`): STUCK_LOOKS looks in a row, over
         STUCK_SECONDS or more, failed at one place of it. None where it waits."""
@@ -1052,8 +1071,9 @@ class StorageWaits:
         if looks < STUCK_LOOKS or time.monotonic() - since < STUCK_SECONDS:
             return None
         self.done(place)
-        return (f"the file can't be read at one place ({why[-300:]}); "
-                f"check the disk or replace the file")
+        return reasons.Why(
+            f"the file can't be read at one place ({why[-300:]}); "
+            f"check the disk or replace the file", reasons.FILE_UNREADABLE)
 
     def done(self, place: tuple[int, int, bytes]) -> None:
         self._failed.pop(place, None)
@@ -1090,7 +1110,8 @@ def run_worker(
          (storage.StorageFailed) is waited for the same way, the step in
          progress: nothing of that run is kept, and the title is run again
          once the storage gives the file (StorageWaits).
-      3. Non-video type -> log + commit + skip (no event).
+      3. Non-video type -> the step `skipped` (`not-video`) + commit (no
+         event).
       4. Idempotency guard: if transcode is already finished (`done`,
          `not_applicable` or `skipped`), skip the encode but STILL
          produce the next event, then commit. A retry the catalog sent
@@ -1163,7 +1184,8 @@ def run_worker(
                     stop.wait(CATALOG_PAUSE_SECONDS)
                     continue
                 log.error("transcoder.storage.given_up", item_id=item_id, reason=why)
-                owed[place] = partial(client.upsert_step, item_id, "failed", error=why)
+                owed[place] = partial(client.upsert_step, item_id, "failed", error=why,
+                                      reason_code=why.reason_code)
 
             try:
                 try:
@@ -1189,7 +1211,8 @@ def run_worker(
                     # A read or a result's write failed for good. Nothing in
                     # the inbox is touched; only the failure is still owed.
                     log.error("transcoder.catalog.given_up", item_id=item_id, reason=e.reason)
-                    owed[place] = partial(client.fail, item_id, f"catalog: {e.reason}")
+                    owed[place] = partial(client.fail, item_id, f"catalog: {e.reason}",
+                                          reason_code=reasons.OTHER)
                     owed[place]()
                 except Exception as e:
                     # Anything that escapes _handle_item is a bug in this loop
@@ -1201,7 +1224,8 @@ def run_worker(
                         item_id=item_id,
                         error=str(e)[:300],
                     )
-                    owed[place] = partial(client.fail, item_id, f"worker bug: {e}"[:500])
+                    owed[place] = partial(client.fail, item_id, f"worker bug: {e}"[:500],
+                                          reason_code=reasons.OTHER)
                     owed[place]()
             except Undelivered as e:
                 # Not a failure of the item: its step stands as reported.
@@ -1214,7 +1238,8 @@ def run_worker(
                 why = waits.for_good(place, e)
                 if why is not None:
                     log.error("transcoder.storage.given_up", item_id=item_id, reason=why)
-                    owed[place] = partial(client.upsert_step, item_id, "failed", error=why)
+                    owed[place] = partial(client.upsert_step, item_id, "failed", error=why,
+                                          reason_code=why.reason_code)
                     rewind(consumer, msg)
                     continue
                 log.error("transcoder.storage.waiting", item_id=item_id, reason=e.reason)
@@ -1226,7 +1251,8 @@ def run_worker(
                 why = waits.died(place, e)
                 if why is not None:
                     log.error("transcoder.run.given_up", item_id=item_id, reason=why)
-                    owed[place] = partial(client.upsert_step, item_id, "failed", error=why)
+                    owed[place] = partial(client.upsert_step, item_id, "failed", error=why,
+                                          reason_code=why.reason_code)
                 else:
                     log.error("transcoder.run.died", item_id=item_id, reason=e.reason)
                     stop.wait(CATALOG_PAUSE_SECONDS)
@@ -1295,13 +1321,16 @@ def _handle_item(
         return
 
     if item.type not in VIDEO_TYPES:
-        # Audio / non-video item — nothing to encode. Skip without a
-        # step write and without emitting the next event.
+        # Audio / non-video item — nothing to encode. Its step ends skipped,
+        # once, and no event follows: the catalog ends the package step with
+        # it.
         log.info(
             "transcoder.item.non_video_skip",
             item_id=item_id,
             type=item.type,
         )
+        if client.get_steps(item_id).get(OWNING_STEP) not in FINISHED_STATUSES:
+            client.upsert_step(item_id, "skipped", reason_code=reasons.NOT_VIDEO)
         return
 
     # Idempotency guard: if we already finished this item's transcode
@@ -1343,7 +1372,7 @@ def _handle_item(
         # A v2 record whose inbox this worker will not write: no encode,
         # no event, and the step says why.
         log.warning("transcoder.item.inbox_refused", item_id=item.id, error=str(e))
-        client.upsert_step(item.id, "failed", error=str(e)[:500])
+        client.upsert_step(item.id, "failed", error=str(e)[:500], reason_code=reasons.OTHER)
         return
     try:
         advanced = (_process_one(item, client, inbox, settings) if of is None

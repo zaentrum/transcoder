@@ -185,7 +185,8 @@ def test_a_name_that_is_none_fails_with_the_reason_and_no_name(
     w = _world(tmp_path, monkeypatch, NamedWorld)
     assert _refused(w, monkeypatch, path=name) == {
         "status": "failed",
-        "error": "worker record: a name in it is not a file's name (malformed)"}
+        "error": "worker record: a name in it is not a file's name (malformed)",
+        "reasonCode": "other"}
 
 
 def test_a_name_that_leads_out_of_the_volumes_fails(
@@ -198,7 +199,7 @@ def test_a_name_that_leads_out_of_the_volumes_fails(
     assert _refused(w, monkeypatch, path="media:/out.mkv") == {
         "status": "failed",
         "error": "worker record: a name in it leads out of the volumes this transcoder "
-                 "reads (outside)"}
+                 "reads (outside)", "reasonCode": "other"}
 
 
 def test_an_inbox_on_a_volume_it_has_not_got_waits_and_is_not_made(
@@ -277,9 +278,9 @@ def test_the_reason_of_a_failure_is_written_in_names(
 ) -> None:
     w = _world(tmp_path, monkeypatch, NamedWorld)
     mounts.speaking(True)
-    w.client.fail(ITEM, f"no video stream in {w.share}/movies/clip.mkv")
+    w.client.fail(ITEM, f"no video stream in {w.share}/movies/clip.mkv", reason_code="other")
     [post] = [e[3] for e in w.said if e[0] == "request" and e[1] == "POST"]
-    assert post == {"reason": "no video stream in media:/movies/clip.mkv"}
+    assert post == {"reason": "no video stream in media:/movies/clip.mkv", "reasonCode": "other"}
 
 
 def test_the_packages_are_on_the_first_volume_of_the_table(

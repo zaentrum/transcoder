@@ -61,7 +61,7 @@ from typing import Any
 
 import structlog
 
-from . import storage
+from . import reasons, storage
 from .decision import (
     CPU_ENCODERS,
     DEFAULT_CAPS,
@@ -430,7 +430,12 @@ PROBE_TIMEOUT = 300
 
 class TranscodeError(RuntimeError):
     """Raised when ffprobe/ffmpeg fail. Message is captured into the
-    transcode step's `error` column for operator triage."""
+    transcode step's `error` column for operator triage, `reason_code` into
+    its report (reasons)."""
+
+    def __init__(self, message: str, reason_code: str = reasons.OTHER) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class PictureTimesMoved(TranscodeError):
@@ -483,12 +488,14 @@ def ffprobe(path: Path) -> dict[str, Any]:
         # A probe that does not answer plans nothing: the step fails, and the
         # original is kept. Where the file cannot be read either, it waits.
         storage.judge("ffprobe", None, path, failed=True)
-        raise TranscodeError(f"ffprobe gave no answer in {PROBE_TIMEOUT} s") from None
+        raise TranscodeError(f"ffprobe gave no answer in {PROBE_TIMEOUT} s",
+                             reasons.TIMED_OUT) from None
     storage.judge("ffprobe", result.stderr, path, failed=result.returncode != 0)
     if result.returncode != 0:
         raise TranscodeError(
             f"ffprobe exited {result.returncode}: "
-            f"{(result.stderr or '').strip()[:500] or '(no stderr)'}"
+            f"{(result.stderr or '').strip()[:500] or '(no stderr)'}",
+            reasons.unread(path),
         )
     raw = json.loads(result.stdout or "{}")
     fmt = raw.get("format", {})
@@ -1544,7 +1551,8 @@ def dovi_metadata_frames(path: Path, video_index: int | None,
     if result.returncode != 0:
         raise TranscodeError(
             f"ffprobe (Dolby Vision metadata) exited {result.returncode}: "
-            f"{(result.stderr or '').strip()[:500] or '(no stderr)'}"
+            f"{(result.stderr or '').strip()[:500] or '(no stderr)'}",
+            reasons.unread(path),
         )
     with_rpu = sum(
         1 for f in decoded
@@ -2436,7 +2444,7 @@ def verify_copy(path: Path, video_index: int | None, verify_dir: Path, plan: Pla
     if reached is not None and _takes_a_file(verify_dir):
         times = frame_times(verify_dir / VERIFY_FILES["raw"])
         if (why := reached(times, result.stderr or "")) is not None:
-            raise TranscodeError(f"{why}; nothing handed off")
+            raise TranscodeError(f"{why}; nothing handed off", reasons.code_of(why))
     if stalled or result.returncode != 0:
         why = "stood still" if stalled else f"exit {result.returncode}"
         return FieldsVerification(ok=False, why=f"the read-through {why}", complete=False,
@@ -2762,7 +2770,8 @@ def _run_watched(args: list[str], stall_seconds: float = STALL_SECONDS,
                     _UNKILLED.append(why)
                     log.error("transcoder.encode.unkillable", pid=proc.pid, why=why,
                               then="the pod reports unhealthy")
-                    raise TranscodeError(f"{why}; the pod reports unhealthy") from None
+                    raise TranscodeError(f"{why}; the pod reports unhealthy",
+                                         reasons.ENCODE_FAILED) from None
                 break
     for reader in readers:
         reader.join(timeout=10)
@@ -3010,7 +3019,8 @@ def run_encode(
             out.partial.unlink(missing_ok=True)
         raise TranscodeError(
             f"{encoders} made no progress for {STALL_SECONDS} s and was killed after "
-            f"{elapsed}s: {(result.stderr or '').strip()[-1500:] or '(no stderr)'}"
+            f"{elapsed}s: {(result.stderr or '').strip()[-1500:] or '(no stderr)'}",
+            reasons.ENCODE_FAILED,
         )
     if result.returncode != 0:
         # Drop the partials so a retry isn't tempted to pick them up.
@@ -3018,28 +3028,31 @@ def run_encode(
             out.partial.unlink(missing_ok=True)
         raise TranscodeError(
             f"{encoders} exited {result.returncode} after {elapsed}s: "
-            f"{(result.stderr or '').strip()[-1500:] or '(no stderr)'}"
+            f"{(result.stderr or '').strip()[-1500:] or '(no stderr)'}",
+            reasons.ENCODE_FAILED,
         )
     if decoder != "cuda" and (why := _nvenc_failure(outputs, gpu=False,
                                                     log_label=log_label)) is not None:
         for out in outputs:
             out.partial.unlink(missing_ok=True)
-        raise TranscodeError(f"NVENC: {why}; nothing handed off")
+        raise TranscodeError(f"NVENC: {why}; nothing handed off", reasons.ENCODE_FAILED)
     reshaped = any(out.reshaped for out in outputs)
     if reshaped and (why := _reshape_failure(result.stderr, outputs)) is not None:
         for out in outputs:
             out.partial.unlink(missing_ok=True)
-        raise TranscodeError(f"Dolby Vision to HDR10: {why}; nothing handed off")
+        raise TranscodeError(f"Dolby Vision to HDR10: {why}; nothing handed off",
+                             reasons.ENCODE_FAILED)
     if any(out.base_layer for out in outputs) and (why := _base_layer_failure(outputs)):
         for out in outputs:
             out.partial.unlink(missing_ok=True)
-        raise TranscodeError(f"Dolby Vision 7 to its HDR10 base layer: {why}; nothing handed off")
+        raise TranscodeError(f"Dolby Vision 7 to its HDR10 base layer: {why}; nothing handed off",
+                             reasons.ENCODE_FAILED)
     # A GPU run that is kept was asked above.
     if check is not None and decoder != "cuda":
         if (why := _checked(check, outputs, result.stderr)) is not None:
             for out in outputs:
                 out.partial.unlink(missing_ok=True)
-            raise TranscodeError(f"{why}; nothing handed off")
+            raise TranscodeError(f"{why}; nothing handed off", reasons.code_of(why))
     results: list[RungResult] = []
     for out in sorted(outputs, key=lambda o: o.rung.id == "v0"):
         os.replace(out.partial, out.final)

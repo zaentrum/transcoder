@@ -140,7 +140,8 @@ def test_the_step_fails_with_the_reason_and_an_older_handoff_goes(
                        path=str(dv.path))
     ok = worker._process_one(item, steps, inbox, EncodeSettings(ladder=tuple(parse_ladder(ladder))))
     assert ok is False
-    assert steps.steps == [("in_progress", {}), ("failed", {"error": REFUSAL[profile]})]
+    assert steps.steps == [("in_progress", {}),
+                           ("failed", {"error": REFUSAL[profile], "reason_code": "refused"})]
     assert not inbox.exists()
 
 
@@ -258,7 +259,7 @@ def test_dolby_vision_5_whose_frames_lack_their_rpu_is_not_encoded(
     assert ok is False
     assert steps.steps == [("in_progress", {}), ("failed", {"error": (
         f"Dolby Vision profile 5: {said} decoded frames carry the RPU that libplacebo "
-        "reshapes them with; kept the original")})]
+        "reshapes them with; kept the original"), "reason_code": "refused"})]
     assert dv5.commands == [] and not inbox.exists()
 
 
@@ -268,7 +269,8 @@ def test_a_failed_rpu_check_fails_the_step(dv5, tmp_path: Path) -> None:
     ok = worker._process_one(_dv5_item(dv5.path), steps, inbox, EncodeSettings(vulkan=VULKAN))
     assert ok is False
     assert steps.steps[-1] == ("failed", {
-        "error": "ffprobe: ffprobe (Dolby Vision metadata) exited 1: Invalid data found"})
+        "error": "ffprobe: ffprobe (Dolby Vision metadata) exited 1: Invalid data found",
+        "reason_code": "other"})
     assert dv5.commands == [] and not inbox.exists()
 
 
@@ -401,4 +403,4 @@ def test_dolby_vision_7_without_a_pq_base_layer_is_refused(
     assert not worker._process_one(_dv5_item(source), steps, tmp_path / "inbox", EncodeSettings())
     assert steps.steps[-1] == ("failed", {"error": (
         "Dolby Vision profile 7 without a PQ base layer needs a tone-mapping encode; "
-        "kept the original")})
+        "kept the original"), "reason_code": "refused"})

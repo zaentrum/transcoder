@@ -27,6 +27,7 @@
    "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
    {
     "error": "worker record: library.inboxDir '{tmp}/katalog/elsewhere' is not <work root>/inbox/f001aeff-9c18-4183-b51b-51403af2515e",
+    "reasonCode": "other",
     "status": "failed"
    }
   ],
@@ -184,6 +185,7 @@
    "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
    {
     "details": "profile=x265-1080p src_codec=mpeg2video res=1920x1080 maxrate=8Mbps scan=unexamined:pictures:none@25/1 ladder=v0:libx265:1920x1080 kf=interval/6s decode=cpu(cuda off) out_mb=0.0 dur_s=N rate=0.0Mbps(size-minus-audio) cap=movie-1080:8Mbps over=-",
+    "reasonCode": "complete",
     "status": "done"
    }
   ],
@@ -351,6 +353,7 @@
    "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
    {
     "error": "source file missing: {tmp}/katalog/.work/incoming/clip.mkv",
+    "reasonCode": "file-missing",
     "status": "failed"
    }
   ],
@@ -387,6 +390,7 @@
    "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1/steps/transcode",
    {
     "error": "source file missing: {tmp}/katalog/.work/incoming/clip.mkv",
+    "reasonCode": "file-missing",
     "status": "failed"
    }
   ],
@@ -444,6 +448,7 @@
    "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
    {
     "error": "ffprobe: ffprobe failed on {tmp}/katalog/.work/incoming/clip.mkv",
+    "reasonCode": "other",
     "status": "failed"
    }
   ],
@@ -601,6 +606,7 @@
    "/api/analyze/items/f001aeff-9c18-4183-b51b-51403af2515e/steps/transcode",
    {
     "details": "profile=x265-1080p src_codec=mpeg2video res=1920x1080 maxrate=8Mbps scan=unexamined:pictures:none@25/1 ladder=v0:libx265:1920x1080 kf=interval/6s decode=cpu(cuda off) out_mb=0.0 dur_s=N rate=0.0Mbps(size-minus-audio) cap=movie-1080:8Mbps over=-",
+    "reasonCode": "complete",
     "status": "done"
    }
   ],
@@ -851,6 +857,7 @@
    "/api/analyze/extras/16aa63f3-0000-4000-8000-0000000000e1/steps/transcode",
    {
     "details": "profile=x265-1080p src_codec=mpeg2video res=1920x1080 maxrate=8Mbps scan=unexamined:pictures:none@25/1 ladder=v0:libx265:1920x1080 kf=interval/6s decode=cpu(cuda off) out_mb=0.0 dur_s=N rate=0.0Mbps(size-minus-audio) cap=movie-1080:8Mbps over=-",
+    "reasonCode": "complete",
     "status": "done"
    }
   ],

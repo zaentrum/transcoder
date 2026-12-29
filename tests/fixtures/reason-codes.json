@@ -1,0 +1,7 @@
+{
+  "from": "zaentrum/schemas, facts/v1/catalog.step.ended.schema.json",
+  "reason": ["complete", "copied", "no-match", "no-key", "nothing-found", "no-siblings", "not-video", "switched-off", "file-missing", "file-unreadable", "disc-image", "refused", "encode-failed", "not-whole", "timed-out", "lookup-failed", "other"],
+  "done": ["complete", "copied"],
+  "skipped": ["no-match", "no-key", "nothing-found", "no-siblings", "not-video", "switched-off", "other"],
+  "failed": ["file-missing", "file-unreadable", "disc-image", "refused", "encode-failed", "not-whole", "timed-out", "lookup-failed", "other"]
+}

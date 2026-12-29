@@ -174,10 +174,10 @@ class Title:
         except (TranscodeError, OSError) as e:
             worker._drop_inbox(inbox, item.id)
             storage.raise_if_storage("encode", e, reads=Path(item.path), writes=inbox)
-            client.upsert_step(item.id, "failed", error=str(e)[:500])
+            client.upsert_step(item.id, "failed", error=str(e)[:500], reason_code="other")
             return False
         (inbox / "renditions.json").write_text("{}")
-        client.upsert_step(item.id, "done", details="made")
+        client.upsert_step(item.id, "done", details="made", reason_code="complete")
         return True
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
@@ -633,7 +633,8 @@ def test_a_run_s_own_bug_fails_its_title(title: Title) -> None:
     title.during.append(bug)
     broker = title.run()
     [(_, path, said)] = [w for w in title.catalog.writes if "status" not in w[2]]
-    assert path.endswith(f"/items/{ITEM}/fail") and said == {"reason": "worker bug: a bug of ours"}
+    assert path.endswith(f"/items/{ITEM}/fail")
+    assert said == {"reason": "worker bug: a bug of ours", "reasonCode": "other"}
     assert len(title.builders()) == 1 and broker.committed == 1 and broker.produced == []
 
 

@@ -18,7 +18,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from . import storage
+from . import reasons, storage
 from .decision import JUMPING_CONTAINERS, STATISTICS_DURATION_TAGS
 from .ffmpeg import (
     PACKETS_TIMEOUT,
@@ -142,15 +142,18 @@ def _ffprobe(path: Path, args: list[str], timeout: float,
                                 timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         storage.judge("length check", None, path, failed=True, writes=writes)
-        raise TranscodeError(f"length check: ffprobe gave no answer in {timeout:g} s") from None
+        raise TranscodeError(f"length check: ffprobe gave no answer in {timeout:g} s",
+                             reasons.TIMED_OUT) from None
     except OSError as e:
         storage.raise_if_storage("length check", e, reads=path, writes=writes)
-        raise TranscodeError(f"length check: ffprobe: {e}") from e
+        raise TranscodeError(f"length check: ffprobe: {e}", reasons.ENCODE_FAILED) from e
     storage.judge("length check", result.stderr, path, failed=result.returncode != 0,
                   writes=writes)
     if result.returncode != 0:
+        # An output is read with the folder it lies in; the source is read alone.
         raise TranscodeError(f"length check: ffprobe exited {result.returncode}: "
-                             f"{(result.stderr or '').strip()[:300] or '(no stderr)'}")
+                             f"{(result.stderr or '').strip()[:300] or '(no stderr)'}",
+                             reasons.unread(path) if writes is None else reasons.ENCODE_FAILED)
     return result
 
 
@@ -244,7 +247,7 @@ def _zeros(path: Path, start: int, size: int) -> bool:
                     return False
     except OSError as e:
         storage.raise_if_storage("length check", e, reads=path)
-        raise TranscodeError(f"length check: {e}") from e
+        raise TranscodeError(f"length check: {e}", reasons.unread(path)) from e
     return True
 
 
@@ -351,8 +354,9 @@ class _Source:
         self.whole()
         if not _zeros(self.path, end, size):
             return None
-        return (f"the file is damaged: nothing of its last {100 * (size - end) / size:.0f} % "
-                f"can be read; replace it")
+        return reasons.Why(
+            f"the file is damaged: nothing of its last {100 * (size - end) / size:.0f} % "
+            f"can be read; replace it", reasons.FILE_UNREADABLE)
 
     def short(self, got_times: list[float], what: str, stderr: str) -> str | None:
         """`what` came out shorter than the header says (or either length is
@@ -362,7 +366,8 @@ class _Source:
         times, count, said = self.packets()
         self.whole()
         if not times or not got_times:
-            return f"{what}: its pictures, or the source's, could not be listed"
+            return reasons.Why(f"{what}: its pictures, or the source's, could not be listed",
+                               reasons.NOT_WHOLE)
         held, got = covered(times), covered(got_times)
         lengths = f"{what} holds {got:.1f} of {held:.1f} s of picture"
         # What the tools said, without the file's own name.
@@ -370,9 +375,10 @@ class _Source:
         if held > got + slack(held):
             error = decode_error(ran)
             if error and error not in _UNREAD:
-                return f"{lengths}: the file is damaged ({error}); replace it"
+                return reasons.Why(f"{lengths}: the file is damaged ({error}); replace it",
+                                   reasons.FILE_UNREADABLE)
             raise storage.StorageFailed(f"{lengths}, and the file reads whole", reads=self.path,
-                                        moment=True)
+                                        moment=True, reason_code=reasons.NOT_WHOLE)
         words = f"{ran}\n{listed}".lower()
         declared_count = _number((self.probe.get("video") or {}).get("nb_frames"))
         if (any(w in words for w in EARLY_END_WORDS)
@@ -380,8 +386,9 @@ class _Source:
                     and any(c in self.containers for c in _COUNTING_CONTAINERS))):
             of = f" of {self.declared:.1f} s" if self.declared is not None else ""
             at = times[-1] - (_number(self.probe.get("start_time")) or 0.0)
-            return (f"the file ends before its end: its picture stops at {at:.1f}{of}; "
-                    f"replace the file")
+            return reasons.Why(
+                f"the file ends before its end: its picture stops at {at:.1f}{of}; "
+                f"replace the file", reasons.FILE_UNREADABLE)
         return self.stops()
 
     def apart(self, got_times: list[float], what: str) -> str | None:
@@ -397,9 +404,11 @@ class _Source:
         lost = end - got_times[-1]
         if lost <= slack(end):
             return None
-        return (f"picture and sound would be {lost:.1f} s apart: the picture of {what} ends "
-                f"at {got_times[-1]:.1f} s, the original's at {end:.1f} s; encoding it again "
-                f"gives the same, so replace the file with one without gaps in its picture")
+        return reasons.Why(
+            f"picture and sound would be {lost:.1f} s apart: the picture of {what} ends "
+            f"at {got_times[-1]:.1f} s, the original's at {end:.1f} s; encoding it again "
+            f"gives the same, so replace the file with one without gaps in its picture",
+            reasons.NOT_WHOLE)
 
     def _content_end(self, end: float, jumped: float) -> float:
         """Where the source's picture, its clock ending at `end` with `jumped`
@@ -430,9 +439,10 @@ class _Source:
         apart = picture - sound - max(0.0, self._picture_end()[0] - heard)
         if apart <= slack(picture):
             return None
-        return (f"picture and sound would be {apart:.1f} s apart: the picture of {what} ends "
-                f"at {picture:.1f} s and its sound at {sound:.1f} s, which the original's do "
-                f"not; encoding it again gives the same, so replace the file")
+        return reasons.Why(
+            f"picture and sound would be {apart:.1f} s apart: the picture of {what} ends "
+            f"at {picture:.1f} s and its sound at {sound:.1f} s, which the original's do "
+            f"not; encoding it again gives the same, so replace the file", reasons.NOT_WHOLE)
 
 
 def check_of(source: Path, probe: dict[str, Any]) -> Callable[[list, str], str | None]:

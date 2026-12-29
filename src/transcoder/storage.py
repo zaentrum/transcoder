@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import reasons
 from .katalog import Unavailable
 
 # The answers of a storage that fails (not of a file that is not there, or may
@@ -57,8 +58,11 @@ class StorageFailed(Unavailable):
     storage: Storage | None = None
 
     def __init__(self, reason: str, *, reads: Path | None = None, at: int = 0,
-                 writes: Path | None = None, moment: bool = False) -> None:
+                 writes: Path | None = None, moment: bool = False,
+                 reason_code: str = reasons.OTHER) -> None:
         super().__init__(reason)
+        # Why the title fails, where it does in the end (worker.StorageWaits).
+        self.reason_code = reason_code
         self.reads, self.at, self.writes = reads, at, writes
         self.moment = moment
         self.inbox: Path | None = None

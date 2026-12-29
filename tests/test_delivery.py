@@ -263,7 +263,8 @@ class Loop:
         def encode(work, steps, _inbox, _settings) -> bool:
             self.encodes.append(work.id)
             self.on_encode()
-            steps.upsert_step(work.id, self.outcome)
+            steps.upsert_step(work.id, self.outcome,
+                              reason_code="complete" if self.outcome == "done" else "other")
             return self.outcome != "failed"
 
         monkeypatch.setattr(self.module, "_process_one", encode)
@@ -802,7 +803,7 @@ def _storage_fails(loop: Loop, times: int, **how) -> None:
         loop.encodes.append(work.id)
         if len(loop.encodes) <= times:
             raise storage.StorageFailed("encode: Input/output error", **how)
-        steps.upsert_step(work.id, "done")
+        steps.upsert_step(work.id, "done", reason_code="complete")
         return True
 
     loop.monkeypatch.setattr(loop.module, "_process_one", run)
@@ -872,7 +873,7 @@ def test_a_place_that_never_reads_fails_its_title_and_the_next_one_runs(
         loop.encodes.append(work.id)
         if len(loop.encodes) == 1:
             storage.judge("encode", f"{os.strerror(errno.EIO)}\n", source)
-        steps.upsert_step(work.id, "done")
+        steps.upsert_step(work.id, "done", reason_code="complete")
         return True
 
     monkeypatch.setattr(loop.module, "_process_one", PROCESS_ONE)

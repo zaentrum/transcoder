@@ -58,7 +58,7 @@ from typing import Any
 
 import structlog
 
-from . import apart
+from . import apart, reasons
 from .ffmpeg import EncodeSettings
 from .kafka import (
     Undelivered,
@@ -130,9 +130,11 @@ class ExtraSteps:
 
     def upsert_step(
         self, extra_id: str, status: str, /, *, error: str | None = None,
-        details: str | None = None,
+        details: str | None = None, reason_code: str | None = None,
     ) -> None:
-        self._client.upsert_extra_step(extra_id, status, error=error, details=details)
+        reasons.check(status, reason_code)
+        self._client.upsert_extra_step(extra_id, status, error=error, details=details,
+                                       reason_code=reason_code)
 
 
 def run_extras_worker(
@@ -195,7 +197,8 @@ def run_extras_worker(
                     stop.wait(CATALOG_PAUSE_SECONDS)
                     continue
                 log.error("transcoder.extra.storage.given_up", extra_id=extra_id, reason=why)
-                owed[place] = partial(client.upsert_extra_step, extra_id, "failed", error=why)
+                owed[place] = partial(client.upsert_extra_step, extra_id, "failed", error=why,
+                                      reason_code=why.reason_code)
             try:
                 try:
                     if place in owed:
@@ -219,7 +222,8 @@ def run_extras_worker(
                     log.error("transcoder.extra.catalog.given_up", extra_id=extra_id,
                               reason=e.reason)
                     owed[place] = partial(client.upsert_extra_step, extra_id, "failed",
-                                          error=f"catalog: {e.reason}")
+                                          error=f"catalog: {e.reason}",
+                                          reason_code=reasons.OTHER)
                     owed[place]()
                 except Exception as e:
                     # A catalog that refused the read, or a bug in this loop:
@@ -230,7 +234,8 @@ def run_extras_worker(
                         error=str(e)[:300],
                     )
                     owed[place] = partial(client.upsert_extra_step, extra_id, "failed",
-                                          error=f"worker bug: {e}"[:500])
+                                          error=f"worker bug: {e}"[:500],
+                                          reason_code=reasons.OTHER)
                     owed[place]()
             except Undelivered as e:
                 log.error("transcoder.extra.handover.undelivered", extra_id=extra_id,
@@ -242,7 +247,8 @@ def run_extras_worker(
                 why = waits.for_good(place, e)
                 if why is not None:
                     log.error("transcoder.extra.storage.given_up", extra_id=extra_id, reason=why)
-                    owed[place] = partial(client.upsert_extra_step, extra_id, "failed", error=why)
+                    owed[place] = partial(client.upsert_extra_step, extra_id, "failed", error=why,
+                                          reason_code=why.reason_code)
                     rewind(consumer, msg)
                     continue
                 log.error("transcoder.extra.storage.waiting", extra_id=extra_id, reason=e.reason)
@@ -256,7 +262,7 @@ def run_extras_worker(
                 if why is not None:
                     log.error("transcoder.extra.run.given_up", extra_id=extra_id, reason=why)
                     owed[place] = partial(client.upsert_extra_step, extra_id, "failed",
-                                          error=why)
+                                          error=why, reason_code=why.reason_code)
                 else:
                     log.error("transcoder.extra.run.died", extra_id=extra_id, reason=e.reason)
                     stop.wait(CATALOG_PAUSE_SECONDS)
@@ -348,7 +354,7 @@ def _handle_extra(
         # A v2 record whose inbox this worker will not write: no encode,
         # no event, and the step says why.
         log.warning("transcoder.extra.inbox_refused", extra_id=extra.id, error=str(e))
-        steps.upsert_step(extra.id, "failed", error=str(e)[:500])
+        steps.upsert_step(extra.id, "failed", error=str(e)[:500], reason_code=reasons.OTHER)
         return
     try:
         advanced = (_process_one(extra, steps, inbox, settings) if of is None

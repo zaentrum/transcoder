@@ -69,6 +69,8 @@ from typing import Any
 
 import structlog
 
+from . import reasons
+
 log = structlog.get_logger(__name__)
 
 # Codec names ffprobe reports for HEVC content. `hevc` is the canonical
@@ -813,6 +815,8 @@ class SourceError(ValueError):
     compatibility 0, say). The
     transcode step fails with this message and nothing is handed off, so
     the title stays unpackaged and its original is never retired."""
+
+    reason_code = reasons.REFUSED
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,8 @@ CMAF/HLS tree with shaka-packager.
    MKV is used for the handoff because it losslessly carries subtitle
    codecs (PGS, ASS) that MP4 cannot.
 4. Report the step (`done` / `not_applicable` / `failed`) back to the
-   catalog API and emit `stube.catalog.item.transcoded`.
+   catalog API, with [why it ended](#why-a-run-ended), and emit
+   `stube.catalog.item.transcoded`.
 
 One item encode runs at a time per pod, beside at most one extra's (a
 trailer, see [Extras](#extras)). To scale, add replicas (one GPU each
@@ -44,6 +45,31 @@ item, not committed yet, to another replica, which would encode it a
 second time into the same inbox. It is the catalog's reaper, not Kafka,
 that decides when a silent run is dead. A rebalance (a replica joining
 or leaving) waits until every busy replica has finished its item.
+
+## Why a run ended
+
+Every report that ends a run names a code in `reasonCode`, beside `status`,
+`error` and `details`; `in_progress` and `pending` name none. A catalog that
+does not know the field ignores it.
+
+| Status | `reasonCode` | When |
+|---|---|---|
+| `done` | `complete` | encoded |
+| `not_applicable` | `copied` | the video is copied |
+| `skipped` | `not-video` | the title is no movie and no episode |
+| `failed` | `file-missing` | the file is not there, at the start or during the run |
+| `failed` | `file-unreadable` | it is there and can't be read, ffprobe refuses it, or it is cut off |
+| `failed` | `disc-image` | a `.iso` or `.img` file that can't be read |
+| `failed` | `refused` | the plan refuses the source, and the original is kept |
+| `failed` | `encode-failed` | ffmpeg ended with a fault or made no progress, or what it made is not what was asked for |
+| `failed` | `not-whole` | what was made does not hold what its source holds |
+| `failed` | `timed-out` | ffprobe gave no answer in its time |
+| `failed` | `other` | anything else, a report to `POST …/fail` included |
+
+A title that is no video gets one report, `skipped` with `not-video`, and no
+event follows; its message is committed once the catalog has the report.
+**Update katalog-manager first:** an older one would wait for a package that
+never comes.
 
 ## Handing on
 
@@ -72,7 +98,7 @@ for an extra `transcoder.extra.catalog.unavailable`, with the reason),
 leaves the message uncommitted, waits 30 s and reads it again. The
 catalog's other 4xx are no outage and do not wait.
 
-What became of a title — `done`, `not_applicable` or `failed` — is sent
+What became of a title — `done`, `not_applicable`, `skipped` or `failed` — is sent
 until the catalog takes it. Until then the message stays uncommitted and
 comes again every 30 s (`transcoder.catalog.unrecorded`,
 `transcoder.extra.catalog.unrecorded`), and only that write is sent: nothing

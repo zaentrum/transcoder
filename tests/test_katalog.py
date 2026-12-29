@@ -148,24 +148,25 @@ def test_get_extra_keeps_the_id_it_asked_for() -> None:
 def test_extra_step_is_put_with_the_item_step_body() -> None:
     client, seen = client_for(lambda _r: httpx.Response(200, json={}))
     client.upsert_extra_step(EXTRA, "in_progress")
-    client.upsert_extra_step(EXTRA, "done", details="profile=x264-720p")
-    client.upsert_extra_step(EXTRA, "failed", error="e" * 600)
+    client.upsert_extra_step(EXTRA, "done", details="profile=x264-720p", reason_code="complete")
+    client.upsert_extra_step(EXTRA, "failed", error="e" * 600, reason_code="encode-failed")
     assert [(r.method, r.url.path) for r in seen] == [
         ("PUT", f"/api/analyze/extras/{EXTRA}/steps/transcode")] * 3
     assert [json.loads(r.content) for r in seen] == [
         {"status": "in_progress"},
-        {"status": "done", "details": "profile=x264-720p"},
-        {"status": "failed", "error": "e" * 500},
+        {"status": "done", "details": "profile=x264-720p", "reasonCode": "complete"},
+        {"status": "failed", "error": "e" * 500, "reasonCode": "encode-failed"},
     ]
 
 
 def test_item_step_is_put_where_it_always_was() -> None:
     client, seen = client_for(lambda _r: httpx.Response(200, json={}))
-    client.upsert_step(ITEM, "not_applicable", details="skip codec=hevc")
+    client.upsert_step(ITEM, "not_applicable", details="skip codec=hevc", reason_code="copied")
     [request] = seen
     assert request.method == "PUT"
     assert request.url.path == f"/api/analyze/items/{ITEM}/steps/transcode"
-    assert json.loads(request.content) == {"status": "not_applicable", "details": "skip codec=hevc"}
+    assert json.loads(request.content) == {"status": "not_applicable", "details": "skip codec=hevc",
+                                           "reasonCode": "copied"}
 
 
 # ------------------------------------------------------- the library block
@@ -258,12 +259,12 @@ def answering(answer):
 
 # Every write that records what became of a title.
 RECORDS = [
-    lambda client: client.upsert_step(ITEM, "done"),
-    lambda client: client.upsert_step(ITEM, "not_applicable"),
-    lambda client: client.upsert_step(ITEM, "failed", error="boom"),
-    lambda client: client.upsert_extra_step(EXTRA, "done"),
-    lambda client: client.upsert_extra_step(EXTRA, "failed", error="boom"),
-    lambda client: client.fail(ITEM, "boom"),
+    lambda client: client.upsert_step(ITEM, "done", reason_code="complete"),
+    lambda client: client.upsert_step(ITEM, "not_applicable", reason_code="copied"),
+    lambda client: client.upsert_step(ITEM, "failed", error="boom", reason_code="other"),
+    lambda client: client.upsert_extra_step(EXTRA, "done", reason_code="complete"),
+    lambda client: client.upsert_extra_step(EXTRA, "failed", error="boom", reason_code="other"),
+    lambda client: client.fail(ITEM, "boom", reason_code="other"),
 ]
 RECORD_IDS = ["done", "not-applicable", "failed", "extra-done", "extra-failed", "fail"]
 NOT_TAKEN = [500, 502, 401, 403, 408, 429, httpx.ConnectError("down")]
@@ -288,11 +289,11 @@ def test_a_record_taken_or_of_an_unknown_title_is_done_with(record, status) -> N
 
 def test_a_refusal_of_a_result_is_done_with_and_one_of_a_failure_is_not() -> None:
     client = answering(400)
-    client.upsert_step(ITEM, "done")
+    client.upsert_step(ITEM, "done", reason_code="complete")
     with pytest.raises(Unrecorded):
-        client.upsert_step(ITEM, "failed", error="boom")
+        client.upsert_step(ITEM, "failed", error="boom", reason_code="other")
     with pytest.raises(Unrecorded):
-        client.fail(ITEM, "boom")
+        client.fail(ITEM, "boom", reason_code="other")
 
 
 @pytest.mark.parametrize("answer", NOT_TAKEN, ids=NOT_TAKEN_IDS)

@@ -113,7 +113,7 @@ class Run:
         self.settings = EncodeSettings(encoders=CPU_ENCODERS, ladder=tuple(parse_ladder(ladder)))
 
     def upsert_step(self, _id: str, status: str, *, error: str | None = None,
-                    details: str | None = None) -> None:
+                    details: str | None = None, reason_code: str | None = None) -> None:
         self.steps.append((status, error or details or ""))
 
     def __call__(self) -> bool:
